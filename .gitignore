@@ -1,0 +1,24 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+
+# Web / Node (if you add npm tooling later)
+node_modules/
+dist/
+.vite/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Temporary / Patch / Export files
+*.patch
+*.patch.txt
+*.zip
+*_patch.txt
