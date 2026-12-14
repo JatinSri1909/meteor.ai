@@ -226,7 +226,7 @@ function rebuildThreeScene(payload) {
   let totalTris = 0;
 
   for (const obj of payload.objects) {
-    if (!obj.visible || obj.kind !== 'mesh' || !obj.render_mesh) continue;
+    if (!obj.visible || (obj.kind !== 'mesh' && obj.kind !== 'curve') || !obj.render_mesh) continue;
     const rm = obj.render_mesh;
     totalVerts += rm.vert_positions.length;
     totalTris += rm.indices.length / 3;

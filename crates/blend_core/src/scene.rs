@@ -1,5 +1,5 @@
 use crate::bmesh::{BMesh, MeshStats, RenderMesh, VertId};
-use crate::curves::{build_curve_mesh, CurveSweepSpec};
+use crate::curves::{build_curve_mesh, CurveObject, CurveSweepSpec};
 use crate::material::{Material, ProceduralTexture};
 use crate::math::{Aabb, Mat4, Vec3};
 use crate::modifiers::{evaluate_modifiers, Modifier};
@@ -28,6 +28,9 @@ pub enum LightKind {
 pub enum ObjectData {
     Mesh {
         mesh: BMesh,
+    },
+    Curve {
+        curve: CurveObject,
     },
     Light {
         light_kind: LightKind,
@@ -318,6 +321,50 @@ impl Scene {
         Ok(obj_name)
     }
 
+    pub fn add_curve(
+        &mut self,
+        name: Option<&str>,
+        curve: CurveObject,
+        location: [f32; 3],
+        rotation_deg: [f32; 3],
+        scale: [f32; 3],
+    ) -> Result<String, String> {
+        let _ = curve.to_bmesh()?;
+        let obj_name = self.unique_name(name.unwrap_or("Curve"));
+        self.push_undo(format!("add_curve:{}", obj_name));
+        self.data.objects.push(SceneObject {
+            name: obj_name.clone(),
+            data: ObjectData::Curve { curve },
+            parent: None,
+            location,
+            rotation_deg,
+            scale,
+            visible: true,
+            modifiers: Vec::new(),
+            materials: vec!["DefaultMat".to_string()],
+        });
+        self.data.active_object = Some(obj_name.clone());
+        self.data.selected_objects = vec![obj_name.clone()];
+        Ok(obj_name)
+    }
+
+    pub fn convert_curve_to_mesh(&mut self, name: &str) -> Result<MeshStats, String> {
+        let eval = {
+            let obj = self
+                .find_object(name)
+                .ok_or_else(|| format!("Object '{}' not found", name))?;
+            let ObjectData::Curve { curve } = &obj.data else {
+                return Err(format!("Object '{}' is not a curve", name));
+            };
+            curve.to_bmesh()?
+        };
+        self.push_undo(format!("convert_curve_to_mesh:{}", name));
+        let stats = eval.stats();
+        let obj_mut = self.find_object_mut(name).unwrap();
+        obj_mut.data = ObjectData::Mesh { mesh: eval };
+        Ok(stats)
+    }
+
     pub fn add_empty(&mut self, name: Option<&str>, location: [f32; 3]) -> String {
         let obj_name = self.unique_name(name.unwrap_or("Empty"));
         self.push_undo(format!("add_empty:{}", obj_name));
@@ -408,24 +455,30 @@ impl Scene {
 
     pub fn evaluated_mesh(&self, name: &str) -> Option<BMesh> {
         let obj = self.find_object(name)?;
-        let ObjectData::Mesh { mesh } = &obj.data else {
-            return None;
+        let base_mesh: BMesh = match &obj.data {
+            ObjectData::Mesh { mesh } => {
+                let mut m = mesh.clone();
+                m.rebuild_caches();
+                m
+            }
+            ObjectData::Curve { curve } => curve.to_bmesh().ok()?,
+            _ => return None,
         };
         if obj.modifiers.is_empty() {
-            let mut m = mesh.clone();
-            m.rebuild_caches();
-            return Some(m);
+            return Some(base_mesh);
         }
         let my_world_inv = self
             .object_world_matrix(name)
             .inverse()
             .unwrap_or(Mat4::IDENTITY);
-        Some(evaluate_modifiers(mesh, &obj.modifiers, |target_name| {
+        Some(evaluate_modifiers(&base_mesh, &obj.modifiers, |target_name| {
             let target_obj = self.find_object(target_name)?;
-            let ObjectData::Mesh { mesh: t_mesh } = &target_obj.data else {
-                return None;
+            let t_base: BMesh = match &target_obj.data {
+                ObjectData::Mesh { mesh: t_mesh } => t_mesh.clone(),
+                ObjectData::Curve { curve } => curve.to_bmesh().ok()?,
+                _ => return None,
             };
-            let mut eval_t = evaluate_modifiers(t_mesh, &target_obj.modifiers, |_| None);
+            let mut eval_t = evaluate_modifiers(&t_base, &target_obj.modifiers, |_| None);
             let rel_xf = my_world_inv * self.object_world_matrix(target_name);
             eval_t.transform_all(&rel_xf);
             Some(eval_t)
@@ -759,6 +812,19 @@ impl Scene {
                     });
                     ("mesh".to_string(), Some(mesh.stats()), world_aabb)
                 }
+                ObjectData::Curve { .. } => {
+                    let wm = self.object_world_matrix(&obj.name);
+                    let eval = self.evaluated_mesh(&obj.name);
+                    let base_stats = eval.as_ref().map(|em| em.stats());
+                    let world_aabb = eval.map(|em| {
+                        let mut b = Aabb::empty();
+                        for v in em.verts.iter().flatten() {
+                            b.expand_point(wm.transform_point(v.pos));
+                        }
+                        b
+                    });
+                    ("curve".to_string(), base_stats, world_aabb)
+                }
                 ObjectData::Light { .. } => ("light".to_string(), None, None),
                 ObjectData::Camera { .. } => ("camera".to_string(), None, None),
                 ObjectData::Empty => ("empty".to_string(), None, None),
@@ -800,6 +866,10 @@ impl Scene {
                 ObjectData::Mesh { .. } => {
                     let rm = self.evaluated_mesh(&obj.name).map(|m| m.to_render_mesh());
                     ("mesh".to_string(), rm)
+                }
+                ObjectData::Curve { .. } => {
+                    let rm = self.evaluated_mesh(&obj.name).map(|m| m.to_render_mesh());
+                    ("curve".to_string(), rm)
                 }
                 ObjectData::Light { .. } => ("light".to_string(), None),
                 ObjectData::Camera { .. } => ("camera".to_string(), None),

@@ -64,6 +64,7 @@ fn main() {
         "serve" => {
             let mut port: u16 = 8765;
             let mut load_demo = false;
+            let mut load_path: Option<String> = None;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
@@ -77,10 +78,24 @@ fn main() {
                         load_demo = true;
                         i += 1;
                     }
+                    "--load" | "--file" | "--model" => {
+                        if let Some(p) = args.get(i + 1) {
+                            load_path = Some(p.clone());
+                        } else {
+                            eprintln!("Missing path after '{}'", args[i]);
+                            std::process::exit(1);
+                        }
+                        i += 2;
+                    }
                     _ => i += 1,
                 }
             }
-            if load_demo {
+            if let Some(path) = load_path.as_deref() {
+                if let Err(e) = load_into_scene(&state, path) {
+                    eprintln!("Failed to load '{}': {}", path, e);
+                    std::process::exit(1);
+                }
+            } else if load_demo {
                 seed_demo_face(&state);
             }
             let addr = format!("127.0.0.1:{}", port);
@@ -121,7 +136,7 @@ fn main() {
         }
 
         _ => {
-            eprintln!("Usage: blend_server <tools [name] | serve [--port 8765] [--demo] | mcp [--viewport-port 8765] | exec <steps.json> [--json]>");
+            eprintln!("Usage: blend_server <tools [name] | serve [--port 8765] [--demo | --load <path>] | mcp [--viewport-port 8765] | exec <steps.json> [--json]>");
             std::process::exit(1);
         }
     }
@@ -151,9 +166,34 @@ fn detect_web_dir() -> Option<PathBuf> {
     }
 }
 
+fn load_into_scene(state: &EngineState, path: &str) -> Result<(), String> {
+    if path.to_ascii_lowercase().ends_with(".obj") {
+        state
+            .execute_tool("import_file", serde_json::json!({ "format": "obj", "path": path }))
+            .map(|_| ())
+    } else {
+        let content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        if content.trim_start().starts_with('[') {
+            let steps: Vec<Value> = serde_json::from_str(&content).map_err(|e| e.to_string())?;
+            for (idx, step) in steps.into_iter().enumerate() {
+                let name = step.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let args = step.get("arguments").cloned().unwrap_or(Value::Object(Default::default()));
+                state
+                    .execute_tool(name, args)
+                    .map_err(|e| format!("step {} ({}): {}", idx + 1, name, e))?;
+            }
+            Ok(())
+        } else {
+            state
+                .execute_tool("import_file", serde_json::json!({ "format": "json", "path": path }))
+                .map(|_| ())
+        }
+    }
+}
+
 fn seed_demo_face(state: &EngineState) {
-    let steps: Vec<Value> = serde_json::from_str(include_str!("../../../examples/realistic_clay_head.json"))
-        .expect("Valid realistic_clay_head.json");
+    let steps: Vec<Value> = serde_json::from_str(include_str!("../../../examples/lilac_square/build.json"))
+        .expect("Valid examples/lilac_square/build.json");
     for step in steps {
         let name = step.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let args = step.get("arguments").cloned().unwrap_or(Value::Object(Default::default()));

@@ -31,7 +31,32 @@ For agent onboarding and the sculpting workflow, see [AGENTS.md](AGENTS.md) and 
 ```powershell
 .\target\release\blend_server.exe serve --port 8765 --demo
 ```
-Open `http://127.0.0.1:8765` in your browser.
+Open `http://127.0.0.1:8765` in your browser. (When testing local source changes, use `cargo run --release -p blend_server -- serve --port 8765 --demo` so Cargo rebuilds if needed.)
+
+#### Viewing Other Models Without `--demo`
+Load a saved scene (`.json`), modeling script (`[{ "name", "arguments" }, ...]`), or mesh (`.obj`) directly at startup with `--load` (aliases `--file`, `--model`):
+```powershell
+cargo run --release -p blend_server -- serve --port 8765 --load examples/realistic_clay_head.json
+```
+Or start the server with an empty scene:
+```powershell
+cargo run --release -p blend_server -- serve --port 8765
+```
+Open `http://127.0.0.1:8765` in your browser, then load a model into the live session using any of these methods:
+
+1. **Import a saved scene (`.json`) or mesh (`.obj`) via `import_file`** (in the Web UI JSON tool console or via `POST /api/tool`):
+   ```powershell
+   Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8765/api/tool -ContentType 'application/json' -Body '{"name":"import_file","arguments":{"format":"json","path":"examples/lilac_square/LilacSquare.json"}}'
+   ```
+   For `.obj` files, set `"format":"obj"`.
+2. **Replay a modeling script (`[{ "name", "arguments" }, ...]`)** such as `examples/lilac_square/build.json` or `examples/sculpt_workflow.json` against `POST /api/tool`:
+   ```powershell
+   $steps = Get-Content .\examples\sculpt_workflow.json -Raw | ConvertFrom-Json
+   foreach ($step in $steps) {
+     Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8765/api/tool -ContentType 'application/json' -Body ($step | ConvertTo-Json -Depth 20 -Compress) | Out-Null
+   }
+   ```
+3. **Drive the viewport from an MCP client** with `mcp --viewport-port 8765` (see Run Mode 2 below).
 
 ### 2. MCP Server (with optional Live Viewport!)
 ```powershell

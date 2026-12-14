@@ -1,9 +1,10 @@
 use crate::base64::encode_base64;
 use blend_core::bmesh::SelectMode;
-use blend_core::curves::CurveSweepSpec;
+use blend_core::curves::{BevelProfile, BezierPoint, CurveObject, CurveSweepSpec};
 use blend_core::edit_ops::{
-    self, assign_face_group, assign_material_to_selected, box_project_uvs, set_edge_crease,
-    set_shade_smooth, DeleteTarget, MergeMode, PivotMode, ProportionalEdit,
+    self, assign_face_group, assign_material_to_selected, bisect_mesh, box_project_uvs,
+    edge_slide, grid_fill, knife_cut, mark_seam, set_edge_crease, set_shade_smooth, unwrap_uvs,
+    vert_slide, DeleteTarget, MergeMode, PivotMode, ProportionalEdit,
 };
 use blend_core::export::{export_glb_bytes, export_obj_string, import_obj_into_scene};
 use blend_core::material::ProceduralTexture;
@@ -640,6 +641,37 @@ fn dispatch_tool(scene: &mut Scene, name: &str, args: Value) -> Result<ToolOutpu
                     symmetrize_x(bm, pos_to_neg);
                     summarize_selection(bm)
                 }
+                "edge_slide" => {
+                    let factor = args.get("factor").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
+                    let clamp = args.get("clamp").and_then(|v| v.as_bool()).unwrap_or(true);
+                    edge_slide(bm, factor, clamp)?
+                }
+                "vert_slide" => {
+                    let factor = args.get("factor").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
+                    let clamp = args.get("clamp").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let direction = if let Some(dv) = args.get("direction") {
+                        Some(serde_json::from_value::<[f32; 3]>(dv.clone()).map_err(|e| e.to_string())?)
+                    } else {
+                        None
+                    };
+                    vert_slide(bm, factor, clamp, direction)?
+                }
+                "grid_fill" => {
+                    let span = args.get("span").and_then(|v| v.as_u64()).map(|x| x as usize);
+                    let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    grid_fill(bm, span, offset)?
+                }
+                "mark_seam" => {
+                    let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+                    mark_seam(bm, clear);
+                    summarize_selection(bm)
+                }
+                "unwrap_uvs" => {
+                    let margin = args.get("margin").and_then(|v| v.as_f64()).unwrap_or(0.02) as f32;
+                    let only_sel = args.get("only_selected").and_then(|v| v.as_bool()).unwrap_or(false);
+                    unwrap_uvs(bm, margin, only_sel)?;
+                    summarize_selection(bm)
+                }
                 _ => return Err(format!("Unknown mesh_ops operation '{}'", op)),
             };
 
@@ -664,6 +696,174 @@ fn dispatch_tool(scene: &mut Scene, name: &str, args: Value) -> Result<ToolOutpu
             Ok(ToolOutput::ok(
                 format!("Created curve mesh '{}'", created),
                 json!({ "name": created, "stats": stats }),
+                true,
+            ))
+        }
+
+        "bisect_mesh" => {
+            ensure_edit_mode(scene, &args)?;
+            let plane_co: [f32; 3] = parse_field(&args, "plane_co")?;
+            let plane_no: [f32; 3] = parse_field(&args, "plane_no")?;
+            let clear_inner = args.get("clear_inner").and_then(|v| v.as_bool()).unwrap_or(false);
+            let clear_outer = args.get("clear_outer").and_then(|v| v.as_bool()).unwrap_or(false);
+            let fill = args.get("fill").and_then(|v| v.as_bool()).unwrap_or(false);
+            let only_selected = args.get("only_selected").and_then(|v| v.as_bool()).unwrap_or(false);
+            scene.push_undo("bisect_mesh");
+            let (_, bm, _) = scene.active_mesh_mut()?;
+            let summary = bisect_mesh(bm, plane_co, plane_no, clear_inner, clear_outer, fill, only_selected)?;
+            let stats = bm.stats();
+            Ok(ToolOutput::ok(
+                format!("Bisected mesh ({} cut edges selected)", summary.selected_edges),
+                json!({ "selection": summary, "stats": stats }),
+                true,
+            ))
+        }
+
+        "knife_cut" => {
+            ensure_edit_mode(scene, &args)?;
+            let points: Vec<[f32; 3]> = parse_field(&args, "points")?;
+            let world_space = args.get("world_space").and_then(|v| v.as_bool()).unwrap_or(true);
+            let only_selected = args.get("only_selected").and_then(|v| v.as_bool()).unwrap_or(false);
+            scene.push_undo("knife_cut");
+            let (_, bm, world_mat) = scene.active_mesh_mut()?;
+            let summary = knife_cut(bm, &points, &world_mat, world_space, only_selected)?;
+            let stats = bm.stats();
+            Ok(ToolOutput::ok(
+                format!("Knife cut created {} edges", summary.selected_edges),
+                json!({ "selection": summary, "stats": stats }),
+                true,
+            ))
+        }
+
+        "add_curve" => {
+            let obj_name = args.get("name").and_then(|v| v.as_str());
+            let location = parse_vec3_opt(&args, "location", [0.0, 0.0, 0.0])?;
+            let rotation_deg = parse_vec3_opt(&args, "rotation_deg", [0.0, 0.0, 0.0])?;
+            let scale = parse_vec3_opt(&args, "scale", [1.0, 1.0, 1.0])?;
+            let cyclic = args.get("cyclic").and_then(|v| v.as_bool()).unwrap_or(false);
+            let bevel_depth = args.get("bevel_depth").and_then(|v| v.as_f64()).unwrap_or(0.05) as f32;
+            let profile: BevelProfile = if let Some(pv) = args.get("profile") {
+                serde_json::from_value(pv.clone()).map_err(|e| format!("Invalid profile: {}", e))?
+            } else {
+                BevelProfile::default()
+            };
+
+            let mut curve = if let Some(bpv) = args.get("bezier_points") {
+                let bezier_points: Vec<BezierPoint> = serde_json::from_value(bpv.clone())
+                    .map_err(|e| format!("Invalid bezier_points: {}", e))?;
+                CurveObject {
+                    points: bezier_points,
+                    cyclic,
+                    resolution: 12,
+                    bevel_depth: bevel_depth.max(0.0005),
+                    aspect_y: 1.0,
+                    taper_start: 1.0,
+                    taper_end: 1.0,
+                    cap_ends: true,
+                    smooth: true,
+                    up_hint: None,
+                    profile,
+                }
+            } else {
+                let pts: Vec<[f32; 3]> = parse_field(&args, "points")?;
+                CurveObject::from_control_points(&pts, cyclic, bevel_depth, profile)?
+            };
+
+            if let Some(res) = args.get("resolution").and_then(|v| v.as_u64()) {
+                curve.resolution = res as usize;
+            }
+            if let Some(ay) = args.get("aspect_y").and_then(|v| v.as_f64()) {
+                curve.aspect_y = ay as f32;
+            }
+            if let Some(ts) = args.get("taper_start").and_then(|v| v.as_f64()) {
+                curve.taper_start = ts as f32;
+            }
+            if let Some(te) = args.get("taper_end").and_then(|v| v.as_f64()) {
+                curve.taper_end = te as f32;
+            }
+            if let Some(cap) = args.get("cap_ends").and_then(|v| v.as_bool()) {
+                curve.cap_ends = cap;
+            }
+            if let Some(sm) = args.get("smooth").and_then(|v| v.as_bool()) {
+                curve.smooth = sm;
+            }
+            if let Some(uh) = args.get("up_hint") {
+                curve.up_hint = Some(serde_json::from_value(uh.clone()).map_err(|e| e.to_string())?);
+            }
+
+            let created = scene.add_curve(obj_name, curve, location, rotation_deg, scale)?;
+            let stats = scene.evaluated_mesh(&created).map(|m| m.stats());
+            Ok(ToolOutput::ok(
+                format!("Created live curve '{}'", created),
+                json!({ "name": created, "stats": stats }),
+                true,
+            ))
+        }
+
+        "edit_curve" => {
+            let target = resolve_object_name(scene, &args)?;
+            match scene.find_object(&target) {
+                None => return Err(format!("Object '{}' not found", target)),
+                Some(o) if !matches!(o.data, ObjectData::Curve { .. }) => {
+                    return Err(format!("Object '{}' is not a live curve", target));
+                }
+                _ => {}
+            }
+            scene.push_undo(format!("edit_curve:{}", target));
+            let obj = scene.find_object_mut(&target).unwrap();
+            let ObjectData::Curve { curve } = &mut obj.data else {
+                unreachable!();
+            };
+
+            if let Some(bpv) = args.get("bezier_points") {
+                curve.points = serde_json::from_value(bpv.clone())
+                    .map_err(|e| format!("Invalid bezier_points: {}", e))?;
+            }
+            if let Some(up) = args.get("update_point") {
+                let idx = up.get("index").and_then(|v| v.as_u64()).ok_or("update_point requires 'index'")? as usize;
+                let pt = curve.points.get_mut(idx).ok_or_else(|| format!("Control point index {} out of range", idx))?;
+                if let Some(co) = up.get("co") {
+                    pt.co = serde_json::from_value(co.clone()).map_err(|e| e.to_string())?;
+                }
+                if let Some(hl) = up.get("handle_left") {
+                    pt.handle_left = serde_json::from_value(hl.clone()).map_err(|e| e.to_string())?;
+                }
+                if let Some(hr) = up.get("handle_right") {
+                    pt.handle_right = serde_json::from_value(hr.clone()).map_err(|e| e.to_string())?;
+                }
+                if let Some(r) = up.get("radius").and_then(|v| v.as_f64()) {
+                    pt.radius = r as f32;
+                }
+                if let Some(td) = up.get("tilt_deg").and_then(|v| v.as_f64()) {
+                    pt.tilt_deg = td as f32;
+                }
+            }
+            if let Some(c) = args.get("cyclic").and_then(|v| v.as_bool()) { curve.cyclic = c; }
+            if let Some(res) = args.get("resolution").and_then(|v| v.as_u64()) { curve.resolution = res as usize; }
+            if let Some(bd) = args.get("bevel_depth").and_then(|v| v.as_f64()) { curve.bevel_depth = (bd as f32).max(0.0005); }
+            if let Some(ay) = args.get("aspect_y").and_then(|v| v.as_f64()) { curve.aspect_y = ay as f32; }
+            if let Some(ts) = args.get("taper_start").and_then(|v| v.as_f64()) { curve.taper_start = ts as f32; }
+            if let Some(te) = args.get("taper_end").and_then(|v| v.as_f64()) { curve.taper_end = te as f32; }
+            if let Some(cap) = args.get("cap_ends").and_then(|v| v.as_bool()) { curve.cap_ends = cap; }
+            if let Some(sm) = args.get("smooth").and_then(|v| v.as_bool()) { curve.smooth = sm; }
+            if let Some(pv) = args.get("profile") {
+                curve.profile = serde_json::from_value(pv.clone()).map_err(|e| e.to_string())?;
+            }
+
+            let stats = scene.evaluated_mesh(&target).map(|m| m.stats());
+            Ok(ToolOutput::ok(
+                format!("Updated live curve '{}'", target),
+                json!({ "name": target, "stats": stats }),
+                true,
+            ))
+        }
+
+        "convert_curve_to_mesh" => {
+            let target = resolve_object_name(scene, &args)?;
+            let stats = scene.convert_curve_to_mesh(&target)?;
+            Ok(ToolOutput::ok(
+                format!("Converted live curve '{}' to editable mesh", target),
+                json!({ "name": target, "stats": stats }),
                 true,
             ))
         }
@@ -1363,7 +1563,12 @@ pub fn mcp_tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "object": { "type": "string" },
-                    "operation": { "type": "string", "enum": ["make_face", "merge_vertices", "delete", "smooth_vertices", "to_sphere", "flatten", "poke_faces", "triangulate", "recalculate_normals", "flip_normals", "spin", "box_project_uvs", "shade_smooth", "assign_face_group", "set_edge_crease", "symmetrize_x"] },
+                    "operation": { "type": "string", "enum": ["make_face", "merge_vertices", "delete", "smooth_vertices", "to_sphere", "flatten", "poke_faces", "triangulate", "recalculate_normals", "flip_normals", "spin", "box_project_uvs", "shade_smooth", "assign_face_group", "set_edge_crease", "symmetrize_x", "edge_slide", "vert_slide", "grid_fill", "mark_seam", "unwrap_uvs"] },
+                    "clamp": { "type": "boolean" },
+                    "direction": { "type": "array", "items": { "type": "number" } },
+                    "span": { "type": "integer" },
+                    "clear": { "type": "boolean" },
+                    "margin": { "type": "number" },
                     "target": { "type": "string", "enum": ["vertices", "edges", "faces", "only_faces", "dissolve"] },
                     "merge_mode": { "type": "object" },
                     "axis": { "type": "string", "enum": ["x", "y", "z"] },
@@ -1621,6 +1826,93 @@ pub fn mcp_tool_definitions() -> Value {
                     "only_selected": { "type": "boolean" }
                 },
                 "required": ["target_object"]
+            }
+        }),
+        json!({
+            "name": "bisect_mesh",
+            "description": "Planar slice cut across a mesh along (plane_co, plane_no), with optional clear_inner, clear_outer, and fill (caps the cut cross-section).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "object": { "type": "string" },
+                    "plane_co": { "type": "array", "items": { "type": "number" } },
+                    "plane_no": { "type": "array", "items": { "type": "number" } },
+                    "clear_inner": { "type": "boolean" },
+                    "clear_outer": { "type": "boolean" },
+                    "fill": { "type": "boolean" },
+                    "only_selected": { "type": "boolean" }
+                },
+                "required": ["plane_co", "plane_no"]
+            }
+        }),
+        json!({
+            "name": "knife_cut",
+            "description": "Freeform knife cut along a 3D polyline, splitting intersected edges and faces locally.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "object": { "type": "string" },
+                    "points": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } },
+                    "world_space": { "type": "boolean" },
+                    "only_selected": { "type": "boolean" }
+                },
+                "required": ["points"]
+            }
+        }),
+        json!({
+            "name": "add_curve",
+            "description": "Create a live editable Bezier Curve object with bevel profile (circle, square, ribbon, or custom 2D points), handles, taper, and cyclic support.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "points": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } },
+                    "bezier_points": { "type": "array", "items": { "type": "object" } },
+                    "cyclic": { "type": "boolean" },
+                    "resolution": { "type": "integer" },
+                    "bevel_depth": { "type": "number" },
+                    "aspect_y": { "type": "number" },
+                    "taper_start": { "type": "number" },
+                    "taper_end": { "type": "number" },
+                    "cap_ends": { "type": "boolean" },
+                    "smooth": { "type": "boolean" },
+                    "up_hint": { "type": "array", "items": { "type": "number" } },
+                    "profile": { "type": "object" },
+                    "location": { "type": "array", "items": { "type": "number" } },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" } },
+                    "scale": { "type": "array", "items": { "type": "number" } }
+                }
+            }
+        }),
+        json!({
+            "name": "edit_curve",
+            "description": "Modify a live editable Curve object's Bezier control points/handles, bevel_depth, resolution, profile, taper, or cyclic flag.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "object": { "type": "string" },
+                    "bezier_points": { "type": "array", "items": { "type": "object" } },
+                    "update_point": { "type": "object" },
+                    "cyclic": { "type": "boolean" },
+                    "resolution": { "type": "integer" },
+                    "bevel_depth": { "type": "number" },
+                    "aspect_y": { "type": "number" },
+                    "taper_start": { "type": "number" },
+                    "taper_end": { "type": "number" },
+                    "cap_ends": { "type": "boolean" },
+                    "smooth": { "type": "boolean" },
+                    "profile": { "type": "object" }
+                }
+            }
+        }),
+        json!({
+            "name": "convert_curve_to_mesh",
+            "description": "Bake a live editable Curve object into an editable BMesh object.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "object": { "type": "string" }
+                }
             }
         }),
     ])

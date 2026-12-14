@@ -2565,3 +2565,1044 @@ pub fn set_edge_crease(bm: &mut BMesh, crease: f32) -> usize {
     }
     count
 }
+
+// ============================================================================
+// Bisect & Knife Cut
+// ============================================================================
+
+/// Slices the mesh along a plane `(plane_co, plane_no)` with optional clearing of either side and capping.
+pub fn bisect_mesh(
+    bm: &mut BMesh,
+    plane_co: [f32; 3],
+    plane_no: [f32; 3],
+    clear_inner: bool,
+    clear_outer: bool,
+    fill: bool,
+    only_selected: bool,
+) -> Result<SelectionSummary, String> {
+    let p0 = Vec3::from_array(plane_co);
+    let n = Vec3::from_array(plane_no).normalized();
+    if n.length_sq() < 1e-8 {
+        return Err("Bisect plane normal cannot be zero".into());
+    }
+    let eps = 1e-5f32;
+
+    let scoped_faces: HashSet<FaceId> = if only_selected {
+        bm.face_ids()
+            .into_iter()
+            .filter(|&fid| bm.face(fid).map(|f| f.select).unwrap_or(false))
+            .collect()
+    } else {
+        bm.face_ids().into_iter().collect()
+    };
+    if scoped_faces.is_empty() {
+        return Err("No faces in scope for bisect".into());
+    }
+
+    // Collect edges belonging to scoped faces
+    let mut scoped_edges = HashSet::new();
+    for &fid in &scoped_faces {
+        for eid in bm.face_edges(fid) {
+            scoped_edges.insert(eid);
+        }
+    }
+
+    let mut cut_verts: HashSet<VertId> = HashSet::new();
+    for vid in bm.vert_ids() {
+        if let Some(v) = bm.vert(vid) {
+            if (v.pos - p0).dot(n).abs() <= eps {
+                cut_verts.insert(vid);
+            }
+        }
+    }
+
+    // 1. Split every scoped edge that strictly straddles the plane
+    let edge_list: Vec<EdgeId> = scoped_edges.into_iter().collect();
+    for eid in edge_list {
+        let Some(e) = bm.edge(eid) else { continue };
+        let (Some(v1), Some(v2)) = (bm.vert(e.v1), bm.vert(e.v2)) else {
+            continue;
+        };
+        let d1 = (v1.pos - p0).dot(n);
+        let d2 = (v2.pos - p0).dot(n);
+        if (d1 < -eps && d2 > eps) || (d1 > eps && d2 < -eps) {
+            let t = (d1 / (d1 - d2)).clamp(1e-4, 1.0 - 1e-4);
+            if let Ok((mid_v, _, _)) = bm.split_edge(eid, t) {
+                cut_verts.insert(mid_v);
+            }
+        }
+    }
+
+    // 2. Split every face that contains 2+ vertices on the cut plane
+    let mut cut_edges: HashSet<EdgeId> = HashSet::new();
+    let mut face_queue: Vec<FaceId> = bm.face_ids();
+    let mut processed_splits = 0usize;
+    while let Some(fid) = face_queue.pop() {
+        if processed_splits > 50_000 {
+            break;
+        }
+        if only_selected && !scoped_faces.contains(&fid) {
+            continue;
+        }
+        let fverts = bm.face_verts(fid);
+        let fn_len = fverts.len();
+        if fn_len < 4 {
+            continue;
+        }
+        let on_plane: Vec<(usize, VertId)> = fverts
+            .iter()
+            .enumerate()
+            .filter(|&(_, vid)| cut_verts.contains(vid))
+            .map(|(idx, &vid)| (idx, vid))
+            .collect();
+        if on_plane.len() < 2 {
+            continue;
+        }
+
+        // Find a pair of non-adjacent on-plane vertices that separates + and - vertices
+        let mut chosen: Option<(VertId, VertId)> = None;
+        'outer: for i in 0..on_plane.len() {
+            for j in (i + 1)..on_plane.len() {
+                let (ia, va) = on_plane[i];
+                let (ib, vb) = on_plane[j];
+                if (ia + 1) % fn_len == ib || (ib + 1) % fn_len == ia {
+                    continue;
+                }
+                // Check if chord splits positive from negative side
+                let mut side_a_pos = false;
+                let mut side_a_neg = false;
+                let mut k = (ia + 1) % fn_len;
+                while k != ib {
+                    let d = (bm.vert(fverts[k]).unwrap().pos - p0).dot(n);
+                    if d > eps { side_a_pos = true; }
+                    if d < -eps { side_a_neg = true; }
+                    k = (k + 1) % fn_len;
+                }
+                if !(side_a_pos && side_a_neg) && (side_a_pos || side_a_neg) {
+                    chosen = Some((va, vb));
+                    break 'outer;
+                }
+            }
+        }
+        if let Some((va, vb)) = chosen {
+            if let Ok((f1, f2, new_e)) = bm.split_face(fid, va, vb) {
+                cut_edges.insert(new_e);
+                processed_splits += 1;
+                face_queue.push(f1);
+                face_queue.push(f2);
+            }
+        }
+    }
+
+    // Also mark any existing edges whose endpoints are both on the cut plane
+    for eid in bm.edge_ids() {
+        if let Some(e) = bm.edge(eid) {
+            if cut_verts.contains(&e.v1) && cut_verts.contains(&e.v2) {
+                cut_edges.insert(eid);
+            }
+        }
+    }
+
+    // 3. Optionally clear inner (d < 0) or outer (d > 0) faces
+    if clear_inner || clear_outer {
+        let to_remove: Vec<FaceId> = bm
+            .face_ids()
+            .into_iter()
+            .filter(|&fid| {
+                let c = bm.face_centroid(fid);
+                let d = (c - p0).dot(n);
+                (clear_inner && d < -eps) || (clear_outer && d > eps)
+            })
+            .collect();
+        for fid in to_remove {
+            bm.remove_face(fid, true);
+        }
+    }
+
+    // 4. Optionally fill boundary loops lying on the cut plane
+    if fill {
+        let boundary_edges: Vec<EdgeId> = bm
+            .edge_ids()
+            .into_iter()
+            .filter(|&eid| {
+                if let Some(e) = bm.edge(eid) {
+                    e.loops.len() == 1
+                        && cut_verts.contains(&e.v1)
+                        && cut_verts.contains(&e.v2)
+                } else {
+                    false
+                }
+            })
+            .collect();
+
+        let loops = trace_closed_edge_loops(bm, &boundary_edges);
+        let desired_n = if clear_inner && !clear_outer { -n } else { n };
+        for mut vloop in loops {
+            if vloop.len() < 3 {
+                continue;
+            }
+            let pts: Vec<Vec3> = vloop
+                .iter()
+                .filter_map(|&v| bm.vert(v).map(|bv| bv.pos))
+                .collect();
+            let fnorm = polygon_normal_newell(&pts);
+            if fnorm.dot(desired_n) < 0.0 {
+                vloop.reverse();
+            }
+            let _ = bm.add_face(&vloop);
+        }
+    }
+
+    clear_selection(bm);
+    for eid in cut_edges {
+        if let Some(e) = bm.edge_mut(eid) {
+            e.select = true;
+            let (v1, v2) = (e.v1, e.v2);
+            if let Some(bv1) = bm.vert_mut(v1) { bv1.select = true; }
+            if let Some(bv2) = bm.vert_mut(v2) { bv2.select = true; }
+        }
+    }
+    bm.select_mode = SelectMode::Edge;
+    bm.recompute_normals();
+    flush_selection(bm);
+    Ok(summarize_selection(bm))
+}
+
+/// Freeform knife cut along a 3D polyline, splitting intersected edges and faces locally.
+pub fn knife_cut(
+    bm: &mut BMesh,
+    points: &[[f32; 3]],
+    world_mat: &Mat4,
+    world_space: bool,
+    only_selected: bool,
+) -> Result<SelectionSummary, String> {
+    if points.len() < 2 {
+        return Err("Knife cut requires at least 2 points".into());
+    }
+    let inv_world = world_mat.inverse().unwrap_or(Mat4::IDENTITY);
+    let local_pts: Vec<Vec3> = points
+        .iter()
+        .map(|&p| {
+            let v = Vec3::from_array(p);
+            if world_space {
+                inv_world.transform_point(v)
+            } else {
+                v
+            }
+        })
+        .collect();
+
+    bm.recompute_normals();
+    let eps = 1e-5f32;
+    let mut all_cut_edges: HashSet<EdgeId> = HashSet::new();
+
+    for seg in local_pts.windows(2) {
+        let a = seg[0];
+        let b = seg[1];
+        let seg_vec = b - a;
+        let seg_len = seg_vec.length();
+        if seg_len < 1e-6 {
+            continue;
+        }
+        let seg_dir = seg_vec / seg_len;
+        let seg_mid = a.lerp(b, 0.5);
+        let search_r = (seg_len * 0.65).max(0.15);
+
+        // Estimate local surface normal from faces near the segment
+        let mut avg_norm = Vec3::ZERO;
+        let mut scoped_faces = HashSet::new();
+        for fid in bm.face_ids() {
+            let Some(f) = bm.face(fid) else { continue };
+            if only_selected && !f.select {
+                continue;
+            }
+            let c = bm.face_centroid(fid);
+            if c.distance(seg_mid) <= search_r + seg_len {
+                scoped_faces.insert(fid);
+                let w = 1.0 / (c.distance(seg_mid) + 0.05);
+                avg_norm += f.normal * w;
+            }
+        }
+        if scoped_faces.is_empty() {
+            continue;
+        }
+        let surf_n = avg_norm.normalized_or(Vec3::Z);
+        let mut cut_n = seg_dir.cross(surf_n);
+        if cut_n.length_sq() < 1e-6 {
+            cut_n = seg_dir.cross(Vec3::Z);
+            if cut_n.length_sq() < 1e-6 {
+                cut_n = seg_dir.cross(Vec3::X);
+            }
+        }
+        let cut_n = cut_n.normalized();
+
+        // Collect edges of scoped faces and split those crossing the segment's cutting plane within the segment span
+        let mut scoped_edges = HashSet::new();
+        for &fid in &scoped_faces {
+            for eid in bm.face_edges(fid) {
+                scoped_edges.insert(eid);
+            }
+        }
+
+        let mut seg_cut_verts: HashSet<VertId> = HashSet::new();
+        for eid in scoped_edges {
+            let Some(e) = bm.edge(eid) else { continue };
+            let (Some(v1), Some(v2)) = (bm.vert(e.v1), bm.vert(e.v2)) else {
+                continue;
+            };
+            let d1 = (v1.pos - a).dot(cut_n);
+            let d2 = (v2.pos - a).dot(cut_n);
+            if d1.abs() <= eps {
+                let along = (v1.pos - a).dot(seg_dir);
+                if along >= -0.05 * seg_len && along <= 1.05 * seg_len {
+                    seg_cut_verts.insert(e.v1);
+                }
+            }
+            if d2.abs() <= eps {
+                let along = (v2.pos - a).dot(seg_dir);
+                if along >= -0.05 * seg_len && along <= 1.05 * seg_len {
+                    seg_cut_verts.insert(e.v2);
+                }
+            }
+            if (d1 < -eps && d2 > eps) || (d1 > eps && d2 < -eps) {
+                let t = (d1 / (d1 - d2)).clamp(1e-4, 1.0 - 1e-4);
+                let hit_pt = v1.pos.lerp(v2.pos, t);
+                let along = (hit_pt - a).dot(seg_dir);
+                let perp_surf = (hit_pt - a - seg_dir * along).length();
+                if along >= -0.05 * seg_len
+                    && along <= 1.05 * seg_len
+                    && perp_surf <= search_r * 2.5
+                {
+                    if let Ok((mid_v, _, _)) = bm.split_edge(eid, t) {
+                        seg_cut_verts.insert(mid_v);
+                    }
+                }
+            }
+        }
+
+        // Split faces containing 2+ cut vertices from this segment
+        let mut fqueue: Vec<FaceId> = scoped_faces.into_iter().collect();
+        let mut guard = 0usize;
+        while let Some(fid) = fqueue.pop() {
+            if guard > 10_000 {
+                break;
+            }
+            let fverts = bm.face_verts(fid);
+            let n = fverts.len();
+            if n < 4 {
+                continue;
+            }
+            let on_cut: Vec<(usize, VertId)> = fverts
+                .iter()
+                .enumerate()
+                .filter(|&(_, v)| seg_cut_verts.contains(v))
+                .map(|(i, &v)| (i, v))
+                .collect();
+            if on_cut.len() < 2 {
+                continue;
+            }
+            let mut split_pair = None;
+            'pair: for i in 0..on_cut.len() {
+                for j in (i + 1)..on_cut.len() {
+                    let (ia, va) = on_cut[i];
+                    let (ib, vb) = on_cut[j];
+                    if (ia + 1) % n != ib && (ib + 1) % n != ia {
+                        split_pair = Some((va, vb));
+                        break 'pair;
+                    }
+                }
+            }
+            if let Some((va, vb)) = split_pair {
+                if let Ok((f1, f2, new_e)) = bm.split_face(fid, va, vb) {
+                    all_cut_edges.insert(new_e);
+                    guard += 1;
+                    fqueue.push(f1);
+                    fqueue.push(f2);
+                }
+            }
+        }
+    }
+
+    clear_selection(bm);
+    for eid in all_cut_edges {
+        if let Some(e) = bm.edge_mut(eid) {
+            e.select = true;
+            let (v1, v2) = (e.v1, e.v2);
+            if let Some(bv1) = bm.vert_mut(v1) { bv1.select = true; }
+            if let Some(bv2) = bm.vert_mut(v2) { bv2.select = true; }
+        }
+    }
+    bm.select_mode = SelectMode::Edge;
+    bm.recompute_normals();
+    flush_selection(bm);
+    Ok(summarize_selection(bm))
+}
+
+// ============================================================================
+// Edge Slide & Vertex Slide
+// ============================================================================
+
+/// Slides selected edges along their adjacent non-selected rail edges without distorting the silhouette.
+pub fn edge_slide(bm: &mut BMesh, factor: f32, clamp: bool) -> Result<SelectionSummary, String> {
+    let f = if clamp { factor.clamp(-1.0, 1.0) } else { factor };
+    let sel_edges: HashSet<EdgeId> = bm
+        .edge_ids()
+        .into_iter()
+        .filter(|&eid| bm.edge(eid).map(|e| e.select).unwrap_or(false))
+        .collect();
+    if sel_edges.is_empty() {
+        return Err("No edges selected for edge_slide".into());
+    }
+
+    let mut sel_verts: HashSet<VertId> = HashSet::new();
+    let mut adj_sel: HashMap<VertId, Vec<VertId>> = HashMap::new();
+    for &eid in &sel_edges {
+        let Some(e) = bm.edge(eid) else { continue };
+        sel_verts.insert(e.v1);
+        sel_verts.insert(e.v2);
+        adj_sel.entry(e.v1).or_default().push(e.v2);
+        adj_sel.entry(e.v2).or_default().push(e.v1);
+    }
+
+    // For each vertex, find its two most-opposite non-selected rail neighbors: (pos_rail, neg_rail)
+    let mut rails: HashMap<VertId, (Option<VertId>, Option<VertId>)> = HashMap::new();
+    for &vid in &sel_verts {
+        let Some(v) = bm.vert(vid) else { continue };
+        let non_sel: Vec<VertId> = v
+            .edges
+            .iter()
+            .filter(|eid| !sel_edges.contains(eid))
+            .filter_map(|&eid| bm.edge(eid).and_then(|e| e.other_vert(vid)))
+            .collect();
+        if non_sel.is_empty() {
+            continue;
+        }
+        if non_sel.len() == 1 {
+            rails.insert(vid, (Some(non_sel[0]), None));
+        } else {
+            let mut best_pair = (non_sel[0], non_sel[1]);
+            let mut min_dot = f32::INFINITY;
+            for i in 0..non_sel.len() {
+                let d1 = (bm.vert(non_sel[i]).unwrap().pos - v.pos).normalized_or(Vec3::X);
+                for j in (i + 1)..non_sel.len() {
+                    let d2 = (bm.vert(non_sel[j]).unwrap().pos - v.pos).normalized_or(Vec3::Y);
+                    let dp = d1.dot(d2);
+                    if dp < min_dot {
+                        min_dot = dp;
+                        best_pair = (non_sel[i], non_sel[j]);
+                    }
+                }
+            }
+            rails.insert(vid, (Some(best_pair.0), Some(best_pair.1)));
+        }
+    }
+
+    // Propagate consistent positive-side rail direction across connected selected edge chains
+    let mut visited = HashSet::new();
+    let mut oriented: HashMap<VertId, (Option<VertId>, Option<VertId>)> = HashMap::new();
+    let vert_list: Vec<VertId> = sel_verts.iter().copied().collect();
+    for start in vert_list {
+        if visited.contains(&start) || !rails.contains_key(&start) {
+            continue;
+        }
+        let mut queue = std::collections::VecDeque::new();
+        visited.insert(start);
+        oriented.insert(start, rails[&start]);
+        queue.push_back(start);
+
+        while let Some(cur) = queue.pop_front() {
+            let cur_pos = bm.vert(cur).unwrap().pos;
+            let (c_pos_v, c_neg_v) = oriented[&cur];
+            let cur_dir = match (c_pos_v, c_neg_v) {
+                (Some(pv), _) => (bm.vert(pv).unwrap().pos - cur_pos).normalized_or(Vec3::Z),
+                (None, Some(nv)) => (cur_pos - bm.vert(nv).unwrap().pos).normalized_or(Vec3::Z),
+                _ => Vec3::Z,
+            };
+
+            if let Some(nbs) = adj_sel.get(&cur) {
+                for &nb in nbs {
+                    if visited.contains(&nb) {
+                        continue;
+                    }
+                    let Some(&(r0, r1)) = rails.get(&nb) else {
+                        continue;
+                    };
+                    let nb_pos = bm.vert(nb).unwrap().pos;
+                    let d0 = r0
+                        .map(|v| (bm.vert(v).unwrap().pos - nb_pos).normalized_or(Vec3::ZERO))
+                        .unwrap_or(Vec3::ZERO);
+                    let d1 = r1
+                        .map(|v| (bm.vert(v).unwrap().pos - nb_pos).normalized_or(Vec3::ZERO))
+                        .unwrap_or(Vec3::ZERO);
+                    let pair = if d1.dot(cur_dir) > d0.dot(cur_dir) {
+                        (r1, r0)
+                    } else {
+                        (r0, r1)
+                    };
+                    visited.insert(nb);
+                    oriented.insert(nb, pair);
+                    queue.push_back(nb);
+                }
+            }
+        }
+    }
+
+    let mut updates = Vec::new();
+    for (vid, (pos_v, neg_v)) in oriented {
+        let p = bm.vert(vid).unwrap().pos;
+        let target = if f >= 0.0 { pos_v } else { neg_v };
+        if let Some(tv) = target {
+            let tp = bm.vert(tv).unwrap().pos;
+            updates.push((vid, p + (tp - p) * f.abs()));
+        } else if let Some(ov) = if f >= 0.0 { neg_v } else { pos_v } {
+            // Extrapolate opposite if only one rail exists and not clamped
+            if !clamp {
+                let op = bm.vert(ov).unwrap().pos;
+                updates.push((vid, p - (op - p) * f.abs()));
+            }
+        }
+    }
+    for (vid, np) in updates {
+        if let Some(v) = bm.vert_mut(vid) {
+            v.pos = np;
+        }
+    }
+    bm.recompute_normals();
+    Ok(summarize_selection(bm))
+}
+
+/// Slides selected vertices strictly along their incident edges (optionally guided by `direction`).
+pub fn vert_slide(
+    bm: &mut BMesh,
+    factor: f32,
+    clamp: bool,
+    direction: Option<[f32; 3]>,
+) -> Result<SelectionSummary, String> {
+    let f = if clamp { factor.clamp(-1.0, 1.0) } else { factor };
+    let sel_verts: Vec<VertId> = bm
+        .vert_ids()
+        .into_iter()
+        .filter(|&vid| bm.vert(vid).map(|v| v.select).unwrap_or(false))
+        .collect();
+    if sel_verts.is_empty() {
+        return Err("No vertices selected for vert_slide".into());
+    }
+    let dir_hint = direction.map(|d| Vec3::from_array(d).normalized_or(Vec3::X));
+
+    let mut updates = Vec::new();
+    for vid in sel_verts {
+        let Some(v) = bm.vert(vid) else { continue };
+        let nbs: Vec<VertId> = v
+            .edges
+            .iter()
+            .filter_map(|&eid| bm.edge(eid).and_then(|e| e.other_vert(vid)))
+            .collect();
+        if nbs.is_empty() {
+            continue;
+        }
+        let chosen = if let Some(hint) = dir_hint {
+            let target_dir = if f >= 0.0 { hint } else { -hint };
+            nbs.into_iter().max_by(|&a, &b| {
+                let da = (bm.vert(a).unwrap().pos - v.pos).normalized_or(Vec3::ZERO).dot(target_dir);
+                let db = (bm.vert(b).unwrap().pos - v.pos).normalized_or(Vec3::ZERO).dot(target_dir);
+                da.total_cmp(&db)
+            })
+        } else if f >= 0.0 {
+            Some(nbs[0])
+        } else {
+            Some(*nbs.last().unwrap())
+        };
+        if let Some(tv) = chosen {
+            let tp = bm.vert(tv).unwrap().pos;
+            updates.push((vid, v.pos + (tp - v.pos) * f.abs()));
+        }
+    }
+    for (vid, np) in updates {
+        if let Some(v) = bm.vert_mut(vid) {
+            v.pos = np;
+        }
+    }
+    bm.recompute_normals();
+    Ok(summarize_selection(bm))
+}
+
+// ============================================================================
+// Structured Grid Fill (Coons Patch Quad Grid)
+// ============================================================================
+
+/// Fills a selected closed boundary loop (even vertex count >= 4) with a smooth Coons-patch quad grid.
+pub fn grid_fill(
+    bm: &mut BMesh,
+    span: Option<usize>,
+    offset: usize,
+) -> Result<SelectionSummary, String> {
+    let sel_edges: Vec<EdgeId> = bm
+        .edge_ids()
+        .into_iter()
+        .filter(|&eid| bm.edge(eid).map(|e| e.select).unwrap_or(false))
+        .collect();
+    if sel_edges.len() < 4 {
+        return Err("Grid fill requires a closed loop of at least 4 selected edges".into());
+    }
+
+    let loops = trace_closed_edge_loops(bm, &sel_edges);
+    let mut vloop = loops
+        .into_iter()
+        .max_by_key(|l| l.len())
+        .ok_or("Selected edges do not form a closed loop for grid_fill")?;
+
+    let n = vloop.len();
+    if n < 4 || n % 2 != 0 {
+        return Err(format!(
+            "Grid fill requires an even closed loop of >= 4 vertices (got {})",
+            n
+        ));
+    }
+
+    let rot = offset % n;
+    vloop.rotate_left(rot);
+
+    let half = n / 2;
+    let cols = match span {
+        Some(s) if s >= 1 && s < half => s,
+        Some(s) => {
+            return Err(format!(
+                "Invalid span {} for loop of {} vertices (must be 1..{})",
+                s, n, half
+            ))
+        }
+        None => (half / 2).max(1),
+    };
+    let rows = half - cols;
+
+    // Boundary chains:
+    // bottom: 0..=cols
+    // right:  cols..=(cols + rows)
+    // top:    (cols + rows)..=(2*cols + rows), reversed so index 0..=cols matches left->right
+    // left:   (2*cols + rows)..n + [0], reversed so index 0..=rows matches bottom->top
+    let mut grid: Vec<Vec<VertId>> = vec![vec![VertId(0); cols + 1]; rows + 1];
+    for i in 0..=cols {
+        grid[0][i] = vloop[i];
+        grid[rows][cols - i] = vloop[(cols + rows + i) % n];
+    }
+    for j in 0..=rows {
+        grid[j][cols] = vloop[(cols + j) % n];
+        grid[rows - j][0] = vloop[(2 * cols + rows + j) % n];
+    }
+
+    let p00 = bm.vert(grid[0][0]).unwrap().pos;
+    let p10 = bm.vert(grid[0][cols]).unwrap().pos;
+    let p01 = bm.vert(grid[rows][0]).unwrap().pos;
+    let p11 = bm.vert(grid[rows][cols]).unwrap().pos;
+
+    // Coons patch bilinear interpolation for interior vertices
+    for j in 1..rows {
+        let v = j as f32 / rows as f32;
+        let left_p = bm.vert(grid[j][0]).unwrap().pos;
+        let right_p = bm.vert(grid[j][cols]).unwrap().pos;
+        for i in 1..cols {
+            let u = i as f32 / cols as f32;
+            let bot_p = bm.vert(grid[0][i]).unwrap().pos;
+            let top_p = bm.vert(grid[rows][i]).unwrap().pos;
+            let bilinear = p00 * ((1.0 - u) * (1.0 - v))
+                + p10 * (u * (1.0 - v))
+                + p01 * ((1.0 - u) * v)
+                + p11 * (u * v);
+            let coons = bot_p * (1.0 - v) + top_p * v + left_p * (1.0 - u) + right_p * u - bilinear;
+            grid[j][i] = bm.add_vert(coons);
+        }
+    }
+
+    // Check desired winding against an existing adjacent face on the boundary edge (vloop[0] -> vloop[1])
+    let mut flip_grid = false;
+    if let Some(eid) = bm.find_edge(vloop[0], vloop[1]) {
+        if let Some(&adj_fid) = bm.edge_faces(eid).first() {
+            let adj_verts = bm.face_verts(adj_fid);
+            for k in 0..adj_verts.len() {
+                if adj_verts[k] == vloop[0] && adj_verts[(k + 1) % adj_verts.len()] == vloop[1] {
+                    // Existing face traverses vloop[0]->vloop[1]; our new face must traverse opposite!
+                    flip_grid = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    clear_selection(bm);
+    for j in 0..rows {
+        for i in 0..cols {
+            let quad = if flip_grid {
+                [grid[j][i], grid[j + 1][i], grid[j + 1][i + 1], grid[j][i + 1]]
+            } else {
+                [grid[j][i], grid[j][i + 1], grid[j + 1][i + 1], grid[j + 1][i]]
+            };
+            if let Ok(nf) = bm.add_face(&quad) {
+                if let Some(f) = bm.face_mut(nf) {
+                    f.select = true;
+                }
+            }
+        }
+    }
+
+    bm.select_mode = SelectMode::Face;
+    bm.recompute_normals();
+    flush_selection(bm);
+    Ok(summarize_selection(bm))
+}
+
+fn trace_closed_edge_loops(bm: &BMesh, edges: &[EdgeId]) -> Vec<Vec<VertId>> {
+    let mut adj: HashMap<VertId, Vec<(VertId, EdgeId)>> = HashMap::new();
+    for &eid in edges {
+        let Some(e) = bm.edge(eid) else { continue };
+        adj.entry(e.v1).or_default().push((e.v2, eid));
+        adj.entry(e.v2).or_default().push((e.v1, eid));
+    }
+    let mut used_edges = HashSet::new();
+    let mut loops = Vec::new();
+
+    for &start_eid in edges {
+        if used_edges.contains(&start_eid) {
+            continue;
+        }
+        let Some(se) = bm.edge(start_eid) else { continue };
+        let start_v = se.v1;
+        let mut cur_v = se.v2;
+        used_edges.insert(start_eid);
+        let mut chain = vec![start_v];
+
+        while cur_v != start_v {
+            chain.push(cur_v);
+            let next = adj
+                .get(&cur_v)
+                .and_then(|nbs| nbs.iter().find(|(_, eid)| !used_edges.contains(eid)).copied());
+            match next {
+                Some((nv, neid)) => {
+                    used_edges.insert(neid);
+                    cur_v = nv;
+                }
+                None => break,
+            }
+        }
+        if cur_v == start_v && chain.len() >= 3 {
+            loops.push(chain);
+        }
+    }
+    loops
+}
+
+// ============================================================================
+// Seam Marking & LSCM Seam-Based UV Unwrapping + Island Packing
+// ============================================================================
+
+/// Marks or clears UV seam flags on all currently selected edges.
+pub fn mark_seam(bm: &mut BMesh, clear: bool) -> usize {
+    let mut count = 0;
+    for eid in bm.edge_ids() {
+        if let Some(e) = bm.edge_mut(eid) {
+            if e.select {
+                e.seam = !clear;
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// Unwraps mesh faces into UV islands split along `BMEdge.seam` using LSCM conformal flattening
+/// and packs all islands into `[margin, 1 - margin]^2`.
+pub fn unwrap_uvs(bm: &mut BMesh, margin: f32, only_selected: bool) -> Result<usize, String> {
+    let target_faces: Vec<FaceId> = bm
+        .face_ids()
+        .into_iter()
+        .filter(|&fid| !only_selected || bm.face(fid).map(|f| f.select).unwrap_or(false))
+        .collect();
+    if target_faces.is_empty() {
+        return Err("No faces available for UV unwrapping".into());
+    }
+    let target_set: HashSet<FaceId> = target_faces.iter().copied().collect();
+
+    // 1. Partition target faces into islands separated by seam edges
+    let mut visited = HashSet::new();
+    let mut islands: Vec<Vec<FaceId>> = Vec::new();
+    for &seed in &target_faces {
+        if visited.contains(&seed) {
+            continue;
+        }
+        let mut queue = std::collections::VecDeque::new();
+        let mut island = Vec::new();
+        visited.insert(seed);
+        queue.push_back(seed);
+        while let Some(fid) = queue.pop_front() {
+            island.push(fid);
+            for eid in bm.face_edges(fid) {
+                let Some(e) = bm.edge(eid) else { continue };
+                if e.seam {
+                    continue;
+                }
+                for adj in bm.edge_faces(eid) {
+                    if target_set.contains(&adj) && visited.insert(adj) {
+                        queue.push_back(adj);
+                    }
+                }
+            }
+        }
+        islands.push(island);
+    }
+
+    // 2. Flatten each island with LSCM conformal mapping
+    struct PackedIsland {
+        faces: Vec<FaceId>,
+        uvs: HashMap<VertId, Vec2>,
+        min_uv: Vec2,
+        size: Vec2,
+    }
+
+    let mut solved_islands: Vec<PackedIsland> = Vec::with_capacity(islands.len());
+    for island_faces in islands {
+        let mut island_verts: Vec<VertId> = Vec::new();
+        let mut v_to_local: HashMap<VertId, usize> = HashMap::new();
+        let mut avg_n = Vec3::ZERO;
+        let mut tris_local: Vec<([usize; 3], [Vec2; 3], f32)> = Vec::new();
+        let mut area_3d = 0.0f32;
+
+        for &fid in &island_faces {
+            let fverts = bm.face_verts(fid);
+            if fverts.len() < 3 {
+                continue;
+            }
+            for &vid in &fverts {
+                if let std::collections::hash_map::Entry::Vacant(e) = v_to_local.entry(vid) {
+                    let idx = island_verts.len();
+                    e.insert(idx);
+                    island_verts.push(vid);
+                }
+            }
+            let pts: Vec<Vec3> = fverts.iter().map(|&v| bm.vert(v).unwrap().pos).collect();
+            let fn_vec = polygon_normal_newell(&pts);
+            avg_n += fn_vec;
+            for tri in ear_clip_triangulate(&pts, fn_vec) {
+                let p0 = pts[tri[0]];
+                let p1 = pts[tri[1]];
+                let p2 = pts[tri[2]];
+                let e1 = p1 - p0;
+                let e2 = p2 - p0;
+                let cross = e1.cross(e2);
+                let area = 0.5 * cross.length();
+                if area < 1e-8 {
+                    continue;
+                }
+                area_3d += area;
+                let x_ax = e1.normalized();
+                let n_ax = cross.normalized();
+                let y_ax = n_ax.cross(x_ax).normalized();
+                let q0 = Vec2::ZERO;
+                let q1 = Vec2::new(e1.length(), 0.0);
+                let q2 = Vec2::new(e2.dot(x_ax), e2.dot(y_ax));
+                let l0 = v_to_local[&fverts[tri[0]]];
+                let l1 = v_to_local[&fverts[tri[1]]];
+                let l2 = v_to_local[&fverts[tri[2]]];
+                tris_local.push(([l0, l1, l2], [q0, q1, q2], area));
+            }
+        }
+
+        let nv = island_verts.len();
+        if nv < 2 {
+            continue;
+        }
+
+        // Build initial planar tangent projection
+        let n_avg = avg_n.normalized_or(Vec3::Z);
+        let ref_up = if n_avg.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+        let t_u = ref_up.cross(n_avg).normalized_or(Vec3::X);
+        let t_v = n_avg.cross(t_u).normalized_or(Vec3::Y);
+
+        let mut uv: Vec<Vec2> = island_verts
+            .iter()
+            .map(|&vid| {
+                let p = bm.vert(vid).unwrap().pos;
+                Vec2::new(p.dot(t_u), p.dot(t_v))
+            })
+            .collect();
+
+        // Pin the two vertices furthest apart along t_u
+        let (mut pin_a, mut pin_b) = (0usize, 1usize);
+        let (mut min_u, mut max_u) = (f32::INFINITY, f32::NEG_INFINITY);
+        for (idx, p2) in uv.iter().enumerate() {
+            if p2.x < min_u {
+                min_u = p2.x;
+                pin_a = idx;
+            }
+            if p2.x > max_u {
+                max_u = p2.x;
+                pin_b = idx;
+            }
+        }
+        if pin_a == pin_b {
+            pin_b = (pin_a + 1) % nv;
+        }
+        let span_dist = bm
+            .vert(island_verts[pin_a])
+            .unwrap()
+            .pos
+            .distance(bm.vert(island_verts[pin_b]).unwrap().pos)
+            .max(1e-4);
+        uv[pin_a] = Vec2::ZERO;
+        uv[pin_b] = Vec2::new(span_dist, 0.0);
+
+        // Iterative LSCM Gauss-Seidel relaxation on conformal energy
+        if nv > 2 && !tris_local.is_empty() {
+            // Precompute per-triangle complex gradient coefficients (dx, dy)
+            struct TriCoeff {
+                idx: [usize; 3],
+                dx: [f32; 3],
+                dy: [f32; 3],
+                w: f32,
+            }
+            let mut coeffs = Vec::with_capacity(tris_local.len());
+            let mut vert_tris: Vec<Vec<usize>> = vec![Vec::new(); nv];
+            for (idx, q, area) in &tris_local {
+                let d2 = 2.0 * area;
+                let dx = [q[1].y - q[2].y, q[2].y - q[0].y, q[0].y - q[1].y];
+                let dy = [q[2].x - q[1].x, q[0].x - q[2].x, q[1].x - q[0].x];
+                let ci = coeffs.len();
+                coeffs.push(TriCoeff {
+                    idx: *idx,
+                    dx,
+                    dy,
+                    w: 1.0 / d2.max(1e-6),
+                });
+                for &v_i in idx {
+                    vert_tris[v_i].push(ci);
+                }
+            }
+
+            let iters = (nv * 2).clamp(24, 90);
+            for _ in 0..iters {
+                for vi in 0..nv {
+                    if vi == pin_a || vi == pin_b {
+                        continue;
+                    }
+                    let mut diag = 0.0f32;
+                    let mut rhs_u = 0.0f32;
+                    let mut rhs_v = 0.0f32;
+                    for &ci in &vert_tris[vi] {
+                        let tc = &coeffs[ci];
+                        let k = if tc.idx[0] == vi {
+                            0
+                        } else if tc.idx[1] == vi {
+                            1
+                        } else {
+                            2
+                        };
+                        let ak = tc.dx[k];
+                        let bk = tc.dy[k];
+                        let w = tc.w;
+                        diag += w * (ak * ak + bk * bk);
+                        for j in 0..3 {
+                            if j == k {
+                                continue;
+                            }
+                            let vj = tc.idx[j];
+                            let aj = tc.dx[j];
+                            let bj = tc.dy[j];
+                            let uj = uv[vj].x;
+                            let vj_y = uv[vj].y;
+                            // Minimize |(dx*u - dy*v)|^2 + |(dy*u + dx*v)|^2
+                            rhs_u -= w * ((ak * aj + bk * bj) * uj + (bk * aj - ak * bj) * vj_y);
+                            rhs_v -= w * ((ak * bj - bk * aj) * uj + (ak * aj + bk * bj) * vj_y);
+                        }
+                    }
+                    if diag > 1e-8 {
+                        uv[vi] = Vec2::new(rhs_u / diag, rhs_v / diag);
+                    }
+                }
+            }
+        }
+
+        // Normalize island scale to match true 3D surface area
+        let mut area_2d = 0.0f32;
+        for (idx, _, _) in &tris_local {
+            let a = uv[idx[0]];
+            let b = uv[idx[1]];
+            let c = uv[idx[2]];
+            area_2d += 0.5 * ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)).abs();
+        }
+        let scale_factor = if area_2d > 1e-8 && area_3d > 1e-8 {
+            (area_3d / area_2d).sqrt()
+        } else {
+            1.0
+        };
+
+        let mut min_uv = Vec2::new(f32::INFINITY, f32::INFINITY);
+        let mut max_uv = Vec2::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
+        let mut uv_map = HashMap::with_capacity(nv);
+        for (i, &vid) in island_verts.iter().enumerate() {
+            let p = uv[i] * scale_factor;
+            min_uv.x = min_uv.x.min(p.x);
+            min_uv.y = min_uv.y.min(p.y);
+            max_uv.x = max_uv.x.max(p.x);
+            max_uv.y = max_uv.y.max(p.y);
+            uv_map.insert(vid, p);
+        }
+        let size = Vec2::new((max_uv.x - min_uv.x).max(1e-4), (max_uv.y - min_uv.y).max(1e-4));
+        solved_islands.push(PackedIsland {
+            faces: island_faces,
+            uvs: uv_map,
+            min_uv,
+            size,
+        });
+    }
+
+    // 3. Shelf-pack all islands into [margin, 1 - margin]^2
+    let pad = margin.clamp(0.0, 0.1);
+    solved_islands.sort_by(|a, b| b.size.y.total_cmp(&a.size.y));
+
+    let total_area: f32 = solved_islands.iter().map(|i| i.size.x * i.size.y).sum();
+    let max_w: f32 = solved_islands.iter().map(|i| i.size.x).fold(0.0, f32::max);
+    let target_row_w = (total_area.sqrt() * 1.15).max(max_w).max(1e-4);
+    let gap = target_row_w * (pad * 1.5).max(0.01);
+
+    let mut placements: Vec<Vec2> = Vec::with_capacity(solved_islands.len());
+    let mut cur_x = 0.0f32;
+    let mut cur_y = 0.0f32;
+    let mut row_h = 0.0f32;
+    let mut used_w = 0.0f32;
+
+    for isl in &solved_islands {
+        if cur_x > 0.0 && cur_x + isl.size.x > target_row_w {
+            cur_x = 0.0;
+            cur_y += row_h + gap;
+            row_h = 0.0;
+        }
+        placements.push(Vec2::new(cur_x, cur_y));
+        cur_x += isl.size.x + gap;
+        used_w = used_w.max(cur_x);
+        row_h = row_h.max(isl.size.y);
+    }
+    let used_h = (cur_y + row_h).max(1e-4);
+    let pack_dim = used_w.max(used_h).max(1e-4);
+    let usable = (1.0 - 2.0 * pad).max(0.1);
+
+    let island_count = solved_islands.len();
+    for (isl, origin) in solved_islands.into_iter().zip(placements) {
+        for fid in isl.faces {
+            let Some(face) = bm.face(fid).cloned() else {
+                continue;
+            };
+            for lid in face.loops {
+                if let Some(lp) = bm.loop_mut(lid) {
+                    if let Some(&raw_uv) = isl.uvs.get(&lp.vert) {
+                        let local = raw_uv - isl.min_uv;
+                        let packed = Vec2::new(
+                            pad + ((origin.x + local.x) / pack_dim) * usable,
+                            pad + ((origin.y + local.y) / pack_dim) * usable,
+                        );
+                        lp.uv = packed;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(island_count)
+}
