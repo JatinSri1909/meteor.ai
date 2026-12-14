@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ProceduralTexture {
+    Image { width:u32, height:u32, rgba:std::sync::Arc<[u8]> },
     Wood {
         #[serde(default = "default_wood_dark")]
         secondary_color: [f32; 3],
@@ -79,6 +80,13 @@ impl Material {
             return c0;
         };
         match tex {
+            ProceduralTexture::Image {width,height,rgba} => {
+                if *width==0 || *height==0 || rgba.len()/4 / *width as usize != *height as usize {return c0;}
+                let x=((u.rem_euclid(1.) * *width as f32) as u32).min(width-1);
+                let y=height-1-((v.rem_euclid(1.) * *height as f32) as u32).min(height-1);
+                let i=4*(y as usize * *width as usize+x as usize);
+                std::array::from_fn(|j|rgba[i+j] as f32/255.)
+            }
             ProceduralTexture::Wood {
                 secondary_color,
                 ring_scale,
@@ -112,7 +120,10 @@ impl Material {
     }
 
     pub fn bake_texture_png(&self, size: u32) -> Option<Vec<u8>> {
-        self.texture.as_ref()?;
+        if let ProceduralTexture::Image {width,height,rgba}=self.texture.as_ref()? {
+            if (*width as usize).checked_mul(*height as usize)?.checked_mul(4)? != rgba.len(){return None;}
+            return Some(encode_rgba_png(*width,*height,rgba))
+        }
         let mut rgba = Vec::with_capacity((size * size * 4) as usize);
         for y in 0..size {
             let v = y as f32 / size as f32;

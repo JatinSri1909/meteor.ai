@@ -156,6 +156,15 @@ function getProceduralTexture(matDef) {
   const key = JSON.stringify({ c: matDef.base_color, t: matDef.texture });
   if (texCache.has(key)) return texCache.get(key);
 
+  if (matDef.texture.kind === 'image') {
+    const {width, height, rgba} = matDef.texture;
+    const map = new THREE.DataTexture(new Uint8Array(rgba), width, height, THREE.RGBAFormat);
+    map.flipY = true;
+    map.wrapS = map.wrapT = THREE.RepeatWrapping;
+    map.needsUpdate = true;
+    texCache.set(key, map);
+    return map;
+  }
   const size = 256;
   const cvs = document.createElement('canvas');
   cvs.width = size;
@@ -225,8 +234,12 @@ function rebuildThreeScene(payload) {
   let totalVerts = 0;
   let totalTris = 0;
 
+  const sources = new Map(payload.objects.map(obj => [obj.name, obj]));
+  const geometryCache = new Map();
   for (const obj of payload.objects) {
-    if (!obj.visible || (obj.kind !== 'mesh' && obj.kind !== 'curve') || !obj.render_mesh) continue;
+    if (obj.instance_source) obj.render_mesh = sources.get(obj.instance_source)?.render_mesh;
+    if (!obj.visible || !obj.render_mesh) continue;
+    obj.materials = obj.materials.map(m => payload.materials[m.name] || m);
     const rm = obj.render_mesh;
     totalVerts += rm.vert_positions.length;
     totalTris += rm.indices.length / 3;
@@ -242,7 +255,10 @@ function rebuildThreeScene(payload) {
     );
     objRoot.applyMatrix4(mat4);
 
-    if (currentShading !== 'wireframe' && rm.indices.length > 0) {
+    const sharedKey = obj.instance_source && JSON.stringify([obj.instance_source, obj.materials.map(m => m.name)]);
+    if (sharedKey && geometryCache.has(sharedKey)) {
+      objRoot.add(geometryCache.get(sharedKey).clone());
+    } else if (currentShading !== 'wireframe' && rm.indices.length > 0) {
       const geo = new THREE.BufferGeometry();
       const pos = new Float32Array(rm.positions.flat());
       const norm = new Float32Array(rm.normals.flat());
@@ -286,10 +302,11 @@ function rebuildThreeScene(payload) {
       geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
       geo.setIndex(rm.indices);
 
-      const firstMat = texturedMat || obj.materials[0] || { metallic: 0.0, roughness: 0.5 };
+      const firstMat = texturedMat || obj.materials[rm.material_indices[0]] || obj.materials[0] || { metallic: 0.0, roughness: 0.5 };
       const mat = new THREE.MeshStandardMaterial({
         vertexColors: true,
         map: texMap,
+        emissive: new THREE.Color().fromArray(firstMat.emissive || [0, 0, 0]),
         metalness: firstMat.metallic ?? 0.0,
         roughness: firstMat.roughness ?? 0.5,
         side: THREE.DoubleSide,
@@ -297,7 +314,9 @@ function rebuildThreeScene(payload) {
         polygonOffsetFactor: 1,
         polygonOffsetUnits: 1,
       });
-      objRoot.add(new THREE.Mesh(geo, mat));
+      const surface = new THREE.Mesh(geo, mat);
+      if (sharedKey) geometryCache.set(sharedKey, surface);
+      objRoot.add(surface);
     }
 
     if (currentShading !== 'solid' && rm.wire_edges.length > 0) {

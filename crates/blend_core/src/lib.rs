@@ -10,3 +10,6 @@ pub mod material;
 pub mod scene;
 pub mod export;
 pub mod renderer;
+pub mod studio;
+pub mod placement;
+pub mod text;

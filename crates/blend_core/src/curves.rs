@@ -208,6 +208,7 @@ impl CurveObject {
         if n < 2 {
             return Err("Curve requires at least 2 Bezier points".into());
         }
+        if self.cyclic && n < 3 { return Err("Cyclic curves require at least three points".into()); }
         let steps = self.resolution.clamp(2, 64);
         let seg_count = if self.cyclic { n } else { n - 1 };
 
@@ -255,7 +256,14 @@ impl CurveObject {
             return Err("Curve evaluation produced fewer than 2 samples".into());
         }
 
-        let profile_2d = self.profile.sample_2d(self.aspect_y);
+        if let BevelProfile::Custom { points } = &self.profile {
+            if points.len() < 3 { return Err("Custom bevel requires at least three points".into()); }
+        }
+        let mut profile_2d = self.profile.sample_2d(self.aspect_y);
+        let signed_area: f32 = profile_2d.iter().zip(profile_2d.iter().cycle().skip(1))
+            .map(|(a,b)| a.x*b.y - b.x*a.y).sum();
+        if signed_area.abs() < 1e-9 { return Err("Degenerate bevel profile".into()); }
+        if signed_area < 0. { profile_2d.reverse(); }
         let ring_n = profile_2d.len();
         let up_hint = self
             .up_hint

@@ -19,6 +19,56 @@ Each `exec` run starts an empty scene and executes the array in order. With `--j
 
 If an expected tool is missing, relaunch the server from a current build and query the schemas again. On Windows, stop any server running from `target/release/blend_server.exe` if the rebuild cannot replace that file.
 
+## Large recipes
+
+Use `exec recipe.json --fast` for linear builds. The process skips per-step history and rejects recipes containing undo or redo. Add `--json` for machine-readable results. The CLI stops at the first error, and any earlier file writes persist.
+
+For an interactive, undoable edit, send `execute_batch` with a `steps` array of tool calls. The scene commits once after all steps succeed. Send rendering, file export, comparison, history operations and checkpoints outside the batch. Use `get_scene_info` to inspect collections and render settings.
+
+## Repeated geometry
+
+- Use `add_instance` with a mesh or curve `source`. Copies follow the source geometry and have their own transforms and material slots. Compatible GLB nodes share one mesh. Delete linked copies before deleting the source.
+- Use `add_curve_mesh` with explicit points and radii to model tapered forms. Build a source mesh or curve, assign its material, then scatter it over a target mesh. Hide the source and target when they serve only as construction objects.
+- `scatter_objects` samples triangles by their world-space area. A fixed seed reproduces the distribution for the same triangulation. The normal filter uses world Z. Rotation varies around Z. Scale factors multiply the source scale. Each run creates a named collection.
+- With `create_collection`, specify a name and a list of object names in `objects`. Calling it again replaces the membership. `collection_ops` accepts a name, a local position offset, and visibility.
+
+```json
+{
+  "name": "scatter_objects",
+  "arguments": {
+    "name": "Surface Details", "source": "Detail", "target": "Surface",
+    "count": 250, "seed": 42, "min_normal_z": 0.8,
+    "scale_range": [0.7, 1.25], "random_rotation": true
+  }
+}
+```
+
+## Text, curves and materials
+
+`add_text` creates extruded 8×8 bitmap lettering facing −Y. Use `size` for character height and `depth` for extrusion.
+
+Create editable paths with `add_curve`. Pass `points` for automatic handles or `bezier_points` for explicit handles. Use `edit_curve.update_point` with a zero-based index. Each control point accepts position, handles, radius and tilt. Use `convert_curve_to_mesh` before mesh-only operations such as applying transforms, joining into the curve, or sculpting.
+
+To texture an existing mesh, run these tools in order.
+
+```json
+[
+  {"name":"uv_project","arguments":{"object":"Print","mode":"xz"}},
+  {"name":"load_texture","arguments":{"material_name":"Photo","path":"photo.png"}},
+  {"name":"set_shader","arguments":{"material_name":"Photo","assign_to_object":"Print","roughness":0.65}}
+]
+```
+
+Planar, box and cylindrical projections cover the entire mesh. Use `mesh_ops` with `mark_seam` and `unwrap_uvs` for packed UV islands. Embedded image maps use RGB color. Transparency is outside the current surface shader.
+
+## Camera and reference checks
+
+Run `cargo run --release -p blend_server -- exec examples/lilac_square/studio.json --fast` from the repository root. The recipe reads the saved scene and writes `target/LilacStudio.png`. It uses the CPU renderer.
+
+Use `set_camera` with world-space `eye` and `target`. Supply `ortho_height` for the vertical field in world units, or omit it and use `fov_deg` for perspective. Set `view` to `camera` in both renders and picks. Use `set_environment.background` for center and edge RGB triples in [0, 1]. Enable `lighting` in `set_render_settings` to use scene lights and `shadows` for filtered shadow maps. The sun shines along its local negative Z axis.
+
+`compare_reference` takes a PNG/JPEG `path`, a `camera` object with render options, and an optional difference image `save_path`. It resizes the reference to the render dimensions and returns mean absolute RGB error in [0, 1]. Zero means matching RGB pixels. Keep framing, shading and dimensions fixed between evaluations.
+
 ## Coordinates and scale
 
 - The scene is right-handed and Z-up. Front looks from −Y, right from +X, and top from +Z.

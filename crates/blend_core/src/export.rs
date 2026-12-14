@@ -78,8 +78,23 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, String> {
         gltf_materials.push(mat_obj);
     }
 
+    // Keep shared geometry in local space and convert node transforms to Y-up.
+    let mut shared = HashMap::new();
+    let basis = crate::math::Mat4::rotation_x(-std::f32::consts::FRAC_PI_2);
     for obj in &scene.data.objects {
         if !obj.visible {
+            continue;
+        }
+        let source = match &obj.data {
+            ObjectData::Instance {source} if obj.modifiers.is_empty() => source,
+            _ => &obj.name,
+        };
+        let key = (source, &obj.materials);
+        let transform = basis * scene.object_world_matrix(&obj.name) * basis.transpose();
+        let matrix: Vec<f32> = transform.cols.into_iter().flatten().collect();
+        if let Some(&mesh) = shared.get(&key) {
+            scene_nodes.push(nodes.len());
+            nodes.push(json!({"name": obj.name, "mesh":mesh, "matrix":matrix}));
             continue;
         }
         let Some(eval_bm) = scene.evaluated_mesh(&obj.name) else {
@@ -89,7 +104,7 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, String> {
         if rm.indices.is_empty() {
             continue;
         }
-        let world_mat = scene.object_world_matrix(&obj.name);
+        let world_mat = crate::math::Mat4::IDENTITY;
 
         // Group triangles by material_index
         let mut by_mat: HashMap<usize, Vec<u32>> = HashMap::new();
@@ -222,6 +237,7 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, String> {
         }
 
         let mesh_idx = meshes.len();
+        shared.insert(key,mesh_idx);
         meshes.push(json!({
             "name": obj.name,
             "primitives": primitives
@@ -229,7 +245,8 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, String> {
         let node_idx = nodes.len();
         nodes.push(json!({
             "name": obj.name,
-            "mesh": mesh_idx
+            "mesh": mesh_idx,
+            "matrix": matrix
         }));
         scene_nodes.push(node_idx);
     }

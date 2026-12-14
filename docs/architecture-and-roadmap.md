@@ -16,34 +16,66 @@ AI-Native Blender is a lightweight, standalone 3D modeling engine built in Rust 
 ### Core Modules (`crates/blend_core/src/`)
 - **`bmesh.rs`** — Half-edge/loop n-gon topology (`BMVert`, `BMEdge`, `BMLoop`, `BMFace`), per-vertex sculpt `mask`, discrete signed vertex curvature (`curvatures` in `RenderMesh`), AABB/manifold validation (`validate`, `stats`), normal recomputation (`recompute_normals`, `recalculate_normals`).
 - **`primitives.rs`** — Z-up mesh generators (`Cube`, `Plane`, `Grid`, `Circle`, `Cylinder`, `Cone`, `UvSphere`, `Icosphere`, `Torus`).
-- **`curves.rs`** — Catmull-Rom spline tube/ribbon mesh generation (`build_curve_mesh`) with per-point or tapered radii, vertical squash (`aspect_y`), end caps, and `mirror_x`.
+- **`curves.rs`** generates Catmull-Rom sweeps and editable Bézier curves with circle, square, ribbon or custom profiles.
 - **`selection.rs`** — Edit-mode selection queries (`all`, `none`, `invert`, `by_ids`, `box`, `sphere`, `by_normal`, `extreme`, `closest_to`, `edge_loop`, `edge_ring`, `linked`, `more`, `less`, `boundary`, `face_group`) across `vertex` / `edge` / `face` modes.
 - **`edit_ops.rs`** — Edit-mode operators: `transform_selection` (with pivots and proportional falloff), `extrude_region` (collective or `individual`), `inset_faces`, `bevel` (multi-segment edges/verts), `loop_cut`, `subdivide`, `bridge_edge_loops`, `spin` (lathe), `make_face`, `merge_vertices`, `delete_selected` (`Vertices`, `Edges`, `Faces`, `OnlyFaces`, `Dissolve`), `smooth_vertices`, `to_sphere`, `flatten`, `triangulate_selected`, `poke_faces`, `box_project_uvs`, `set_shade_smooth`, `assign_material_to_selected`, `assign_face_group`, `set_edge_crease`.
 - **`sculpt.rs`** — Sculpt brushes (`Draw`, `Clay`, `Crease`, `Grab`, `SnakeHook`, `Inflate`, `Flatten`, `Pinch`, `Smooth`, `Mask`) with X-symmetry, surface-ray snapping (`snap_to_surface` + `ray_origin`), Dyntopo local edge split & collapse, `sculpt_mask` (`Clear`, `Invert`, `Fill`, `Smooth`), `voxel_remesh` (spatial-grid signed-winding SDF + Surface Nets all-quad extraction + Taubin smoothing), `shrinkwrap_to_mesh`, and `symmetrize_x`.
 - **`modifiers.rs`** — Non-destructive modifier stack: `Mirror`, `SubdivisionSurface` (Catmull-Clark), `Solidify`, `Array` (linear/radial), `Bevel`, and `Boolean` (`Union`, `Difference`, `Intersection`).
-- **`material.rs`** — PBR `Material` (`base_color`, `metallic`, `roughness`, `emissive`) with baked procedural `Wood` and `Checker` textures.
-- **`scene.rs`** — Scene graph (`Scene`, `SceneObject`, `ObjectData::{Mesh, Light, Empty}`), parent hierarchy transforms, `InteractionMode::{Object, Edit}`, undo/redo stack, checkpoints, and WebSocket payload serialization.
-- **`renderer.rs`** — Pure CPU rasterizer supporting `Quad`, `Perspective`, `Front`, `Back`, `Right`, `Left`, `Top`, `Bottom`, and `Iso` views; `Solid`, `SolidWireframe`, `Wireframe` shading; curvature `cavity` shading, Fresnel `rim_shading`, sculpt mask tinting, and PNG encoding.
+- **`material.rs`** samples embedded PNG/JPEG image data and procedural wood/checker textures, and stores PBR parameters.
+- **`scene.rs`** manages mesh, curve, linked instance, light, camera and empty objects, collections, parenting, edit selection, undo/redo, checkpoints, and viewport payloads.
+- **`renderer.rs`** rasterizes CPU views, projects viewport picks, and renders a saved orthographic or perspective camera.
+- **`studio.rs`** stores scene render settings and implements scene lights, shadow maps, radial backgrounds, ambient occlusion, bloom, and pixelation.
+- **`placement.rs`** creates linked instances and samples surfaces for scattering.
+- **`text.rs`** builds extruded bitmap text from supplied strings.
+- **`blend_server/src/tools/production.rs`** registers and dispatches batch, generation, material, camera, render settings, and comparison tools.
 - **`export.rs`** — Binary glTF 2.0 (`.glb` with baked PNG textures), Wavefront `.obj`, and `.json` scene/OBJ import/export.
 
 ---
 
-## 2. What Is Left to Implement
+## 2. Implemented workflows
 
-### A. Edit-Mode & Curve Modeling
-- **Knife Cut & Bisect (`knife` / `bisect`):** Freeform edge cuts across arbitrary faces/loops and planar slice cuts (currently only structured quad `loop_cut` and uniform `subdivide` exist).
-- **Edge & Vertex Slide (`edge_slide` / `vert_slide`):** Sliding selected topology strictly along adjacent edges without altering the surrounding silhouette.
-- **Structured `grid_fill`:** `make_face` creates a single N-gon face instead of filling closed loops with an interpolated quad grid.
-- **Seam-Based UV Unwrapping:** `BMEdge.seam` exists in `bmesh.rs`, but only `box_project_uvs` is implemented — LSCM/ABF seam unwrapping and UV island packing are missing.
-- **Live Editable Curves & Winding Fix:** `add_curve_mesh` immediately bakes to a static `BMesh` (there is no editable `ObjectData::Curve` with Bezier handles or bevel profiles), and swept tubes can wind inward for signed SDF `voxel_remesh` unless `recalculate_normals` is run explicitly.
+### Edit mode and curves
+
+| Workflow | Native tools |
+| --- | --- |
+| Cut topology | `bisect_mesh` slices against a plane with optional clearing and fill. `knife_cut` uses a 3D polyline and nearby face normals. |
+| Slide and fill | `mesh_ops` supports `edge_slide`, `vert_slide`, and `grid_fill` for an even closed edge loop with span and offset. |
+| UV mapping | `mark_seam` and `unwrap_uvs` in `mesh_ops` split UV fans at seams, relax conformal coordinates, and shelf-pack islands. `uv_project` supports box, planar, and cylindrical mapping. |
+| Curve editing | `add_curve`, `edit_curve`, and `convert_curve_to_mesh` support handles, tilt, radius, cyclic paths, taper, and bevel profiles. `add_curve_mesh` builds a baked sweep. Closed profiles use outward winding. |
+
+### Large scenes and procedural generation
+
+- `execute_batch` commits scene edits as one undoable transaction. CLI `exec --fast` skips history snapshots for linear recipes.
+- `add_instance` links geometry. GLB nodes share mesh data for compatible copies. `scatter_objects` samples triangles by world-space area, with a seed, scale range, normal filter, and optional independent copies.
+- `create_collection` and `collection_ops` manage named groups, offsets, and visibility.
+- `add_curve_mesh` builds tapered forms from supplied paths and radii. `add_text` extrudes bitmap glyphs from supplied strings.
+
+### Materials, lighting and rendering
+
+- `load_texture` embeds PNG or JPEG data in a scene material. `set_shader` and `set_material` edit the same material properties. GLB export embeds color maps.
+- `set_camera` saves a scene camera for rendering and picking via `view: "camera"`. `set_environment` controls a radial RGB background.
+- `set_render_settings` controls scene lighting, filtered shadow maps, screen-space ambient occlusion, bloom, and pixel size. The CPU preview uses a metallic and roughness approximation plus emissive color.
+- `compare_reference` returns normalized RGB mean absolute error and can write an absolute-difference image.
+
+See the [agent guide](native-modeling.md) for usage and the [Lilac Square recipe](../examples/lilac_square/studio.json) for a complete camera and lighting setup.
+
+## 3. What is left to implement
+
+### A. Editing and geometry
+
+- Extend the local knife heuristic to robust view-projected cuts with occlusion control and arbitrary interior endpoints.
+- Add alternative UV solvers such as ABF and overlap diagnostics for complex islands.
+- Extend bitmap lettering to outline fonts, kerning, and editable text. Add hierarchical collections and GPU instanced draw calls.
 
 ### B. Sculpting & Retopology
 - **Multiresolution Modifier (`Multires`):** Hierarchical sculpt subdivision levels where coarse proportions and high-frequency detail remain independently editable.
 - **Higher-Resolution `voxel_remesh` & Sliver Prevention:** `voxel_remesh` is capped at `128` voxels along the max axis (`diag / 110.0`), and aggressive `dyntopo` split/collapse strokes can still produce occasional pinched sliver triangles on sharp ridges (causing pinpoint cavity highlights).
 
-### C. Materials, Lighting & Rendering
-- **Expanded Procedural Shaders & Maps:** `material.rs` only supports scalar PBR values plus `Wood` and `Checker` textures — missing Noise/Voronoi/Musgrave generators, normal/bump maps, alpha/transmission (glass), and subsurface scattering (skin/wax).
-- **Scene-Light Shadows & Camera Objects:** `LightKind` (`Sun`, `Point`, `Area`) exists in `scene.rs`, and `ObjectData::Camera` does not exist yet; `renderer.rs` currently uses fixed studio directional + rim/cavity lighting rather than tracing shadows from scene lights or HDRIs.
+### C. Materials, lighting and rendering
+
+- Add procedural noise and Voronoi maps, normal and bump maps, alpha blending, transmission, and subsurface scattering.
+- Extend the single shadow projection per light to omnidirectional point shadows, physically sampled area lights, and HDR environments.
+- Add multiple selectable camera objects, camera and light export, and matching real-time web preview controls for CPU post-processing effects.
 
 ### D. Rigging, Skinning & Animation
 - Not yet started: **Armatures / Bones** (`ObjectData::Armature`), vertex weight groups / skinning, IK/FK constraints, **Shape Keys / Blendshapes**, timeline/keyframe interpolation, and animated `.glb` export.

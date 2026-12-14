@@ -2403,6 +2403,53 @@ pub fn poke_faces(bm: &mut BMesh, offset: f32) -> Result<SelectionSummary, Strin
     Ok(summarize_selection(bm))
 }
 
+/// Project UV coordinates across the entire mesh.
+pub fn project_uvs(mesh: &mut BMesh, mode: &str, scale: f32, offset: [f32; 2]) -> Result<(), String> {
+    if !matches!(mode, "xy" | "xz" | "yz" | "box" | "cylindrical") {
+        return Err("Expected xy, xz, yz, box or cylindrical".into());
+    }
+    let b = mesh.aabb();
+    let size = b.size();
+    for id in mesh.face_ids() {
+        let face = mesh.face(id).unwrap().clone();
+        let n = face.normal;
+        let axis = if mode != "box" {
+            mode
+        } else if n.z.abs() >= n.x.abs().max(n.y.abs()) {
+            "xy"
+        } else if n.x.abs() > n.y.abs() {
+            "yz"
+        } else {
+            "xz"
+        };
+        let mut coords = Vec::new();
+        for &lid in &face.loops {
+            let p = mesh.vert(mesh.loop_data(lid).unwrap().vert).unwrap().pos;
+            let d = p - b.min;
+            let x = d.x / size.x.max(1e-8);
+            let y = d.y / size.y.max(1e-8);
+            let z = d.z / size.z.max(1e-8);
+            let q = p - b.center();
+            coords.push(match axis {
+                "xy" => [x, y],
+                "xz" => [x, z],
+                "yz" => [y, z],
+                _ => [0.5 + q.y.atan2(q.x) / std::f32::consts::TAU, z],
+            });
+        }
+        let seam = axis == "cylindrical"
+            && coords.iter().any(|p| p[0] < 0.25)
+            && coords.iter().any(|p| p[0] > 0.75);
+        for (id, [mut u, v]) in face.loops.into_iter().zip(coords) {
+            if seam && u < 0.5 {
+                u += 1.;
+            }
+            mesh.loop_mut(id).unwrap().uv = Vec2::new(u * scale + offset[0], v * scale + offset[1]);
+        }
+    }
+    Ok(())
+}
+
 /// Auto box-projection UV unwrap for selected (or all) faces so textured materials map cleanly.
 pub fn box_project_uvs(bm: &mut BMesh, scale: f32) {
     let any_sel = bm.face_ids().iter().any(|&f| bm.face(f).map(|x| x.select).unwrap_or(false));
@@ -3352,7 +3399,7 @@ pub fn unwrap_uvs(bm: &mut BMesh, margin: f32, only_selected: bool) -> Result<us
     // 2. Flatten each island with LSCM conformal mapping
     struct PackedIsland {
         faces: Vec<FaceId>,
-        uvs: HashMap<VertId, Vec2>,
+        uvs: HashMap<crate::bmesh::LoopId, Vec2>,
         min_uv: Vec2,
         size: Vec2,
     }
@@ -3360,7 +3407,25 @@ pub fn unwrap_uvs(bm: &mut BMesh, margin: f32, only_selected: bool) -> Result<us
     let mut solved_islands: Vec<PackedIsland> = Vec::with_capacity(islands.len());
     for island_faces in islands {
         let mut island_verts: Vec<VertId> = Vec::new();
-        let mut v_to_local: HashMap<VertId, usize> = HashMap::new();
+        // A cut can open a cylinder without disconnecting the face island.
+        // Share UV unknowns only across unmarked edges in each vertex fan.
+        let mut corner_index = HashMap::new();
+        let mut neighbors: HashMap<_, Vec<_>> = HashMap::new();
+        let mut edge_corners = HashMap::new();
+        for &fid in &island_faces {
+            let loops = &bm.face(fid).unwrap().loops;
+            for (i, &lid) in loops.iter().enumerate() {
+                let edge = bm.loop_data(lid).unwrap().edge;
+                if bm.edge(edge).unwrap().seam { continue; }
+                for end in [lid, loops[(i + 1) % loops.len()]] {
+                    let vertex = bm.loop_data(end).unwrap().vert;
+                    if let Some(other) = edge_corners.insert((edge, vertex), end) {
+                        neighbors.entry(end).or_default().push(other);
+                        neighbors.entry(other).or_default().push(end);
+                    }
+                }
+            }
+        }
         let mut avg_n = Vec3::ZERO;
         let mut tris_local: Vec<([usize; 3], [Vec2; 3], f32)> = Vec::new();
         let mut area_3d = 0.0f32;
@@ -3370,11 +3435,18 @@ pub fn unwrap_uvs(bm: &mut BMesh, margin: f32, only_selected: bool) -> Result<us
             if fverts.len() < 3 {
                 continue;
             }
-            for &vid in &fverts {
-                if let std::collections::hash_map::Entry::Vacant(e) = v_to_local.entry(vid) {
-                    let idx = island_verts.len();
-                    e.insert(idx);
-                    island_verts.push(vid);
+            let loops = &bm.face(fid).unwrap().loops;
+            for &lid in loops {
+                if corner_index.contains_key(&lid) { continue; }
+                let index = island_verts.len();
+                island_verts.push(bm.loop_data(lid).unwrap().vert);
+                let mut pending = vec![lid];
+                while let Some(corner) = pending.pop() {
+                    if corner_index.insert(corner, index).is_none() {
+                        if let Some(adjacent) = neighbors.get(&corner) {
+                            pending.extend(adjacent);
+                        }
+                    }
                 }
             }
             let pts: Vec<Vec3> = fverts.iter().map(|&v| bm.vert(v).unwrap().pos).collect();
@@ -3398,9 +3470,7 @@ pub fn unwrap_uvs(bm: &mut BMesh, margin: f32, only_selected: bool) -> Result<us
                 let q0 = Vec2::ZERO;
                 let q1 = Vec2::new(e1.length(), 0.0);
                 let q2 = Vec2::new(e2.dot(x_ax), e2.dot(y_ax));
-                let l0 = v_to_local[&fverts[tri[0]]];
-                let l1 = v_to_local[&fverts[tri[1]]];
-                let l2 = v_to_local[&fverts[tri[2]]];
+                let [l0, l1, l2] = tri.map(|i| corner_index[&loops[i]]);
                 tris_local.push(([l0, l1, l2], [q0, q1, q2], area));
             }
         }
@@ -3535,14 +3605,14 @@ pub fn unwrap_uvs(bm: &mut BMesh, margin: f32, only_selected: bool) -> Result<us
 
         let mut min_uv = Vec2::new(f32::INFINITY, f32::INFINITY);
         let mut max_uv = Vec2::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
-        let mut uv_map = HashMap::with_capacity(nv);
-        for (i, &vid) in island_verts.iter().enumerate() {
+        let mut uv_map = HashMap::with_capacity(corner_index.len());
+        for (lid, i) in corner_index {
             let p = uv[i] * scale_factor;
             min_uv.x = min_uv.x.min(p.x);
             min_uv.y = min_uv.y.min(p.y);
             max_uv.x = max_uv.x.max(p.x);
             max_uv.y = max_uv.y.max(p.y);
-            uv_map.insert(vid, p);
+            uv_map.insert(lid, p);
         }
         let size = Vec2::new((max_uv.x - min_uv.x).max(1e-4), (max_uv.y - min_uv.y).max(1e-4));
         solved_islands.push(PackedIsland {
@@ -3591,7 +3661,7 @@ pub fn unwrap_uvs(bm: &mut BMesh, margin: f32, only_selected: bool) -> Result<us
             };
             for lid in face.loops {
                 if let Some(lp) = bm.loop_mut(lid) {
-                    if let Some(&raw_uv) = isl.uvs.get(&lp.vert) {
+                    if let Some(&raw_uv) = isl.uvs.get(&lid) {
                         let local = raw_uv - isl.min_uv;
                         let packed = Vec2::new(
                             pad + ((origin.x + local.x) / pack_dim) * usable,

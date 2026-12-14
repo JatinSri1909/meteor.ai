@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CameraView {
+    Camera,
     Perspective,
     Front,
     Back,
@@ -194,6 +195,7 @@ pub fn render_scene_png(scene: &Scene, opts: &RenderOptions) -> Vec<u8> {
         single_opts.height = h;
         let mut single = render_single_view(scene, &single_opts);
         let label = match opts.view {
+            CameraView::Camera => "CAMERA",
             CameraView::Perspective => "PERSP",
             CameraView::Front => "FRONT (-Y)",
             CameraView::Back => "BACK (+Y)",
@@ -204,7 +206,7 @@ pub fn render_scene_png(scene: &Scene, opts: &RenderOptions) -> Vec<u8> {
             CameraView::Iso => "ISO",
             CameraView::Quad => "QUAD",
         };
-        draw_text(&mut single, 10, 10, label, [225, 228, 234, 255]);
+        if opts.view != CameraView::Camera { draw_text(&mut single, 10, 10, label, [225, 228, 234, 255]); }
         single
     };
 
@@ -237,8 +239,22 @@ fn viewport_camera(scene: &Scene, opts: &RenderOptions) -> (Mat4, Vec3, f32) {
     let radius = (aabb.diagonal() * 0.5).max(0.75);
     let aspect = opts.width as f32 / opts.height as f32;
 
+    if opts.view == CameraView::Camera {
+        if let Some(c) = &scene.data.render.camera {
+            let eye = Vec3::from_array(c.eye);
+            let aim = Vec3::from_array(c.target);
+            let direction = (aim-eye).normalized();
+            let up = if direction.z.abs()>0.999 {Vec3::Y} else {Vec3::Z};
+            let far = (eye-aabb.center()).length()+radius*3.;
+            let projection = match c.ortho_height {
+                Some(h) => Mat4::orthographic_rh(h*aspect*0.5,h*0.5,0.001,far),
+                None => Mat4::perspective_rh(c.fov_deg.to_radians(),aspect,0.01,far)
+            };
+            return (projection*Mat4::look_at_rh(eye,aim,up),direction,radius);
+        }
+    }
     let (eye, up, is_ortho) = match opts.view {
-        CameraView::Perspective | CameraView::Quad => {
+        CameraView::Camera | CameraView::Perspective | CameraView::Quad => {
             let e = opts
                 .eye
                 .map(Vec3::from_array)
@@ -330,6 +346,12 @@ fn render_single_view(scene: &Scene, opts: &RenderOptions) -> Framebuffer {
     let h = opts.height;
     let mut fb = Framebuffer::new(w, h, [42, 44, 48, 255]);
     let (vp, cam_dir, radius) = viewport_camera(scene, opts);
+    let studio = &scene.data.render;
+    studio.background_fill(&mut fb.color,w,h);
+    let mut lights = crate::studio::Light::collect(scene);
+    if studio.shadows && !lights.is_empty() {
+        crate::studio::Light::build_shadows(&mut lights,scene,scene_world_aabb(scene).center(),radius);
+    }
 
     // 1. Ground Grid & Axes
     if opts.show_grid {
@@ -359,14 +381,24 @@ fn render_single_view(scene: &Scene, opts: &RenderOptions) -> Framebuffer {
     let fill_light = Vec3::new(-0.7, 0.3, 0.4).normalized();
     let rim_light = Vec3::new(0.1, 0.8, 0.3).normalized();
 
+    let mut cache = std::collections::HashMap::new();
     for obj in &scene.data.objects {
         if !obj.visible {
             continue;
         }
-        let Some(eval_bm) = scene.evaluated_mesh(&obj.name) else {
-            continue;
+        let owned;
+        let rm = match &obj.data {
+            crate::scene::ObjectData::Instance {source} if obj.modifiers.is_empty() => {
+                let entry = cache.entry(source).or_insert_with(|| scene.evaluated_mesh(source).map(|m|m.to_render_mesh()));
+                let Some(mesh) = entry.as_ref() else { continue; };
+                mesh
+            }
+            _ => {
+                let Some(eval_bm) = scene.evaluated_mesh(&obj.name) else { continue; };
+                owned = eval_bm.to_render_mesh();
+                &owned
+            }
         };
-        let rm = eval_bm.to_render_mesh();
         let wm = scene.object_world_matrix(&obj.name);
         let is_edit_obj = scene.data.mode == InteractionMode::Edit
             && scene.data.active_object.as_deref() == Some(obj.name.as_str());
@@ -427,6 +459,7 @@ fn render_single_view(scene: &Scene, opts: &RenderOptions) -> Framebuffer {
                     fill_light,
                     rim_light,
                     cam_dir,
+                    &lights,studio.lighting,
                 );
             }
         }
@@ -468,6 +501,7 @@ fn render_single_view(scene: &Scene, opts: &RenderOptions) -> Framebuffer {
         }
     }
 
+    studio.finish(&mut fb.color,&fb.depth,w,h);
     fb
 }
 
@@ -539,6 +573,8 @@ fn rasterize_triangle(
     fill_l: Vec3,
     rim_l: Vec3,
     cam_dir: Vec3,
+    lights: &[crate::studio::Light],
+    lighting: bool,
 ) {
     let Some(s0) = project_float(vp, pts[0], fb.width, fb.height) else { return };
     let Some(s1) = project_float(vp, pts[1], fb.width, fb.height) else { return };
@@ -558,6 +594,7 @@ fn rasterize_triangle(
         return;
     }
     let inv_area = 1.0 / area;
+    let inverse_w = pts.map(|p| 1.0 / (*vp * crate::math::Vec4::new(p.x,p.y,p.z,1.0)).w);
 
     for y in min_y..=max_y {
         let py = y as f32 + 0.5;
@@ -579,6 +616,10 @@ fn rasterize_triangle(
                 continue;
             }
 
+            // Perspective-correct interpolation of world positions, normals and UVs.
+            let weights = [w0*inverse_w[0],w1*inverse_w[1],w2*inverse_w[2]];
+            let sum = weights.iter().sum::<f32>();
+            let [w0,w1,w2] = weights.map(|v| v/sum);
             let mut base_rgb = if mat.texture.is_some() {
                 let u = uvs[0].x * w0 + uvs[1].x * w1 + uvs[2].x * w2;
                 let v = uvs[0].y * w0 + uvs[1].y * w1 + uvs[2].y * w2;
@@ -629,9 +670,18 @@ fn rasterize_triangle(
                 (0.0, 0.0, 0.0)
             };
 
-            let r = ((base_rgb[0] * light + spec + rim_r).clamp(0.0, 1.0) * 255.0) as u8;
-            let g = ((base_rgb[1] * light + spec + rim_g).clamp(0.0, 1.0) * 255.0) as u8;
-            let b = ((base_rgb[2] * light + spec + rim_b).clamp(0.0, 1.0) * 255.0) as u8;
+            let base=Vec3::from_array(base_rgb);
+            let mut rgb=base*light+Vec3::new(rim_r+spec,rim_g+spec,rim_b+spec);
+            if lighting {
+                let position=pts[0]*w0+pts[1]*w1+pts[2]*w2;
+                rgb=base*(0.28+0.1*n.z);
+                for source in lights {
+                    rgb+=source.shade(position,n,-cam_dir,base,mat.metallic,mat.roughness);
+                }
+                if lights.is_empty(){rgb+=base*(light*0.67);}
+            }
+            rgb+=Vec3::from_array(mat.emissive);
+            let [r,g,b]=rgb.to_array().map(|v|(v*255.) as u8);
 
             fb.depth[idx] = z;
             let c = idx * 4;

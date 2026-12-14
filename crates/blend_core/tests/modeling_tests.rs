@@ -744,6 +744,24 @@ fn test_voxel_remesh_dyntopo_ray_snap_mask_and_cavity_render() {
 }
 
 #[test]
+fn unwrap_splits_a_seam_inside_one_cylinder_island() {
+    let mut mesh = create_primitive(&PrimitiveSpec::Cylinder {
+        vertices: 12, radius: 1., depth: 2., cap_ends: false,
+    });
+    let seam = mesh.edge_ids().into_iter().find(|&id| {
+        let edge = mesh.edge(id).unwrap();
+        (mesh.vert(edge.v1).unwrap().pos.z - mesh.vert(edge.v2).unwrap().pos.z).abs() > 1.
+    }).unwrap();
+    let endpoint = mesh.edge(seam).unwrap().v1;
+    mesh.edge_mut(seam).unwrap().seam = true;
+    assert_eq!(edit_ops::unwrap_uvs(&mut mesh, 0.02, false).unwrap(), 1);
+    let coords: Vec<_> = mesh.loops.iter().flatten()
+        .filter(|corner| corner.vert == endpoint).map(|corner| corner.uv).collect();
+    assert_eq!(coords.len(), 2);
+    assert!((coords[0]-coords[1]).length() > 0.01);
+}
+
+#[test]
 fn test_viewport_pick_returns_world_space_hits_and_background_misses() {
     let mut scene = Scene::new();
     scene.add_primitive(

@@ -1,0 +1,10 @@
+[
+  {"name":"import_file","arguments":{"format":"json","path":"examples/lilac_square/LilacSquare.json"}},
+  {"name":"set_camera","arguments":{"eye":[16,-16,14.7],"target":[0,0,3.1],"ortho_height":20.8}},
+  {"name":"set_environment","arguments":{"background":[[1,0.82,0.88],[0.935,0.365,0.93]]}},
+  {"name":"add_light","arguments":{"name":"Afternoon","light_kind":"sun","rotation_deg":[36,0,28],"energy":0.83,"color":[1,0.9,0.93]}},
+  {"name":"add_light","arguments":{"name":"Skylight","light_kind":"sun","rotation_deg":[58,0,141],"energy":0.46,"color":[0.77,0.75,1]}},
+  {"name":"add_light","arguments":{"name":"Lantern","light_kind":"point","location":[3.95,-3.95,4.45],"energy":1.2,"color":[1,0.65,0.2]}},
+  {"name":"set_render_settings","arguments":{"lighting":true,"shadows":true,"ao":0.33,"bloom":0.24,"pixel_size":1}},
+  {"name":"render_viewport","arguments":{"view":"camera","width":960,"height":720,"show_grid":false,"show_axes":false,"show_selection":false,"shading":"solid","save_path":"target/LilacStudio.png"}}
+]

@@ -179,6 +179,7 @@ fn handle_connection(
             let mut opts = RenderOptions::default();
             if let Some(v) = params.get("view") {
                 opts.view = match v.as_str() {
+                    "camera" => CameraView::Camera,
                     "perspective" => CameraView::Perspective,
                     "front" => CameraView::Front,
                     "back" => CameraView::Back,

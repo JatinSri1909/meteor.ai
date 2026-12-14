@@ -63,7 +63,6 @@ fn main() {
 
         "serve" => {
             let mut port: u16 = 8765;
-            let mut load_demo = false;
             let mut load_path: Option<String> = None;
             let mut i = 1;
             while i < args.len() {
@@ -73,10 +72,6 @@ fn main() {
                             port = p;
                         }
                         i += 2;
-                    }
-                    "--demo" => {
-                        load_demo = true;
-                        i += 1;
                     }
                     "--load" | "--file" | "--model" => {
                         if let Some(p) = args.get(i + 1) {
@@ -95,8 +90,6 @@ fn main() {
                     eprintln!("Failed to load '{}': {}", path, e);
                     std::process::exit(1);
                 }
-            } else if load_demo {
-                seed_demo_face(&state);
             }
             let addr = format!("127.0.0.1:{}", port);
             println!("AI-Native Blender Viewport & API listening on http://{}", addr);
@@ -114,7 +107,7 @@ fn main() {
         "exec" => {
             let json_output = args.iter().skip(1).any(|arg| arg == "--json");
             let Some(path) = args.get(1).filter(|arg| arg.as_str() != "--json") else {
-                exec_error(json_output, None, "Usage: blend_server exec <steps.json> [--json]");
+                exec_error(json_output, None, "Usage: blend_server exec <steps.json> [--json] [--fast]");
             };
             let content = std::fs::read_to_string(path).unwrap_or_else(|err| {
                 exec_error(json_output, None, &format!("Could not read '{path}': {err}"))
@@ -122,6 +115,12 @@ fn main() {
             let steps: Vec<Value> = serde_json::from_str(&content).unwrap_or_else(|err| {
                 exec_error(json_output, None, &format!("Expected a JSON array in '{path}': {err}"))
             });
+            if args.iter().skip(2).any(|arg| arg == "--fast") {
+                if steps.iter().any(|step| matches!(step["name"].as_str(),Some("undo" | "redo"))) {
+                    exec_error(json_output,None,"--fast requires a workflow without undo or redo");
+                }
+                state.scene.lock().unwrap().disable_history();
+            }
             for (idx, step) in steps.into_iter().enumerate() {
                 let name = step.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let arguments = step.get("arguments").cloned().unwrap_or(Value::Object(Default::default()));
@@ -136,7 +135,7 @@ fn main() {
         }
 
         _ => {
-            eprintln!("Usage: blend_server <tools [name] | serve [--port 8765] [--demo | --load <path>] | mcp [--viewport-port 8765] | exec <steps.json> [--json]>");
+            eprintln!("Usage: blend_server <tools [name] | serve [--port 8765] [--load <path>] | mcp [--viewport-port 8765] | exec <steps.json> [--json] [--fast]>");
             std::process::exit(1);
         }
     }
@@ -175,28 +174,25 @@ fn load_into_scene(state: &EngineState, path: &str) -> Result<(), String> {
         let content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         if content.trim_start().starts_with('[') {
             let steps: Vec<Value> = serde_json::from_str(&content).map_err(|e| e.to_string())?;
+            // Startup replay has no connected clients. Keep normal history semantics for
+            // recipes that address undo, redo or checkpoints.
+            let mut startup = EngineState::new();
+            if !steps.iter().any(|step| matches!(step["name"].as_str(), Some("undo" | "redo" | "checkpoint"))) {
+                startup.scene.get_mut().unwrap().disable_history();
+            }
             for (idx, step) in steps.into_iter().enumerate() {
                 let name = step.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let args = step.get("arguments").cloned().unwrap_or(Value::Object(Default::default()));
-                state
+                startup
                     .execute_tool(name, args)
                     .map_err(|e| format!("step {} ({}): {}", idx + 1, name, e))?;
             }
+            state.scene.lock().unwrap().data = startup.scene.into_inner().unwrap().data;
             Ok(())
         } else {
             state
                 .execute_tool("import_file", serde_json::json!({ "format": "json", "path": path }))
                 .map(|_| ())
         }
-    }
-}
-
-fn seed_demo_face(state: &EngineState) {
-    let steps: Vec<Value> = serde_json::from_str(include_str!("../../../examples/lilac_square/build.json"))
-        .expect("Valid examples/lilac_square/build.json");
-    for step in steps {
-        let name = step.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        let args = step.get("arguments").cloned().unwrap_or(Value::Object(Default::default()));
-        let _ = state.execute_tool(name, args);
     }
 }

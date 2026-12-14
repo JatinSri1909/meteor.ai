@@ -1,4 +1,7 @@
 use crate::base64::encode_base64;
+mod production;
+#[cfg(test)]
+mod tests;
 use blend_core::bmesh::SelectMode;
 use blend_core::curves::{BevelProfile, BezierPoint, CurveObject, CurveSweepSpec};
 use blend_core::edit_ops::{
@@ -97,6 +100,7 @@ impl EngineState {
     }
 
     pub fn broadcast_scene(&self) {
+        if self.ws_clients.lock().unwrap().is_empty() { return; }
         let msg = self.viewport_snapshot_json();
         let mut clients = self.ws_clients.lock().unwrap();
         clients.retain(|tx| tx.send(msg.clone()).is_ok());
@@ -141,14 +145,19 @@ impl EngineState {
 
 fn dispatch_tool(scene: &mut Scene, name: &str, args: Value) -> Result<ToolOutput, String> {
     match name {
+        "execute_batch" => production::batch(scene, &args),
+        "set_shader" => dispatch_tool(scene, "set_material", args),
         "get_scene_info" => {
             let summary = scene.summary();
+            let mut info = serde_json::to_value(&summary).unwrap();
+            info["collections"] = json!(scene.data.collections);
+            info["render"] = json!(scene.data.render);
             Ok(ToolOutput::ok(
                 format!(
                     "Scene has {} objects; mode={:?}, active={:?}",
                     summary.object_count, summary.mode, summary.active_object
                 ),
-                serde_json::to_value(summary).unwrap(),
+                info,
                 false,
             ))
         }
@@ -809,9 +818,7 @@ fn dispatch_tool(scene: &mut Scene, name: &str, args: Value) -> Result<ToolOutpu
                 }
                 _ => {}
             }
-            scene.push_undo(format!("edit_curve:{}", target));
-            let obj = scene.find_object_mut(&target).unwrap();
-            let ObjectData::Curve { curve } = &mut obj.data else {
+            let ObjectData::Curve { mut curve } = scene.find_object(&target).unwrap().data.clone() else {
                 unreachable!();
             };
 
@@ -850,6 +857,9 @@ fn dispatch_tool(scene: &mut Scene, name: &str, args: Value) -> Result<ToolOutpu
                 curve.profile = serde_json::from_value(pv.clone()).map_err(|e| e.to_string())?;
             }
 
+            curve.to_bmesh()?;
+            scene.push_undo(format!("edit_curve:{}", target));
+            scene.find_object_mut(&target).unwrap().data = ObjectData::Curve { curve };
             let stats = scene.evaluated_mesh(&target).map(|m| m.stats());
             Ok(ToolOutput::ok(
                 format!("Updated live curve '{}'", target),
@@ -1075,6 +1085,9 @@ fn dispatch_tool(scene: &mut Scene, name: &str, args: Value) -> Result<ToolOutpu
                 None
             };
 
+            if let Some(target) = args.get("assign_to_object").and_then(Value::as_str) {
+                if scene.find_object(target).is_none() { return Err(format!("Unknown material target '{target}'")); }
+            }
             scene.set_material_with_texture(mat_name, base_color, metallic, roughness, emissive, texture);
 
             if let Some(obj_name) = args
@@ -1091,6 +1104,8 @@ fn dispatch_tool(scene: &mut Scene, name: &str, args: Value) -> Result<ToolOutpu
                             f.material_index = slot;
                         }
                     }
+                } else if let Some(obj) = scene.find_object_mut(&obj_owned) {
+                    obj.materials.fill(mat_name.to_string());
                 }
             } else if args.get("assign_to_selection").and_then(|v| v.as_bool()).unwrap_or(false) {
                 if let Some(obj_owned) = scene.data.active_object.clone() {
@@ -1168,6 +1183,9 @@ fn dispatch_tool(scene: &mut Scene, name: &str, args: Value) -> Result<ToolOutpu
             if pixels.is_empty() || pixels.len() > 256 {
                 return Err("Pass between 1 and 256 pixels".into());
             }
+            if options.view == blend_core::renderer::CameraView::Camera && scene.data.render.camera.is_none() {
+                return Err("Call set_camera before picking view=camera".into());
+            }
             let points = pick_viewport_surface(scene, &target, &options, &pixels)?;
             let hits = points.iter().flatten().count();
             Ok(ToolOutput::ok(
@@ -1178,8 +1196,10 @@ fn dispatch_tool(scene: &mut Scene, name: &str, args: Value) -> Result<ToolOutpu
         }
 
         "render_viewport" => {
-            let opts: RenderOptions =
-                serde_json::from_value(args.clone()).unwrap_or_default();
+            let opts: RenderOptions = serde_json::from_value(args.clone()).map_err(|err|err.to_string())?;
+            if opts.view == blend_core::renderer::CameraView::Camera && scene.data.render.camera.is_none() {
+                return Err("Call set_camera before using view=camera".into());
+            }
             let png = render_scene_png(scene, &opts);
             if let Some(save_path) = args.get("save_path").and_then(|v| v.as_str()) {
                 std::fs::write(save_path, &png).map_err(|e| e.to_string())?;
@@ -1261,6 +1281,7 @@ fn dispatch_tool(scene: &mut Scene, name: &str, args: Value) -> Result<ToolOutpu
                 }
                 "json" => {
                     let data: SceneData = serde_json::from_str(&content).map_err(|e| e.to_string())?;
+                    data.render.validate()?;
                     scene.push_undo("load_scene");
                     scene.data = data;
                     scene.rebuild_all_caches();
@@ -1274,7 +1295,7 @@ fn dispatch_tool(scene: &mut Scene, name: &str, args: Value) -> Result<ToolOutpu
             }
         }
 
-        _ => Err(format!("Unknown tool '{}'", name)),
+        _ => production::dispatch(scene, name, args),
     }
 }
 
@@ -1325,7 +1346,7 @@ fn parse_vec3_opt(args: &Value, key: &str, default: [f32; 3]) -> Result<[f32; 3]
 }
 
 pub fn mcp_tool_definitions() -> Value {
-    Value::Array(vec![
+    let mut definitions = vec![
         json!({
             "name": "get_scene_info",
             "description": "Inspect the current 3D scene (Z-up right-handed coordinate system): all objects, world bounding boxes, mesh topology counts, active mode (object/edit), modifiers, and undo stack.",
@@ -1680,7 +1701,7 @@ pub fn mcp_tool_definitions() -> Value {
                     "camera": {
                         "type": "object",
                         "properties": {
-                            "view": { "enum": ["front", "back", "left", "right", "top", "bottom", "iso", "perspective"] },
+                            "view": { "enum": ["camera", "front", "back", "left", "right", "top", "bottom", "iso", "perspective"] },
                             "width": { "type": "integer", "minimum": 128, "maximum": 2048 },
                             "height": { "type": "integer", "minimum": 128, "maximum": 2048 },
                             "eye": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
@@ -1703,7 +1724,7 @@ pub fn mcp_tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "view": { "type": "string", "enum": ["quad", "perspective", "front", "back", "right", "left", "top", "bottom", "iso"] },
+                    "view": { "type": "string", "enum": ["camera", "quad", "perspective", "front", "back", "right", "left", "top", "bottom", "iso"] },
                     "shading": { "type": "string", "enum": ["solid", "solid_wireframe", "wireframe"] },
                     "width": { "type": "integer" },
                     "height": { "type": "integer" },
@@ -1915,5 +1936,7 @@ pub fn mcp_tool_definitions() -> Value {
                 }
             }
         }),
-    ])
+    ];
+    production::register(&mut definitions);
+    Value::Array(definitions)
 }

@@ -29,20 +29,19 @@ For agent onboarding and the sculpting workflow, see [AGENTS.md](AGENTS.md) and 
 
 ### 1. Live Web Viewport + HTTP/WebSocket API
 ```powershell
-.\target\release\blend_server.exe serve --port 8765 --demo
+.\target\release\blend_server.exe serve --port 8765
 ```
-Open `http://127.0.0.1:8765` in your browser. (When testing local source changes, use `cargo run --release -p blend_server -- serve --port 8765 --demo` so Cargo rebuilds if needed.)
+Open `http://127.0.0.1:8765` in your browser. When testing local source changes, use `cargo run --release -p blend_server -- serve --port 8765` so Cargo rebuilds if needed.
 
-#### Viewing Other Models Without `--demo`
+#### Loading a scene at startup
 Load a saved scene (`.json`), modeling script (`[{ "name", "arguments" }, ...]`), or mesh (`.obj`) directly at startup with `--load` (aliases `--file`, `--model`):
 ```powershell
-cargo run --release -p blend_server -- serve --port 8765 --load examples/realistic_clay_head.json
+cargo run --release -p blend_server -- serve --port 8765 --load examples/lilac_square/LilacSquare.json
 ```
-Or start the server with an empty scene:
-```powershell
-cargo run --release -p blend_server -- serve --port 8765
-```
-Open `http://127.0.0.1:8765` in your browser, then load a model into the live session using any of these methods:
+
+#### Loading a model into a running session
+
+Open `http://127.0.0.1:8765` in your browser to use the live viewport.
 
 1. **Import a saved scene (`.json`) or mesh (`.obj`) via `import_file`** (in the Web UI JSON tool console or via `POST /api/tool`):
    ```powershell
@@ -75,6 +74,10 @@ Example MCP client config:
 ```
 
 ### 3. Headless Modeling Script
+
+Use `--fast` for long recipes that can skip undo history. The Lilac Square studio recipe renders the saved garden with an orthographic camera, shadow maps and a radial background. See the [agent guide](docs/native-modeling.md) for batch editing and scene generation.
+
 ```powershell
 cargo run --release -p blend_server -- exec examples/sculpt_workflow.json --json
+cargo run --release -p blend_server -- exec examples/lilac_square/studio.json --fast
 ```

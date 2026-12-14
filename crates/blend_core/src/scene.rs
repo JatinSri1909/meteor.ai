@@ -37,6 +37,7 @@ pub enum ObjectData {
         color: [f32; 3],
         energy: f32,
     },
+    Instance { source: String },
     Camera {
         fov_deg: f32,
     },
@@ -68,6 +69,10 @@ impl SceneObject {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SceneData {
+    #[serde(default)]
+    pub render: crate::studio::Studio,
+    #[serde(default)]
+    pub collections: HashMap<String, Vec<String>>,
     pub objects: Vec<SceneObject>,
     pub materials: HashMap<String, Material>,
     pub mode: InteractionMode,
@@ -82,6 +87,8 @@ impl Default for SceneData {
         materials.insert("DefaultMat".to_string(), Material::default());
         Self {
             objects: Vec::new(),
+            render: Default::default(),
+            collections: HashMap::new(),
             materials,
             mode: InteractionMode::Object,
             active_object: None,
@@ -122,6 +129,8 @@ pub struct SceneSummary {
 /// Viewport sync payload sent to WebSocket Three.js clients.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ViewportObjectPayload {
+    #[serde(default)]
+    pub instance_source: Option<String>,
     pub name: String,
     pub kind: String,
     pub visible: bool,
@@ -179,7 +188,12 @@ impl Scene {
         }
     }
 
+    pub fn disable_history(&mut self) {
+        self.max_undo = 0;
+    }
+
     pub fn push_undo(&mut self, label: impl Into<String>) {
+        if self.max_undo == 0 { return; }
         if self.undo_stack.len() >= self.max_undo {
             self.undo_stack.remove(0);
         }
@@ -462,6 +476,10 @@ impl Scene {
                 m
             }
             ObjectData::Curve { curve } => curve.to_bmesh().ok()?,
+            ObjectData::Instance { source } => {
+                if !matches!(self.find_object(source)?.data, ObjectData::Mesh {..} | ObjectData::Curve {..}) {return None;}
+                self.evaluated_mesh(source)?
+            },
             _ => return None,
         };
         if obj.modifiers.is_empty() {
@@ -501,6 +519,10 @@ impl Scene {
         }
     }
 
+    fn has_instances(&self, name: &str) -> bool {
+        self.data.objects.iter().any(|obj| matches!(&obj.data, ObjectData::Instance {source} if source == name))
+    }
+
     pub fn delete_object(&mut self, name: &str) -> Result<(), String> {
         let idx = self
             .data
@@ -508,7 +530,9 @@ impl Scene {
             .iter()
             .position(|o| o.name == name)
             .ok_or_else(|| format!("Object '{}' not found", name))?;
+        if self.has_instances(name) { return Err("Remove linked instances first".into()); }
         self.push_undo(format!("delete_object:{}", name));
+        for members in self.data.collections.values_mut() { members.retain(|m| m != name); }
         self.data.objects.remove(idx);
         for o in &mut self.data.objects {
             if o.parent.as_deref() == Some(name) {
@@ -554,6 +578,7 @@ impl Scene {
         let obj = self
             .find_object(name)
             .ok_or_else(|| format!("Object '{}' not found", name))?;
+        if !matches!(obj.data,ObjectData::Mesh{..}) { return Err("Apply transforms requires an editable mesh".into()); }
         let m = obj.local_matrix();
         self.push_undo(format!("apply_transforms:{}", name));
         let obj_mut = self.find_object_mut(name).unwrap();
@@ -622,8 +647,11 @@ impl Scene {
 
     /// Joins `sources` into `target` (preserving world positions!).
     pub fn join_objects(&mut self, sources: &[String], target: &str) -> Result<(), String> {
-        if self.find_object(target).is_none() {
-            return Err(format!("Target object '{}' not found", target));
+        if !matches!(self.find_object(target).map(|o| &o.data), Some(ObjectData::Mesh {..})) {
+            return Err(format!("Join requires a mesh target '{target}'"));
+        }
+        if sources.iter().any(|name| name != target && self.has_instances(name)) {
+            return Err("Remove linked instances before joining source geometry".into());
         }
         let target_world_inv = self
             .object_world_matrix(target)
@@ -667,6 +695,8 @@ impl Scene {
         self.data
             .objects
             .retain(|o| !to_remove.contains(o.name.as_str()));
+        for members in self.data.collections.values_mut() { members.retain(|m| !to_remove.contains(m.as_str())); }
+        self.data.selected_objects = vec![target.to_string()];
         self.data.active_object = Some(target.to_string());
         Ok(())
     }
@@ -812,7 +842,7 @@ impl Scene {
                     });
                     ("mesh".to_string(), Some(mesh.stats()), world_aabb)
                 }
-                ObjectData::Curve { .. } => {
+                ObjectData::Curve { .. } | ObjectData::Instance { .. } => {
                     let wm = self.object_world_matrix(&obj.name);
                     let eval = self.evaluated_mesh(&obj.name);
                     let base_stats = eval.as_ref().map(|em| em.stats());
@@ -823,7 +853,7 @@ impl Scene {
                         }
                         b
                     });
-                    ("curve".to_string(), base_stats, world_aabb)
+                    (if matches!(obj.data, ObjectData::Instance{..}) { "instance" } else { "curve" }.to_string(), base_stats, world_aabb)
                 }
                 ObjectData::Light { .. } => ("light".to_string(), None, None),
                 ObjectData::Camera { .. } => ("camera".to_string(), None, None),
@@ -862,14 +892,19 @@ impl Scene {
             let is_active = self.data.active_object.as_deref() == Some(obj.name.as_str());
             let is_edit_target = self.data.mode == InteractionMode::Edit && is_active;
             let world_matrix = self.object_world_matrix(&obj.name).cols;
+            let instance_source = match &obj.data {
+                ObjectData::Instance {source} if obj.modifiers.is_empty() => Some(source.clone()),
+                _ => None,
+            };
             let (kind, render_mesh) = match &obj.data {
+                ObjectData::Instance {..} if instance_source.is_some() => ("instance".into(), None),
                 ObjectData::Mesh { .. } => {
                     let rm = self.evaluated_mesh(&obj.name).map(|m| m.to_render_mesh());
                     ("mesh".to_string(), rm)
                 }
-                ObjectData::Curve { .. } => {
+                ObjectData::Curve { .. } | ObjectData::Instance { .. } => {
                     let rm = self.evaluated_mesh(&obj.name).map(|m| m.to_render_mesh());
-                    ("curve".to_string(), rm)
+                    (if matches!(obj.data, ObjectData::Instance{..}) { "instance" } else { "curve" }.to_string(), rm)
                 }
                 ObjectData::Light { .. } => ("light".to_string(), None),
                 ObjectData::Camera { .. } => ("camera".to_string(), None),
@@ -879,14 +914,16 @@ impl Scene {
                 .materials
                 .iter()
                 .map(|mn| {
-                    self.data
-                        .materials
-                        .get(mn)
-                        .cloned()
-                        .unwrap_or_default()
+                    let mut material = self.data.materials.get(mn).cloned().unwrap_or_default();
+                    // Embedded images are serialized once in the scene material table.
+                    if matches!(material.texture, Some(ProceduralTexture::Image { .. })) {
+                        material.texture = None;
+                    }
+                    material
                 })
                 .collect();
             objs.push(ViewportObjectPayload {
+                instance_source,
                 name: obj.name.clone(),
                 kind,
                 visible: obj.visible,
