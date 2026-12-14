@@ -12,7 +12,7 @@ use blend_core::modifiers::{evaluate_modifiers, BooleanOp, Modifier};
 use blend_core::primitives::{create_primitive, CircleFill, PrimitiveSpec};
 use blend_core::renderer::{render_scene_png, CameraView, RenderOptions, ShadingMode};
 use blend_core::scene::{InteractionMode, ObjectData, Scene};
-use blend_core::sculpt::{apply_sculpt_stroke, shrinkwrap_to_mesh, SculptBrush, SculptStrokeParams};
+use blend_core::sculpt::{apply_mask_operation, apply_sculpt_stroke, shrinkwrap_to_mesh, voxel_remesh, MaskOperation, SculptBrush, SculptStrokeParams};
 use blend_core::selection::{apply_selection_query, ExtremeKind, SelectAction, SelectionQuery};
 
 #[test]
@@ -543,6 +543,10 @@ fn test_sculpt_brushes_curve_mesh_and_shrinkwrap() {
             invert: false,
             symmetry_x: true,
             world_space: false,
+            snap_to_surface: false,
+            ray_origin: None,
+            dyntopo: false,
+            dyntopo_detail: 0.0,
         },
         &Mat4::IDENTITY,
     )
@@ -560,6 +564,10 @@ fn test_sculpt_brushes_curve_mesh_and_shrinkwrap() {
             invert: false,
             symmetry_x: false,
             world_space: false,
+            snap_to_surface: false,
+            ray_origin: None,
+            dyntopo: false,
+            dyntopo_detail: 0.0,
         },
         &Mat4::IDENTITY,
     )
@@ -595,4 +603,142 @@ fn test_sculpt_brushes_curve_mesh_and_shrinkwrap() {
     let wrapped = shrinkwrap_to_mesh(&mut patch, &sphere, &Mat4::IDENTITY, 0.02, false).unwrap();
     assert_eq!(wrapped, 25);
     assert!(patch.aabb().max.z < 1.2);
+}
+
+#[test]
+fn test_voxel_remesh_dyntopo_ray_snap_mask_and_cavity_render() {
+    // 1. Voxel Remesh on a Cube -> clean manifold all-quad mesh
+    let mut cube = create_primitive(&PrimitiveSpec::Cube { size: 1.5 });
+    let (v_cnt, f_cnt) = voxel_remesh(&mut cube, 0.16, 1).unwrap();
+    assert!(v_cnt > 24 && f_cnt > 24);
+    assert!(cube.validate().is_ok());
+    let st = cube.stats();
+    assert_eq!(st.boundary_edges, 0);
+    assert_eq!(st.non_manifold_edges, 0);
+    assert_eq!(st.triangles, 0);
+    assert_eq!(st.ngons, 0);
+    assert_eq!(st.quads, f_cnt);
+
+    // 2. Surface-Ray Snapping + Dyntopo in sculpt_stroke
+    let mut sphere = create_primitive(&PrimitiveSpec::UvSphere {
+        segments: 16,
+        rings: 12,
+        radius: 1.0,
+    });
+    let verts_before = sphere.stats().vertices;
+    let hits = apply_sculpt_stroke(
+        &mut sphere,
+        &SculptStrokeParams {
+            brush: SculptBrush::Draw,
+            // Points are far outside at y = -3.0; ray_origin snaps them onto the front surface!
+            points: vec![[0.0, -3.0, 0.0], [0.25, -3.0, 0.15]],
+            radius: 0.4,
+            strength: 0.9,
+            invert: false,
+            symmetry_x: false,
+            world_space: false,
+            snap_to_surface: true,
+            ray_origin: Some([0.0, -5.0, 0.0]),
+            dyntopo: true,
+            dyntopo_detail: 0.12,
+        },
+        &Mat4::IDENTITY,
+    )
+    .unwrap();
+    assert!(hits > 0);
+    assert!(sphere.stats().vertices > verts_before);
+    assert!(sphere.validate().is_ok());
+
+    // 3. Sculpt Masking: paint mask, verify masked verts stay frozen, invert/smooth/clear
+    apply_sculpt_stroke(
+        &mut sphere,
+        &SculptStrokeParams {
+            brush: SculptBrush::Mask,
+            points: vec![[0.0, 1.0, 0.0]],
+            radius: 0.45,
+            strength: 1.5,
+            invert: false,
+            symmetry_x: false,
+            world_space: false,
+            snap_to_surface: true,
+            ray_origin: None,
+            dyntopo: false,
+            dyntopo_detail: 0.0,
+        },
+        &Mat4::IDENTITY,
+    )
+    .unwrap();
+
+    let frozen: Vec<(blend_core::bmesh::VertId, Vec3)> = sphere
+        .vert_ids()
+        .into_iter()
+        .filter_map(|vid| {
+            let v = sphere.vert(vid).unwrap();
+            if v.mask >= 0.99 {
+                Some((vid, v.pos))
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert!(!frozen.is_empty());
+
+    apply_sculpt_stroke(
+        &mut sphere,
+        &SculptStrokeParams {
+            brush: SculptBrush::Inflate,
+            points: vec![[0.0, 1.0, 0.0]],
+            radius: 0.5,
+            strength: 1.0,
+            invert: false,
+            symmetry_x: false,
+            world_space: false,
+            snap_to_surface: false,
+            ray_origin: None,
+            dyntopo: false,
+            dyntopo_detail: 0.0,
+        },
+        &Mat4::IDENTITY,
+    )
+    .unwrap();
+
+    for (vid, orig_pos) in &frozen {
+        assert!(sphere.vert(*vid).unwrap().pos.distance(*orig_pos) < 1e-5);
+    }
+
+    apply_mask_operation(&mut sphere, MaskOperation::Smooth, 0.0, 2);
+    apply_mask_operation(&mut sphere, MaskOperation::Invert, 0.0, 1);
+
+    // 4. Render with Cavity + Rim shading + Mask overlay
+    let mut scene = Scene::new();
+    scene.data.objects.push(blend_core::scene::SceneObject {
+        name: "Sculpted".into(),
+        data: ObjectData::Mesh { mesh: sphere },
+        parent: None,
+        location: [0.0, 0.0, 0.0],
+        rotation_deg: [0.0, 0.0, 0.0],
+        scale: [1.0, 1.0, 1.0],
+        visible: true,
+        modifiers: Vec::new(),
+        materials: vec!["DefaultMat".into()],
+    });
+    let png = render_scene_png(
+        &scene,
+        &RenderOptions {
+            view: CameraView::Perspective,
+            shading: ShadingMode::Solid,
+            width: 256,
+            height: 256,
+            cavity: true,
+            rim_shading: true,
+            ..Default::default()
+        },
+    );
+    assert!(png.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+
+    // Clear mask
+    if let Some(ObjectData::Mesh { mesh }) = scene.find_object_mut("Sculpted").map(|o| &mut o.data) {
+        apply_mask_operation(mesh, MaskOperation::Clear, 0.0, 1);
+        assert!(mesh.verts.iter().flatten().all(|v| v.mask == 0.0));
+    }
 }

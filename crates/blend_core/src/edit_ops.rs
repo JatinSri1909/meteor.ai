@@ -640,7 +640,7 @@ pub fn bevel(
     segments: usize,
     _profile: f32,
 ) -> Result<SelectionSummary, String> {
-    let segs = segments.max(1).min(16);
+    let segs = segments.clamp(1, 16);
     if offset <= 1e-6 {
         return Err("Bevel offset must be positive".into());
     }
@@ -1254,7 +1254,7 @@ pub fn loop_cut(
     cuts: usize,
     slide: f32,
 ) -> Result<SelectionSummary, String> {
-    let n_cuts = cuts.max(1).min(32);
+    let n_cuts = cuts.clamp(1, 32);
     let seed = if let Some(eid) = seed_edge {
         EdgeId(eid)
     } else if let Some(pt) = near_point {
@@ -1442,7 +1442,7 @@ pub fn subdivide(
     cuts: usize,
     smoothness: f32,
 ) -> Result<SelectionSummary, String> {
-    let n_cuts = cuts.max(1).min(8);
+    let n_cuts = cuts.clamp(1, 8);
     let sel_faces: Vec<FaceId> = bm
         .face_ids()
         .into_iter()
@@ -1822,7 +1822,7 @@ pub fn bridge_edge_loops(
     loop_b.rotate_left(total_shift);
 
     // Check outward winding against centroid
-    let segs = segments.max(1).min(32);
+    let segs = segments.clamp(1, 32);
     let mut rings: Vec<Vec<VertId>> = Vec::with_capacity(segs + 1);
     rings.push(loop_a.clone());
     for s in 1..segs {
@@ -2484,7 +2484,7 @@ pub fn spin(
     if sel_edges.is_empty() {
         return Err("Select profile edges to spin/lathe".into());
     }
-    let n_steps = steps.max(3).min(128);
+    let n_steps = steps.clamp(3, 128);
     let full_circle = (angle_deg.abs() - 360.0).abs() < 1e-3;
     let total_rad = angle_deg.to_radians();
     let c = Vec3::from_array(center);

@@ -268,9 +268,11 @@ function rebuildThreeScene(payload) {
         for (let k = 0; k < 3; k++) {
           const vi = rm.indices[t * 3 + k];
           if (!vertColorSet[vi]) {
-            colors[vi * 3] = r;
-            colors[vi * 3 + 1] = g;
-            colors[vi * 3 + 2] = b;
+            const mask = rm.masks ? (rm.masks[vi] || 0) : 0;
+            const mt = Math.min(1, Math.max(0, mask)) * 0.65;
+            colors[vi * 3] = r * (1 - mt) + 0.14 * mt;
+            colors[vi * 3 + 1] = g * (1 - mt) + 0.11 * mt;
+            colors[vi * 3 + 2] = b * (1 - mt) + 0.18 * mt;
             vertColorSet[vi] = 1;
           }
         }

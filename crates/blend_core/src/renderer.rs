@@ -45,6 +45,10 @@ pub struct RenderOptions {
     pub show_axes: bool,
     #[serde(default = "default_true")]
     pub show_selection: bool,
+    #[serde(default = "default_true")]
+    pub cavity: bool,
+    #[serde(default = "default_true")]
+    pub rim_shading: bool,
 }
 
 fn default_view() -> CameraView { CameraView::Quad }
@@ -65,6 +69,8 @@ impl Default for RenderOptions {
             show_grid: true,
             show_axes: true,
             show_selection: true,
+            cavity: true,
+            rim_shading: true,
         }
     }
 }
@@ -327,6 +333,12 @@ fn render_single_view(scene: &Scene, opts: &RenderOptions) -> Framebuffer {
                 let uv0 = Vec2::new(rm.uvs[i0][0], rm.uvs[i0][1]);
                 let uv1 = Vec2::new(rm.uvs[i1][0], rm.uvs[i1][1]);
                 let uv2 = Vec2::new(rm.uvs[i2][0], rm.uvs[i2][1]);
+                let m0 = rm.masks.get(i0).copied().unwrap_or(0.0);
+                let m1 = rm.masks.get(i1).copied().unwrap_or(0.0);
+                let m2 = rm.masks.get(i2).copied().unwrap_or(0.0);
+                let c0 = rm.curvatures.get(i0).copied().unwrap_or(0.0);
+                let c1 = rm.curvatures.get(i1).copied().unwrap_or(0.0);
+                let c2 = rm.curvatures.get(i2).copied().unwrap_or(0.0);
                 let face_n = ((p1 - p0).cross(p2 - p0)).normalized_or(n0);
                 let _ = face_n;
 
@@ -342,8 +354,12 @@ fn render_single_view(scene: &Scene, opts: &RenderOptions) -> Framebuffer {
                     [p0, p1, p2],
                     [n0, n1, n2],
                     [uv0, uv1, uv2],
+                    [m0, m1, m2],
+                    [c0, c1, c2],
                     mat,
                     sel,
+                    opts.cavity,
+                    opts.rim_shading,
                     key_light,
                     fill_light,
                     rim_light,
@@ -450,8 +466,12 @@ fn rasterize_triangle(
     pts: [Vec3; 3],
     norms: [Vec3; 3],
     uvs: [Vec2; 3],
+    masks: [f32; 3],
+    curvs: [f32; 3],
     mat: &Material,
     selected: bool,
+    cavity_enabled: bool,
+    rim_enabled: bool,
     key_l: Vec3,
     fill_l: Vec3,
     rim_l: Vec3,
@@ -503,6 +523,15 @@ fn rasterize_triangle(
             } else {
                 [mat.base_color[0], mat.base_color[1], mat.base_color[2]]
             };
+            let mask = (masks[0] * w0 + masks[1] * w1 + masks[2] * w2).clamp(0.0, 1.0);
+            if mask > 0.005 {
+                let mt = mask * 0.65;
+                base_rgb = [
+                    base_rgb[0] * (1.0 - mt) + 0.14 * mt,
+                    base_rgb[1] * (1.0 - mt) + 0.11 * mt,
+                    base_rgb[2] * (1.0 - mt) + 0.18 * mt,
+                ];
+            }
             if selected {
                 base_rgb = [
                     base_rgb[0] * 0.45 + 1.0 * 0.55,
@@ -522,10 +551,24 @@ fn rasterize_triangle(
             let half_vec = (key_l - cam_dir).normalized();
             let spec = n.dot(half_vec).max(0.0).powf(24.0) * 0.18;
 
-            let light = hemi + kd + fd + rd;
-            let r = ((base_rgb[0] * light + spec).clamp(0.0, 1.0) * 255.0) as u8;
-            let g = ((base_rgb[1] * light + spec).clamp(0.0, 1.0) * 255.0) as u8;
-            let b = ((base_rgb[2] * light + spec).clamp(0.0, 1.0) * 255.0) as u8;
+            let mut light = hemi + kd + fd + rd;
+            if cavity_enabled {
+                let curv = (curvs[0] * w0 + curvs[1] * w1 + curvs[2] * w2).clamp(-1.0, 1.0);
+                let valley = curv.max(0.0);
+                let ridge = (-curv).max(0.0);
+                light = light * (1.0 - valley * 0.42) + ridge * 0.22;
+            }
+            let (rim_r, rim_g, rim_b) = if rim_enabled {
+                let ndotv = n.dot(-cam_dir).abs().clamp(0.0, 1.0);
+                let fresnel = (1.0 - ndotv).powf(2.8) * 0.30;
+                (fresnel * 0.85, fresnel * 0.92, fresnel * 1.0)
+            } else {
+                (0.0, 0.0, 0.0)
+            };
+
+            let r = ((base_rgb[0] * light + spec + rim_r).clamp(0.0, 1.0) * 255.0) as u8;
+            let g = ((base_rgb[1] * light + spec + rim_g).clamp(0.0, 1.0) * 255.0) as u8;
+            let b = ((base_rgb[2] * light + spec + rim_b).clamp(0.0, 1.0) * 255.0) as u8;
 
             fb.depth[idx] = z;
             let c = idx * 4;

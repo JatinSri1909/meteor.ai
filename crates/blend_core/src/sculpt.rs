@@ -1,7 +1,7 @@
-use crate::bmesh::{BMesh, VertId};
+use crate::bmesh::{BMesh, EdgeId, FaceId, VertId};
 use crate::math::{ear_clip_triangulate, Mat4, Vec3};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -14,6 +14,7 @@ pub enum SculptBrush {
     Flatten,
     Pinch,
     Smooth,
+    Mask,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -30,6 +31,14 @@ pub struct SculptStrokeParams {
     pub symmetry_x: bool,
     #[serde(default = "default_true")]
     pub world_space: bool,
+    #[serde(default)]
+    pub snap_to_surface: bool,
+    #[serde(default)]
+    pub ray_origin: Option<[f32; 3]>,
+    #[serde(default)]
+    pub dyntopo: bool,
+    #[serde(default)]
+    pub dyntopo_detail: f32,
 }
 
 fn default_radius() -> f32 {
@@ -64,7 +73,7 @@ pub fn apply_sculpt_stroke(
     let strength = params.strength.clamp(-2.0, 2.0) * sign;
 
     let inv_world = world_mat.inverse().unwrap_or(Mat4::IDENTITY);
-    let local_pts: Vec<Vec3> = params
+    let mut local_pts: Vec<Vec3> = params
         .points
         .iter()
         .map(|&p| {
@@ -77,7 +86,33 @@ pub fn apply_sculpt_stroke(
         })
         .collect();
 
+    let local_ray_origin = params.ray_origin.map(|ro| {
+        let v = Vec3::from_array(ro);
+        if params.world_space {
+            inv_world.transform_point(v)
+        } else {
+            v
+        }
+    });
+
     bm.recompute_normals();
+
+    // Surface-Ray Snapping: snap input points onto the mesh surface
+    let do_snap = params.snap_to_surface || local_ray_origin.is_some();
+    let snap_tris = if do_snap {
+        build_triangle_soup(bm)
+    } else {
+        Vec::new()
+    };
+    if do_snap && !snap_tris.is_empty() {
+        if params.brush == SculptBrush::Grab {
+            local_pts[0] = snap_point_to_mesh(local_pts[0], local_ray_origin, &snap_tris);
+        } else {
+            for p in &mut local_pts {
+                *p = snap_point_to_mesh(*p, local_ray_origin, &snap_tris);
+            }
+        }
+    }
 
     if params.brush == SculptBrush::Grab {
         if local_pts.len() < 2 {
@@ -115,11 +150,24 @@ pub fn apply_sculpt_stroke(
         dabs.push(*local_pts.last().unwrap());
     }
 
+    if do_snap && !snap_tris.is_empty() && dabs.len() > 2 {
+        for p in &mut dabs {
+            *p = snap_point_to_mesh(*p, None, &snap_tris);
+        }
+    }
+
     let dab_scale = if dabs.len() > 1 {
         (1.0 / (dabs.len() as f32).sqrt()).clamp(0.45, 1.0)
     } else {
         1.0
     };
+
+    let dyntopo_detail = if params.dyntopo_detail > 1e-5 {
+        params.dyntopo_detail
+    } else {
+        (radius * 0.28).max(0.005)
+    };
+    let mut dyntopo_budget = 2000usize;
 
     let mut total_affected = 0usize;
     let passes = if params.symmetry_x {
@@ -138,6 +186,21 @@ pub fn apply_sculpt_stroke(
             } else {
                 raw_dab
             };
+
+            if params.dyntopo && params.brush != SculptBrush::Mask && dyntopo_budget > 0 {
+                let splits = dyntopo_subdivide_dab(
+                    bm,
+                    dab,
+                    radius,
+                    dyntopo_detail,
+                    dyntopo_budget.min(256),
+                );
+                if splits > 0 {
+                    dyntopo_budget = dyntopo_budget.saturating_sub(splits);
+                    bm.recompute_normals();
+                }
+            }
+
             total_affected += apply_surface_dab(
                 bm,
                 params.brush,
@@ -153,6 +216,201 @@ pub fn apply_sculpt_stroke(
     Ok(total_affected)
 }
 
+fn build_triangle_soup(bm: &BMesh) -> Vec<([Vec3; 3], Vec3)> {
+    let mut tris = Vec::new();
+    for fid in bm.face_ids() {
+        let Some(f) = bm.face(fid) else { continue };
+        let pts: Vec<Vec3> = bm
+            .face_verts(fid)
+            .into_iter()
+            .filter_map(|v| bm.vert(v).map(|bmv| bmv.pos))
+            .collect();
+        if pts.len() < 3 {
+            continue;
+        }
+        for tri in ear_clip_triangulate(&pts, f.normal) {
+            let a = pts[tri[0]];
+            let b = pts[tri[1]];
+            let c = pts[tri[2]];
+            let n = (b - a).cross(c - a).normalized_or(f.normal);
+            tris.push(([a, b, c], n));
+        }
+    }
+    tris
+}
+
+fn snap_point_to_mesh(
+    pt: Vec3,
+    ray_origin: Option<Vec3>,
+    tris: &[([Vec3; 3], Vec3)],
+) -> Vec3 {
+    if let Some(origin) = ray_origin {
+        let dir = (pt - origin).normalized_or(Vec3::Z);
+        let mut best_t = f32::INFINITY;
+        for (tri, _) in tris {
+            if let Some(t) = ray_triangle_intersect(origin, dir, tri[0], tri[1], tri[2]) {
+                if t > 1e-5 && t < best_t {
+                    best_t = t;
+                }
+            }
+        }
+        if best_t.is_finite() {
+            return origin + dir * best_t;
+        }
+    }
+
+    let mut best_d2 = f32::INFINITY;
+    let mut best_pt = pt;
+    for (tri, _) in tris {
+        let cp = closest_point_on_triangle(pt, tri[0], tri[1], tri[2]);
+        let d2 = cp.distance_sq(pt);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_pt = cp;
+        }
+    }
+    best_pt
+}
+
+fn ray_triangle_intersect(
+    orig: Vec3,
+    dir: Vec3,
+    v0: Vec3,
+    v1: Vec3,
+    v2: Vec3,
+) -> Option<f32> {
+    let e1 = v1 - v0;
+    let e2 = v2 - v0;
+    let h = dir.cross(e2);
+    let a = e1.dot(h);
+    if a.abs() < 1e-7 {
+        return None;
+    }
+    let f = 1.0 / a;
+    let s = orig - v0;
+    let u = f * s.dot(h);
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = s.cross(e1);
+    let v = f * dir.dot(q);
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = f * e2.dot(q);
+    if t > 1e-6 {
+        Some(t)
+    } else {
+        None
+    }
+}
+
+/// Subdivides long edges inside the dab radius and keeps incident faces triangulated.
+fn dyntopo_subdivide_dab(
+    bm: &mut BMesh,
+    dab: Vec3,
+    radius: f32,
+    detail: f32,
+    max_splits: usize,
+) -> usize {
+    let r2 = radius * radius;
+    let detail2 = detail * detail;
+
+    // 1. Triangulate any quads/ngons touching the dab region first
+    let local_faces: Vec<FaceId> = bm
+        .face_ids()
+        .into_iter()
+        .filter(|&fid| {
+            let fv = bm.face_verts(fid);
+            fv.len() > 3
+                && fv.iter().any(|&vid| {
+                    bm.vert(vid)
+                        .map(|v| v.pos.distance_sq(dab) <= r2 * 1.6)
+                        .unwrap_or(false)
+                })
+        })
+        .collect();
+
+    for fid in local_faces {
+        let mut cur_fid = fid;
+        loop {
+            let verts = bm.face_verts(cur_fid);
+            if verts.len() <= 3 {
+                break;
+            }
+            if let Ok((_, f_next, _)) = bm.split_face(cur_fid, verts[0], verts[2]) {
+                cur_fid = f_next;
+            } else {
+                break;
+            }
+        }
+    }
+
+    // 2. Iteratively split edges longer than `detail` within the dab radius
+    let mut splits = 0usize;
+    while splits < max_splits {
+        let mut candidates: Vec<(EdgeId, f32)> = Vec::new();
+        for eid in bm.edge_ids() {
+            let Some(e) = bm.edge(eid) else { continue };
+            let (Some(v1), Some(v2)) = (bm.vert(e.v1), bm.vert(e.v2)) else {
+                continue;
+            };
+            if v1.mask >= 0.999 && v2.mask >= 0.999 {
+                continue;
+            }
+            let in_dab = v1.pos.distance_sq(dab) <= r2 || v2.pos.distance_sq(dab) <= r2;
+            if !in_dab {
+                continue;
+            }
+            let len2 = v1.pos.distance_sq(v2.pos);
+            if len2 > detail2 {
+                candidates.push((eid, len2));
+            }
+        }
+        if candidates.is_empty() {
+            break;
+        }
+        candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        let mut split_any = false;
+        let batch_limit = (max_splits - splits).min(32);
+        for (eid, _) in candidates.into_iter().take(batch_limit) {
+            let Some(e) = bm.edge(eid) else { continue };
+            let (m1, m2) = (
+                bm.vert(e.v1).map(|v| v.mask).unwrap_or(0.0),
+                bm.vert(e.v2).map(|v| v.mask).unwrap_or(0.0),
+            );
+            let adj_faces = bm.edge_faces(eid);
+            let Ok((mid_v, _, _)) = bm.split_edge(eid, 0.5) else {
+                continue;
+            };
+            if let Some(mv) = bm.vert_mut(mid_v) {
+                mv.mask = 0.5 * (m1 + m2);
+            }
+            // Keep split triangles as triangles by connecting mid_v to opposite vertex
+            for fid in adj_faces {
+                let fv = bm.face_verts(fid);
+                if fv.len() == 4 {
+                    if let Some(pos) = fv.iter().position(|&v| v == mid_v) {
+                        let opp = fv[(pos + 2) % 4];
+                        let _ = bm.split_face(fid, mid_v, opp);
+                    }
+                }
+            }
+            splits += 1;
+            split_any = true;
+            if splits >= max_splits {
+                break;
+            }
+        }
+        if !split_any {
+            break;
+        }
+    }
+
+    splits
+}
+
 fn apply_grab_dab(
     bm: &mut BMesh,
     center: Vec3,
@@ -162,9 +420,14 @@ fn apply_grab_dab(
 ) -> usize {
     let mut count = 0;
     for vid in bm.vert_ids() {
-        let pos = bm.vert(vid).unwrap().pos;
+        let v = bm.vert(vid).unwrap();
+        let unmasked = 1.0 - v.mask.clamp(0.0, 1.0);
+        if unmasked <= 1e-4 {
+            continue;
+        }
+        let pos = v.pos;
         let d = pos.distance(center);
-        let w = smooth_falloff(d, radius);
+        let w = smooth_falloff(d, radius) * unmasked;
         if w > 0.0 {
             let mut np = pos + delta * w;
             if symmetry_x && pos.x.abs() < 1e-4 {
@@ -195,8 +458,13 @@ fn apply_surface_dab(
         let v = bm.vert(vid).unwrap();
         let d2 = v.pos.distance_sq(dab);
         if d2 < r2 {
-            let w = smooth_falloff(d2.sqrt(), radius);
-            if w > 0.0 {
+            let base_w = smooth_falloff(d2.sqrt(), radius);
+            let w = if brush == SculptBrush::Mask {
+                base_w
+            } else {
+                base_w * (1.0 - v.mask.clamp(0.0, 1.0))
+            };
+            if w > 1e-5 {
                 affected.push((vid, w, v.pos, v.normal));
                 avg_norm += v.normal * w;
                 avg_pos += v.pos * w;
@@ -212,6 +480,13 @@ fn apply_surface_dab(
     let plane_pt = avg_pos / w_sum;
 
     match brush {
+        SculptBrush::Mask => {
+            for &(vid, w, _, _) in &affected {
+                if let Some(v) = bm.vert_mut(vid) {
+                    v.mask = (v.mask + w * strength).clamp(0.0, 1.0);
+                }
+            }
+        }
         SculptBrush::Smooth => {
             let mut updates = Vec::with_capacity(affected.len());
             for &(vid, w, pos, _) in &affected {
@@ -311,6 +586,424 @@ fn apply_surface_dab(
     }
 
     affected.len()
+}
+
+// ============================================================================
+// Sculpt Masking Utilities
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaskOperation {
+    Clear,
+    Invert,
+    Fill,
+    Smooth,
+}
+
+pub fn apply_mask_operation(
+    bm: &mut BMesh,
+    op: MaskOperation,
+    value: f32,
+    iterations: usize,
+) -> usize {
+    let vids = bm.vert_ids();
+    match op {
+        MaskOperation::Clear => {
+            for &vid in &vids {
+                if let Some(v) = bm.vert_mut(vid) {
+                    v.mask = 0.0;
+                }
+            }
+        }
+        MaskOperation::Invert => {
+            for &vid in &vids {
+                if let Some(v) = bm.vert_mut(vid) {
+                    v.mask = (1.0 - v.mask).clamp(0.0, 1.0);
+                }
+            }
+        }
+        MaskOperation::Fill => {
+            let val = value.clamp(0.0, 1.0);
+            for &vid in &vids {
+                if let Some(v) = bm.vert_mut(vid) {
+                    v.mask = val;
+                }
+            }
+        }
+        MaskOperation::Smooth => {
+            let iters = iterations.clamp(1, 20);
+            for _ in 0..iters {
+                let mut next_masks = Vec::with_capacity(vids.len());
+                for &vid in &vids {
+                    let v = bm.vert(vid).unwrap();
+                    let mut sum = v.mask;
+                    let mut cnt = 1usize;
+                    for &eid in &v.edges {
+                        if let Some(ov) = bm.edge(eid).and_then(|e| e.other_vert(vid)) {
+                            if let Some(nb) = bm.vert(ov) {
+                                sum += nb.mask;
+                                cnt += 1;
+                            }
+                        }
+                    }
+                    next_masks.push((vid, (sum / cnt as f32).clamp(0.0, 1.0)));
+                }
+                for (vid, m) in next_masks {
+                    if let Some(v) = bm.vert_mut(vid) {
+                        v.mask = m;
+                    }
+                }
+            }
+        }
+    }
+    vids.len()
+}
+
+// ============================================================================
+// Voxel Remesh (Spatial-Grid SDF + Surface Nets All-Quad Extraction)
+// ============================================================================
+
+pub fn voxel_remesh(
+    bm: &mut BMesh,
+    voxel_size: f32,
+    smooth_iterations: usize,
+) -> Result<(usize, usize), String> {
+    let tris = build_triangle_soup(bm);
+    if tris.is_empty() {
+        return Err("Cannot voxel remesh an empty mesh".into());
+    }
+    let aabb = bm.aabb();
+    if !aabb.is_valid() {
+        return Err("Invalid mesh bounding box".into());
+    }
+    let diag = aabb.diagonal().max(1e-4);
+    let vs = voxel_size.max(diag / 110.0).max(1e-4);
+    let pad = vs * 2.5;
+    let min = aabb.min - Vec3::new(pad, pad, pad);
+    let max = aabb.max + Vec3::new(pad, pad, pad);
+    let extent = max - min;
+
+    let nx = ((extent.x / vs).ceil() as usize + 1).clamp(4, 128);
+    let ny = ((extent.y / vs).ceil() as usize + 1).clamp(4, 128);
+    let nz = ((extent.z / vs).ceil() as usize + 1).clamp(4, 128);
+
+    // Build 2D (Y, Z) triangle acceleration grid for +X ray parity
+    let mut yz_buckets: Vec<Vec<usize>> = vec![Vec::new(); ny * nz];
+    // Build coarse 3D grid (12x12x12) for fast closest-point queries
+    let cdim = 12usize;
+    let csize = Vec3::new(
+        (extent.x / cdim as f32).max(1e-5),
+        (extent.y / cdim as f32).max(1e-5),
+        (extent.z / cdim as f32).max(1e-5),
+    );
+    let mut coarse_cells: Vec<Vec<usize>> = vec![Vec::new(); cdim * cdim * cdim];
+
+    for (ti, (tri, _)) in tris.iter().enumerate() {
+        let tmin = Vec3::new(
+            tri[0].x.min(tri[1].x).min(tri[2].x),
+            tri[0].y.min(tri[1].y).min(tri[2].y),
+            tri[0].z.min(tri[1].z).min(tri[2].z),
+        );
+        let tmax = Vec3::new(
+            tri[0].x.max(tri[1].x).max(tri[2].x),
+            tri[0].y.max(tri[1].y).max(tri[2].y),
+            tri[0].z.max(tri[1].z).max(tri[2].z),
+        );
+
+        let iy0 = (((tmin.y - min.y) / vs).floor() as isize - 1).clamp(0, ny as isize - 1) as usize;
+        let iy1 = (((tmax.y - min.y) / vs).ceil() as isize + 1).clamp(0, ny as isize - 1) as usize;
+        let iz0 = (((tmin.z - min.z) / vs).floor() as isize - 1).clamp(0, nz as isize - 1) as usize;
+        let iz1 = (((tmax.z - min.z) / vs).ceil() as isize + 1).clamp(0, nz as isize - 1) as usize;
+        for iz in iz0..=iz1 {
+            for iy in iy0..=iy1 {
+                yz_buckets[iz * ny + iy].push(ti);
+            }
+        }
+
+        let cx0 = (((tmin.x - min.x) / csize.x).floor() as isize).clamp(0, cdim as isize - 1) as usize;
+        let cx1 = (((tmax.x - min.x) / csize.x).floor() as isize).clamp(0, cdim as isize - 1) as usize;
+        let cy0 = (((tmin.y - min.y) / csize.y).floor() as isize).clamp(0, cdim as isize - 1) as usize;
+        let cy1 = (((tmax.y - min.y) / csize.y).floor() as isize).clamp(0, cdim as isize - 1) as usize;
+        let cz0 = (((tmin.z - min.z) / csize.z).floor() as isize).clamp(0, cdim as isize - 1) as usize;
+        let cz1 = (((tmax.z - min.z) / csize.z).floor() as isize).clamp(0, cdim as isize - 1) as usize;
+        for cz in cz0..=cz1 {
+            for cy in cy0..=cy1 {
+                for cx in cx0..=cx1 {
+                    coarse_cells[(cz * cdim + cy) * cdim + cx].push(ti);
+                }
+            }
+        }
+    }
+
+    let ray_dir = Vec3::new(1.0, 0.00137, 0.00291).normalized();
+    let mut sdf = vec![0.0f32; nx * ny * nz];
+    let mut checked = vec![0u32; tris.len()];
+    let mut stamp = 1u32;
+
+    for iz in 0..nz {
+        let pz = min.z + iz as f32 * vs;
+        let cz = (((pz - min.z) / csize.z).floor() as isize).clamp(0, cdim as isize - 1) as usize;
+        for iy in 0..ny {
+            let py = min.y + iy as f32 * vs;
+            let cy = (((py - min.y) / csize.y).floor() as isize).clamp(0, cdim as isize - 1) as usize;
+            let bucket = &yz_buckets[iz * ny + iy];
+
+            for ix in 0..nx {
+                let px = min.x + ix as f32 * vs;
+                let p = Vec3::new(px, py, pz);
+
+                // Inside/outside via +X ray parity
+                let mut hits = 0usize;
+                for &ti in bucket {
+                    let tri = &tris[ti].0;
+                    if ray_triangle_intersect(p, ray_dir, tri[0], tri[1], tri[2]).is_some() {
+                        hits += 1;
+                    }
+                }
+                let inside = (hits % 2) == 1;
+
+                // Closest distance using coarse 3D neighborhood
+                let cx = (((px - min.x) / csize.x).floor() as isize).clamp(0, cdim as isize - 1) as usize;
+                let mut best_d2 = f32::INFINITY;
+                stamp = stamp.wrapping_add(1).max(1);
+                for dz in -1isize..=1 {
+                    let ncz = cz as isize + dz;
+                    if ncz < 0 || ncz >= cdim as isize {
+                        continue;
+                    }
+                    for dy in -1isize..=1 {
+                        let ncy = cy as isize + dy;
+                        if ncy < 0 || ncy >= cdim as isize {
+                            continue;
+                        }
+                        for dx in -1isize..=1 {
+                            let ncx = cx as isize + dx;
+                            if ncx < 0 || ncx >= cdim as isize {
+                                continue;
+                            }
+                            for &ti in &coarse_cells[((ncz as usize) * cdim + (ncy as usize)) * cdim + (ncx as usize)] {
+                                if checked[ti] == stamp {
+                                    continue;
+                                }
+                                checked[ti] = stamp;
+                                let tri = &tris[ti].0;
+                                let cp = closest_point_on_triangle(p, tri[0], tri[1], tri[2]);
+                                let d2 = cp.distance_sq(p);
+                                if d2 < best_d2 {
+                                    best_d2 = d2;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !best_d2.is_finite() {
+                    // Fallback to full scan if coarse neighborhood was empty (far outside)
+                    best_d2 = vs * vs * 16.0;
+                    for (tri, _) in &tris {
+                        let cp = closest_point_on_triangle(p, tri[0], tri[1], tri[2]);
+                        let d2 = cp.distance_sq(p);
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                        }
+                    }
+                }
+
+                let dist = best_d2.sqrt();
+                sdf[(iz * ny + iy) * nx + ix] = if inside { -dist } else { dist };
+            }
+        }
+    }
+
+    let sdf_at = |x: usize, y: usize, z: usize| -> f32 { sdf[(z * ny + y) * nx + x] };
+
+    // Surface Nets: 1 vertex per active cell
+    let cnx = nx - 1;
+    let cny = ny - 1;
+    let cnz = nz - 1;
+    let mut cell_verts: Vec<Option<VertId>> = vec![None; cnx * cny * cnz];
+    let mut new_bm = BMesh::new();
+    new_bm.select_mode = bm.select_mode;
+
+    const CUBE_EDGES: [(usize, usize); 12] = [
+        (0, 1), (2, 3), (4, 5), (6, 7),
+        (0, 2), (1, 3), (4, 6), (5, 7),
+        (0, 4), (1, 5), (2, 6), (3, 7),
+    ];
+
+    for cz in 0..cnz {
+        for cy in 0..cny {
+            for cx in 0..cnx {
+                let mut corners = [Vec3::ZERO; 8];
+                let mut vals = [0.0f32; 8];
+                let mut mask = 0u8;
+                for i in 0..8 {
+                    let ox = i & 1;
+                    let oy = (i >> 1) & 1;
+                    let oz = (i >> 2) & 1;
+                    let gx = cx + ox;
+                    let gy = cy + oy;
+                    let gz = cz + oz;
+                    corners[i] = min + Vec3::new(gx as f32 * vs, gy as f32 * vs, gz as f32 * vs);
+                    let v = sdf_at(gx, gy, gz);
+                    vals[i] = v;
+                    if v < 0.0 {
+                        mask |= 1 << i;
+                    }
+                }
+                if mask == 0 || mask == 0xFF {
+                    continue;
+                }
+
+                let mut sum = Vec3::ZERO;
+                let mut crossings = 0usize;
+                for &(a, b) in &CUBE_EDGES {
+                    if (vals[a] < 0.0) != (vals[b] < 0.0) {
+                        let denom = vals[a] - vals[b];
+                        let t = if denom.abs() > 1e-7 {
+                            (vals[a] / denom).clamp(0.0, 1.0)
+                        } else {
+                            0.5
+                        };
+                        sum += corners[a].lerp(corners[b], t);
+                        crossings += 1;
+                    }
+                }
+                if crossings > 0 {
+                    let vid = new_bm.add_vert(sum / crossings as f32);
+                    cell_verts[(cz * cny + cy) * cnx + cx] = Some(vid);
+                }
+            }
+        }
+    }
+
+    let cell_v = |x: usize, y: usize, z: usize| -> Option<VertId> {
+        cell_verts[(z * cny + y) * cnx + x]
+    };
+
+    // Emit quads across sign-changing grid edges
+    for cz in 1..cnz {
+        for cy in 1..cny {
+            for cx in 0..cnx {
+                let d0 = sdf_at(cx, cy, cz);
+                let d1 = sdf_at(cx + 1, cy, cz);
+                if (d0 < 0.0) != (d1 < 0.0) {
+                    if let (Some(v0), Some(v1), Some(v2), Some(v3)) = (
+                        cell_v(cx, cy - 1, cz - 1),
+                        cell_v(cx, cy, cz - 1),
+                        cell_v(cx, cy, cz),
+                        cell_v(cx, cy - 1, cz),
+                    ) {
+                        let quad = if d0 < 0.0 {
+                            [v0, v1, v2, v3]
+                        } else {
+                            [v0, v3, v2, v1]
+                        };
+                        let _ = new_bm.add_face(&quad);
+                    }
+                }
+            }
+        }
+    }
+    for cz in 1..cnz {
+        for cy in 0..cny {
+            for cx in 1..cnx {
+                let d0 = sdf_at(cx, cy, cz);
+                let d1 = sdf_at(cx, cy + 1, cz);
+                if (d0 < 0.0) != (d1 < 0.0) {
+                    if let (Some(v0), Some(v1), Some(v2), Some(v3)) = (
+                        cell_v(cx - 1, cy, cz - 1),
+                        cell_v(cx - 1, cy, cz),
+                        cell_v(cx, cy, cz),
+                        cell_v(cx, cy, cz - 1),
+                    ) {
+                        let quad = if d0 < 0.0 {
+                            [v0, v1, v2, v3]
+                        } else {
+                            [v0, v3, v2, v1]
+                        };
+                        let _ = new_bm.add_face(&quad);
+                    }
+                }
+            }
+        }
+    }
+    for cz in 0..cnz {
+        for cy in 1..cny {
+            for cx in 1..cnx {
+                let d0 = sdf_at(cx, cy, cz);
+                let d1 = sdf_at(cx, cy, cz + 1);
+                if (d0 < 0.0) != (d1 < 0.0) {
+                    if let (Some(v0), Some(v1), Some(v2), Some(v3)) = (
+                        cell_v(cx - 1, cy - 1, cz),
+                        cell_v(cx, cy - 1, cz),
+                        cell_v(cx, cy, cz),
+                        cell_v(cx - 1, cy, cz),
+                    ) {
+                        let quad = if d0 < 0.0 {
+                            [v0, v1, v2, v3]
+                        } else {
+                            [v0, v3, v2, v1]
+                        };
+                        let _ = new_bm.add_face(&quad);
+                    }
+                }
+            }
+        }
+    }
+
+    // Optional Taubin smoothing to remove subtle voxel stepping while preserving volume
+    let iters = smooth_iterations.min(10);
+    for _ in 0..iters {
+        taubin_step(&mut new_bm, 0.45);
+        taubin_step(&mut new_bm, -0.47);
+    }
+
+    // Preserve smooth shading if original mesh was mostly smooth
+    let was_smooth = bm.faces.iter().flatten().any(|f| f.smooth);
+    if was_smooth {
+        for f in new_bm.faces.iter_mut().flatten() {
+            f.smooth = true;
+        }
+    }
+
+    let stats = new_bm.stats();
+    if stats.faces == 0 {
+        return Err("Voxel remesh produced an empty mesh; try a smaller voxel_size or a closed mesh".into());
+    }
+    new_bm.recompute_normals();
+    *bm = new_bm;
+    Ok((stats.vertices, stats.faces))
+}
+
+fn taubin_step(bm: &mut BMesh, factor: f32) {
+    let vids = bm.vert_ids();
+    let mut updates = Vec::with_capacity(vids.len());
+    for &vid in &vids {
+        let Some(v) = bm.vert(vid) else { continue };
+        let mut sum = Vec3::ZERO;
+        let mut cnt = 0usize;
+        let mut seen = HashSet::new();
+        for &eid in &v.edges {
+            if let Some(ov) = bm.edge(eid).and_then(|e| e.other_vert(vid)) {
+                if seen.insert(ov) {
+                    if let Some(nb) = bm.vert(ov) {
+                        sum += nb.pos;
+                        cnt += 1;
+                    }
+                }
+            }
+        }
+        if cnt > 0 {
+            let avg = sum / cnt as f32;
+            updates.push((vid, v.pos + (avg - v.pos) * factor));
+        }
+    }
+    for (vid, np) in updates {
+        if let Some(v) = bm.vert_mut(vid) {
+            v.pos = np;
+        }
+    }
 }
 
 /// Projects vertices of `bm` onto the closest surface points of `target_bm` + `offset`.

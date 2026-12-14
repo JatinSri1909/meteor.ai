@@ -12,7 +12,7 @@ use blend_core::modifiers::Modifier;
 use blend_core::primitives::PrimitiveSpec;
 use blend_core::renderer::{render_scene_png, RenderOptions};
 use blend_core::scene::{InteractionMode, LightKind, ObjectData, Scene, SceneData};
-use blend_core::sculpt::{apply_sculpt_stroke, shrinkwrap_to_mesh, symmetrize_x, SculptStrokeParams};
+use blend_core::sculpt::{apply_mask_operation, apply_sculpt_stroke, shrinkwrap_to_mesh, symmetrize_x, voxel_remesh, MaskOperation, SculptStrokeParams};
 use blend_core::selection::{
     apply_selection_query, set_select_mode, summarize_selection, SelectAction, SelectionQuery,
 };
@@ -686,6 +686,56 @@ fn dispatch_tool(scene: &mut Scene, name: &str, args: Value) -> Result<ToolOutpu
             Ok(ToolOutput::ok(
                 format!("Applied {:?} sculpt stroke on '{}' ({} vert hits)", params.brush, target, affected),
                 json!({ "object": target, "affected": affected, "stats": stats }),
+                true,
+            ))
+        }
+
+        "voxel_remesh" => {
+            let target = resolve_object_name(scene, &args)?;
+            let voxel_size = args.get("voxel_size").and_then(|v| v.as_f64()).unwrap_or(0.06) as f32;
+            let smooth_iterations = args.get("smooth_iterations").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+            match scene.find_object(&target) {
+                None => return Err(format!("Object '{}' not found", target)),
+                Some(o) if !matches!(o.data, ObjectData::Mesh { .. }) => {
+                    return Err(format!("Object '{}' is not a mesh", target));
+                }
+                _ => {}
+            }
+            scene.push_undo(format!("voxel_remesh:{}", target));
+            let obj = scene.find_object_mut(&target).unwrap();
+            let ObjectData::Mesh { mesh } = &mut obj.data else {
+                unreachable!();
+            };
+            let (verts, faces) = voxel_remesh(mesh, voxel_size, smooth_iterations)?;
+            let stats = mesh.stats();
+            Ok(ToolOutput::ok(
+                format!("Voxel remeshed '{}' -> {} verts, {} quad faces", target, verts, faces),
+                json!({ "object": target, "voxel_size": voxel_size, "stats": stats }),
+                true,
+            ))
+        }
+
+        "sculpt_mask" => {
+            let target = resolve_object_name(scene, &args)?;
+            let op: MaskOperation = parse_field(&args, "operation")?;
+            let value = args.get("value").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            let iterations = args.get("iterations").and_then(|v| v.as_u64()).unwrap_or(2) as usize;
+            match scene.find_object(&target) {
+                None => return Err(format!("Object '{}' not found", target)),
+                Some(o) if !matches!(o.data, ObjectData::Mesh { .. }) => {
+                    return Err(format!("Object '{}' is not a mesh", target));
+                }
+                _ => {}
+            }
+            scene.push_undo(format!("sculpt_mask:{}", target));
+            let obj = scene.find_object_mut(&target).unwrap();
+            let ObjectData::Mesh { mesh } = &mut obj.data else {
+                unreachable!();
+            };
+            let count = apply_mask_operation(mesh, op, value, iterations);
+            Ok(ToolOutput::ok(
+                format!("Applied {:?} sculpt mask on '{}' ({} verts)", op, target, count),
+                json!({ "object": target, "operation": op, "verts": count }),
                 true,
             ))
         }
@@ -1401,6 +1451,8 @@ pub fn mcp_tool_definitions() -> Value {
                     "target": { "type": "array", "items": { "type": "number" } },
                     "show_grid": { "type": "boolean" },
                     "show_axes": { "type": "boolean" },
+                    "cavity": { "type": "boolean" },
+                    "rim_shading": { "type": "boolean" },
                     "save_path": { "type": "string" }
                 }
             }
@@ -1431,20 +1483,50 @@ pub fn mcp_tool_definitions() -> Value {
         }),
         json!({
             "name": "sculpt_stroke",
-            "description": "Blender Sculpt-Mode brush stroke along a 3D polyline with optional X-symmetry. Brushes: draw, clay, crease (carves sharp folds like mouth line/eyelids/nasolabial), grab, inflate, flatten, pinch, smooth.",
+            "description": "Blender Sculpt-Mode brush stroke along a 3D polyline with optional X-symmetry, surface-ray snapping, and Dyntopo dynamic subdivision. Brushes: draw, clay, crease, grab, inflate, flatten, pinch, smooth, mask.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "object": { "type": "string" },
-                    "brush": { "type": "string", "enum": ["draw", "clay", "crease", "grab", "inflate", "flatten", "pinch", "smooth"] },
+                    "brush": { "type": "string", "enum": ["draw", "clay", "crease", "grab", "inflate", "flatten", "pinch", "smooth", "mask"] },
                     "points": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } },
                     "radius": { "type": "number" },
                     "strength": { "type": "number" },
                     "invert": { "type": "boolean" },
                     "symmetry_x": { "type": "boolean" },
-                    "world_space": { "type": "boolean" }
+                    "world_space": { "type": "boolean" },
+                    "snap_to_surface": { "type": "boolean" },
+                    "ray_origin": { "type": "array", "items": { "type": "number" } },
+                    "dyntopo": { "type": "boolean" },
+                    "dyntopo_detail": { "type": "number" }
                 },
                 "required": ["brush", "points"]
+            }
+        }),
+        json!({
+            "name": "voxel_remesh",
+            "description": "Rebuilds a mesh into a clean, uniform all-quad topology using a 3D signed distance field and Surface Nets, ideal for preparing sculpted meshes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "object": { "type": "string" },
+                    "voxel_size": { "type": "number" },
+                    "smooth_iterations": { "type": "integer" }
+                }
+            }
+        }),
+        json!({
+            "name": "sculpt_mask",
+            "description": "Manage the vertex sculpt mask on a mesh (clear, invert, fill, or smooth). Masked vertices (mask=1.0) are protected from sculpt brushes and dyntopo.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "object": { "type": "string" },
+                    "operation": { "type": "string", "enum": ["clear", "invert", "fill", "smooth"] },
+                    "value": { "type": "number" },
+                    "iterations": { "type": "integer" }
+                },
+                "required": ["operation"]
             }
         }),
         json!({

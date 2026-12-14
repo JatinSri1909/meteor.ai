@@ -29,6 +29,8 @@ pub struct BMVert {
     pub pos: Vec3,
     pub normal: Vec3,
     pub select: bool,
+    #[serde(default)]
+    pub mask: f32,
     pub edges: Vec<EdgeId>,
 }
 
@@ -100,6 +102,10 @@ pub struct RenderMesh {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
+    #[serde(default)]
+    pub masks: Vec<f32>,
+    #[serde(default)]
+    pub curvatures: Vec<f32>,
     pub indices: Vec<u32>,
     pub material_indices: Vec<usize>, // per-triangle material index
     pub face_selected: Vec<bool>,     // per-triangle face selection flag
@@ -108,6 +114,8 @@ pub struct RenderMesh {
     pub wire_selected: Vec<bool>,     // per wire_edge selection flag
     pub vert_positions: Vec<[f32; 3]>,
     pub vert_selected: Vec<bool>,
+    #[serde(default)]
+    pub vert_masks: Vec<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -264,6 +272,7 @@ impl BMesh {
             pos,
             normal: Vec3::Z,
             select: false,
+            mask: 0.0,
             edges: Vec::new(),
         };
         if let Some(idx) = self.free_verts.pop() {
@@ -923,9 +932,37 @@ impl BMesh {
         let mut positions = Vec::new();
         let mut normals = Vec::new();
         let mut uvs = Vec::new();
+        let mut masks = Vec::new();
+        let mut curvatures = Vec::new();
         let mut indices = Vec::new();
         let mut material_indices = Vec::new();
         let mut face_selected = Vec::new();
+
+        // Precompute per-BMVert discrete signed curvature (positive = cavity, negative = ridge)
+        let mut vert_curvature = vec![0.0f32; self.verts.len()];
+        for (i, v_opt) in self.verts.iter().enumerate() {
+            let Some(v) = v_opt else { continue };
+            let vid = VertId(i as u32);
+            let mut sum_pos = Vec3::ZERO;
+            let mut sum_len = 0.0f32;
+            let mut cnt = 0usize;
+            for &eid in &v.edges {
+                if let Some(ov) = self.edge(eid).and_then(|e| e.other_vert(vid)) {
+                    if let Some(nb) = self.vert(ov) {
+                        sum_pos += nb.pos;
+                        sum_len += nb.pos.distance(v.pos);
+                        cnt += 1;
+                    }
+                }
+            }
+            if cnt > 0 {
+                let avg_len = sum_len / (cnt as f32);
+                if avg_len > 1e-6 {
+                    let laplacian = (sum_pos / (cnt as f32)) - v.pos;
+                    vert_curvature[i] = ((laplacian.dot(v.normal) / avg_len) * 2.5).clamp(-1.0, 1.0);
+                }
+            }
+        }
 
         for fid in self.face_ids() {
             let Some(face) = self.face(fid) else {
@@ -949,10 +986,14 @@ impl BMesh {
 
             let base_idx = positions.len() as u32;
             for i in 0..pts.len() {
+                let vid = f_verts[i];
+                let bmv = self.vert(vid).unwrap();
                 positions.push(pts[i].to_array());
                 let n = if face.smooth { v_norms[i] } else { f_norm };
                 normals.push(n.to_array());
                 uvs.push([f_uvs[i].x, f_uvs[i].y]);
+                masks.push(bmv.mask.clamp(0.0, 1.0));
+                curvatures.push(vert_curvature[vid.0 as usize]);
             }
             for tri in tris {
                 indices.push(base_idx + tri[0] as u32);
@@ -967,6 +1008,7 @@ impl BMesh {
         let mut vert_to_wire: HashMap<VertId, u32> = HashMap::new();
         let mut vert_positions = Vec::new();
         let mut vert_selected = Vec::new();
+        let mut vert_masks = Vec::new();
 
         for (i, v_opt) in self.verts.iter().enumerate() {
             if let Some(v) = v_opt {
@@ -976,6 +1018,7 @@ impl BMesh {
                 vert_to_wire.insert(vid, wi);
                 vert_positions.push(v.pos.to_array());
                 vert_selected.push(v.select);
+                vert_masks.push(v.mask.clamp(0.0, 1.0));
             }
         }
 
@@ -992,6 +1035,8 @@ impl BMesh {
             positions,
             normals,
             uvs,
+            masks,
+            curvatures,
             indices,
             material_indices,
             face_selected,
@@ -1000,6 +1045,7 @@ impl BMesh {
             wire_selected,
             vert_positions,
             vert_selected,
+            vert_masks,
         }
     }
 
