@@ -1,0 +1,598 @@
+use blend_core::bmesh::SelectMode;
+use blend_core::curves::{build_curve_mesh, CurveSweepSpec};
+use blend_core::edit_ops::{
+    self, bevel, bridge_edge_loops, delete_selected, extrude_region, extrude_region_opts,
+    inset_faces, loop_cut, merge_vertices, spin, subdivide, transform_selection, DeleteTarget,
+    FalloffType, MergeMode, PivotMode, ProportionalEdit,
+};
+use blend_core::export::{export_glb_bytes, export_obj_string, import_obj_into_scene};
+use blend_core::material::ProceduralTexture;
+use blend_core::math::{Axis, Mat4, Vec3};
+use blend_core::modifiers::{evaluate_modifiers, BooleanOp, Modifier};
+use blend_core::primitives::{create_primitive, CircleFill, PrimitiveSpec};
+use blend_core::renderer::{render_scene_png, CameraView, RenderOptions, ShadingMode};
+use blend_core::scene::{InteractionMode, ObjectData, Scene};
+use blend_core::sculpt::{apply_sculpt_stroke, shrinkwrap_to_mesh, SculptBrush, SculptStrokeParams};
+use blend_core::selection::{apply_selection_query, ExtremeKind, SelectAction, SelectionQuery};
+
+#[test]
+fn test_primitives_manifold_and_valid() {
+    let specs = vec![
+        PrimitiveSpec::Cube { size: 2.0 },
+        PrimitiveSpec::Cylinder {
+            vertices: 16,
+            radius: 1.0,
+            depth: 2.0,
+            cap_ends: true,
+        },
+        PrimitiveSpec::Cone {
+            vertices: 16,
+            radius1: 1.0,
+            radius2: 0.0,
+            depth: 2.0,
+            cap_ends: true,
+        },
+        PrimitiveSpec::UvSphere {
+            segments: 16,
+            rings: 8,
+            radius: 1.0,
+        },
+        PrimitiveSpec::Icosphere {
+            subdivisions: 2,
+            radius: 1.0,
+        },
+        PrimitiveSpec::Torus {
+            major_segments: 16,
+            minor_segments: 8,
+            major_radius: 1.0,
+            minor_radius: 0.25,
+        },
+    ];
+
+    for spec in specs {
+        let bm = create_primitive(&spec);
+        assert!(bm.validate().is_ok(), "Invalid topology for {:?}", spec);
+        let st = bm.stats();
+        assert_eq!(st.boundary_edges, 0, "Expected closed solid for {:?}", spec);
+        assert_eq!(st.non_manifold_edges, 0, "Non-manifold edges in {:?}", spec);
+    }
+}
+
+#[test]
+fn test_extrude_inset_loopcut_subdivide() {
+    let mut bm = create_primitive(&PrimitiveSpec::Cube { size: 2.0 });
+    bm.select_mode = SelectMode::Face;
+
+    // Select top face (+Z)
+    let sum = apply_selection_query(
+        &mut bm,
+        &SelectionQuery::ByNormal {
+            direction: [0.0, 0.0, 1.0],
+            max_angle_deg: 10.0,
+            world_space: false,
+        },
+        SelectAction::Set,
+        &Mat4::IDENTITY,
+    )
+    .unwrap();
+    assert_eq!(sum.selected_faces, 1);
+
+    // Extrude upward by 1.0
+    let sum = extrude_region(&mut bm, 1.0, None, Some(0.5)).unwrap();
+    assert_eq!(sum.selected_faces, 1);
+    assert!(bm.validate().is_ok());
+    assert_eq!(bm.stats().boundary_edges, 0);
+    assert!((bm.aabb().max.z - 2.0).abs() < 1e-4);
+
+    // Inset top face
+    let sum = inset_faces(&mut bm, 0.1, -0.2, false).unwrap();
+    assert_eq!(sum.selected_faces, 1);
+    assert!(bm.validate().is_ok());
+    assert_eq!(bm.stats().boundary_edges, 0);
+
+    // Loop cut on a side edge
+    let mut cube = create_primitive(&PrimitiveSpec::Cube { size: 2.0 });
+    let sum = loop_cut(&mut cube, Some(0), None, 2, 0.0).unwrap();
+    assert!(sum.selected_edges >= 4);
+    assert!(cube.validate().is_ok());
+    assert_eq!(cube.stats().boundary_edges, 0);
+
+    // Subdivide all faces
+    let mut cube2 = create_primitive(&PrimitiveSpec::Cube { size: 2.0 });
+    apply_selection_query(&mut cube2, &SelectionQuery::All, SelectAction::Set, &Mat4::IDENTITY).unwrap();
+    subdivide(&mut cube2, 1, 0.0).unwrap();
+    assert_eq!(cube2.stats().faces, 24);
+    assert_eq!(cube2.stats().quads, 24);
+    assert_eq!(cube2.stats().boundary_edges, 0);
+}
+
+#[test]
+fn test_bevel_cube_edges_and_rim() {
+    // 1. Bevel all 12 edges of a cube with 2 segments (corners + strips)
+    let mut cube = create_primitive(&PrimitiveSpec::Cube { size: 2.0 });
+    cube.select_mode = SelectMode::Edge;
+    apply_selection_query(&mut cube, &SelectionQuery::All, SelectAction::Set, &Mat4::IDENTITY).unwrap();
+    bevel(&mut cube, 0.15, 2, 0.5).unwrap();
+    assert!(cube.validate().is_ok());
+    assert_eq!(cube.stats().boundary_edges, 0);
+    assert_eq!(cube.stats().non_manifold_edges, 0);
+
+    // 2. Bevel top rim of a cylinder
+    let mut cyl = create_primitive(&PrimitiveSpec::Cylinder {
+        vertices: 12,
+        radius: 1.0,
+        depth: 2.0,
+        cap_ends: true,
+    });
+    cyl.select_mode = SelectMode::Edge;
+    apply_selection_query(
+        &mut cyl,
+        &SelectionQuery::Extreme {
+            axis: Axis::Z,
+            direction: ExtremeKind::Max,
+            tolerance: 0.05,
+            world_space: false,
+        },
+        SelectAction::Set,
+        &Mat4::IDENTITY,
+    )
+    .unwrap();
+    bevel(&mut cyl, 0.1, 2, 0.5).unwrap();
+    assert!(cyl.validate().is_ok());
+    assert_eq!(cyl.stats().boundary_edges, 0);
+}
+
+#[test]
+fn test_bridge_proportional_spin_and_dissolve() {
+    // Bridge two open circles
+    let mut bm = create_primitive(&PrimitiveSpec::Circle {
+        vertices: 8,
+        radius: 1.0,
+        fill_type: CircleFill::Nothing,
+    });
+    let mut top = create_primitive(&PrimitiveSpec::Circle {
+        vertices: 8,
+        radius: 0.5,
+        fill_type: CircleFill::Nothing,
+    });
+    top.transform_all(&Mat4::translation(Vec3::new(0.0, 0.0, 2.0)));
+    let mut map = std::collections::HashMap::new();
+    for vid in top.vert_ids() {
+        map.insert(vid, bm.add_vert(top.vert(vid).unwrap().pos));
+    }
+    for eid in top.edge_ids() {
+        let e = top.edge(eid).unwrap();
+        let _ = bm.ensure_edge(map[&e.v1], map[&e.v2]);
+    }
+    apply_selection_query(&mut bm, &SelectionQuery::All, SelectAction::Set, &Mat4::IDENTITY).unwrap();
+    bridge_edge_loops(&mut bm, 3, 0).unwrap();
+    assert!(bm.validate().is_ok());
+    assert_eq!(bm.stats().faces, 24); // 8 * 3 quads
+
+    // Proportional edit on grid
+    let mut grid = create_primitive(&PrimitiveSpec::Grid {
+        x_subdivisions: 6,
+        y_subdivisions: 6,
+        size: 4.0,
+    });
+    grid.select_mode = SelectMode::Vertex;
+    apply_selection_query(
+        &mut grid,
+        &SelectionQuery::ClosestTo {
+            point: [0.0, 0.0, 0.0],
+            count: 1,
+            world_space: false,
+        },
+        SelectAction::Set,
+        &Mat4::IDENTITY,
+    )
+    .unwrap();
+    transform_selection(
+        &mut grid,
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0],
+        PivotMode::Median,
+        Vec3::ZERO,
+        Some(ProportionalEdit {
+            radius: 1.8,
+            falloff: FalloffType::Smooth,
+        }),
+    )
+    .unwrap();
+    let lifted = grid
+        .vert_ids()
+        .into_iter()
+        .filter(|&v| grid.vert(v).unwrap().pos.z > 0.05)
+        .count();
+    assert!(lifted > 1, "Proportional edit should lift neighboring vertices");
+
+    // Lathe / spin profile
+    let mut prof = blend_core::bmesh::BMesh::new();
+    let p0 = prof.add_vert(Vec3::new(0.3, 0.0, 0.0));
+    let p1 = prof.add_vert(Vec3::new(0.6, 0.0, 0.5));
+    let p2 = prof.add_vert(Vec3::new(0.4, 0.0, 1.0));
+    prof.ensure_edge(p0, p1).unwrap();
+    prof.ensure_edge(p1, p2).unwrap();
+    prof.select_mode = SelectMode::Edge;
+    apply_selection_query(&mut prof, &SelectionQuery::All, SelectAction::Set, &Mat4::IDENTITY).unwrap();
+    spin(&mut prof, 12, 360.0, Axis::Z, [0.0, 0.0, 0.0]).unwrap();
+    assert_eq!(prof.stats().faces, 24);
+
+    // Dissolve one edge on a subdivided plane -> merges 2 quads into 1 n-gon
+    let mut plane = create_primitive(&PrimitiveSpec::Grid {
+        x_subdivisions: 2,
+        y_subdivisions: 1,
+        size: 2.0,
+    });
+    plane.select_mode = SelectMode::Edge;
+    apply_selection_query(
+        &mut plane,
+        &SelectionQuery::Box {
+            min: [-0.05, -0.5, -0.1],
+            max: [0.05, 0.5, 0.1],
+            world_space: false,
+        },
+        SelectAction::Set,
+        &Mat4::IDENTITY,
+    )
+    .unwrap();
+    delete_selected(&mut plane, DeleteTarget::Dissolve).unwrap();
+    assert_eq!(plane.stats().faces, 1);
+
+    // Merge vertices
+    let mut segs = create_primitive(&PrimitiveSpec::Plane { size: 2.0 });
+    segs.select_mode = SelectMode::Vertex;
+    apply_selection_query(
+        &mut segs,
+        &SelectionQuery::Extreme {
+            axis: Axis::X,
+            direction: ExtremeKind::Max,
+            tolerance: 0.05,
+            world_space: false,
+        },
+        SelectAction::Set,
+        &Mat4::IDENTITY,
+    )
+    .unwrap();
+    merge_vertices(&mut segs, MergeMode::Center, Vec3::ZERO).unwrap();
+    assert_eq!(segs.stats().vertices, 3);
+    assert_eq!(segs.stats().faces, 1);
+}
+
+#[test]
+fn test_modifiers_subsurf_solidify_mirror_array_boolean() {
+    // Catmull-Clark level 2 on cube -> 6 * 4^2 = 96 quads
+    let cube = create_primitive(&PrimitiveSpec::Cube { size: 2.0 });
+    let sub = evaluate_modifiers(
+        &cube,
+        &[Modifier::SubdivisionSurface {
+            levels: 2,
+            smooth: true,
+            enabled: true,
+        }],
+        |_| None,
+    );
+    assert_eq!(sub.stats().quads, 96);
+    assert_eq!(sub.stats().boundary_edges, 0);
+
+    // Solidify open plane -> closed manifold box!
+    let plane = create_primitive(&PrimitiveSpec::Plane { size: 2.0 });
+    let solid = evaluate_modifiers(
+        &plane,
+        &[Modifier::Solidify {
+            thickness: 0.2,
+            offset: 0.0,
+            fill_rim: true,
+            enabled: true,
+        }],
+        |_| None,
+    );
+    assert_eq!(solid.stats().faces, 6);
+    assert_eq!(solid.stats().boundary_edges, 0);
+
+    // Mirror X on offset box
+    let mut half = create_primitive(&PrimitiveSpec::Cube { size: 1.0 });
+    half.transform_all(&Mat4::translation(Vec3::new(0.5, 0.0, 0.0)));
+    let mirrored = evaluate_modifiers(
+        &half,
+        &[Modifier::Mirror {
+            axis_x: true,
+            axis_y: false,
+            axis_z: false,
+            merge_threshold: 0.01,
+            bisect: false,
+            enabled: true,
+        }],
+        |_| None,
+    );
+    assert!(mirrored.aabb().min.x < -0.9);
+    assert!(mirrored.aabb().max.x > 0.9);
+
+    // Array radial
+    let spoke = create_primitive(&PrimitiveSpec::Cube { size: 0.2 });
+    let arr = evaluate_modifiers(
+        &spoke,
+        &[Modifier::Array {
+            count: 6,
+            relative_offset: [0.0, 0.0, 0.0],
+            constant_offset: [1.0, 0.0, 0.0],
+            radial_angle_deg: 60.0,
+            radial_axis: Some(Axis::Z),
+            enabled: true,
+        }],
+        |_| None,
+    );
+    assert_eq!(arr.stats().faces, 36);
+
+    // Boolean Difference
+    let big = create_primitive(&PrimitiveSpec::Cube { size: 2.0 });
+    let mut cutter = create_primitive(&PrimitiveSpec::Cube { size: 1.0 });
+    cutter.transform_all(&Mat4::translation(Vec3::new(0.6, 0.6, 0.6)));
+    let diff = evaluate_modifiers(
+        &big,
+        &[Modifier::Boolean {
+            operation: BooleanOp::Difference,
+            target_object: "Cutter".into(),
+            enabled: true,
+        }],
+        |name| if name == "Cutter" { Some(cutter.clone()) } else { None },
+    );
+    assert!(diff.stats().faces > 6);
+}
+
+#[test]
+fn test_coffee_mug_e2e_render_and_export() {
+    let mut scene = Scene::new();
+    let mug = scene.add_primitive(
+        Some("CoffeeMug"),
+        &PrimitiveSpec::Cylinder {
+            vertices: 24,
+            radius: 0.45,
+            depth: 1.0,
+            cap_ends: true,
+        },
+        [0.0, 0.0, 0.5],
+        [0.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0],
+    );
+    scene.set_mode(InteractionMode::Edit, Some(&mug)).unwrap();
+
+    // Inset + extrude inward to hollow the mug
+    {
+        let (_, bm, wm) = scene.active_mesh_mut().unwrap();
+        apply_selection_query(
+            bm,
+            &SelectionQuery::ByNormal {
+                direction: [0.0, 0.0, 1.0],
+                max_angle_deg: 5.0,
+                world_space: false,
+            },
+            SelectAction::Set,
+            &wm,
+        )
+        .unwrap();
+        inset_faces(bm, 0.05, 0.0, false).unwrap();
+        extrude_region(bm, -0.82, None, None).unwrap();
+        edit_ops::set_shade_smooth(bm, true, false);
+    }
+
+    // Add Catmull-Clark Subdivision modifier and ceramic material
+    scene.find_object_mut(&mug).unwrap().modifiers.push(Modifier::SubdivisionSurface {
+        levels: 1,
+        smooth: true,
+        enabled: true,
+    });
+    scene.set_material("Ceramic", Some([0.85, 0.32, 0.18, 1.0]), Some(0.05), Some(0.25), None);
+    scene.assign_material_slot(&mug, "Ceramic").unwrap();
+    if let Some(ObjectData::Mesh { mesh }) = scene.find_object_mut(&mug).map(|o| &mut o.data) {
+        edit_ops::assign_material_to_selected(mesh, 1);
+    }
+
+    // Verify undo/redo & checkpoint
+    scene.save_checkpoint("mug_v1");
+    scene.add_primitive(Some("Temp"), &PrimitiveSpec::Cube { size: 1.0 }, [2.0, 0.0, 0.5], [0.0; 3], [1.0; 3]);
+    assert_eq!(scene.data.objects.len(), 2);
+    scene.undo().unwrap();
+    assert_eq!(scene.data.objects.len(), 1);
+    scene.redo().unwrap();
+    assert_eq!(scene.data.objects.len(), 2);
+    scene.restore_checkpoint("mug_v1").unwrap();
+    assert_eq!(scene.data.objects.len(), 1);
+
+    // Render Quad PNG
+    let png = render_scene_png(
+        &scene,
+        &RenderOptions {
+            view: CameraView::Quad,
+            shading: ShadingMode::SolidWireframe,
+            width: 512,
+            height: 512,
+            ..Default::default()
+        },
+    );
+    assert!(png.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+
+    // Export GLB
+    let glb = export_glb_bytes(&scene).unwrap();
+    assert!(glb.starts_with(b"glTF"));
+    assert!(glb.len() > 1000);
+
+    // Export OBJ & re-import round-trip
+    let obj_txt = export_obj_string(&scene);
+    let mut scene2 = Scene::new();
+    let imported = import_obj_into_scene(&mut scene2, &obj_txt, "Mug").unwrap();
+    assert_eq!(imported.len(), 1);
+}
+
+#[test]
+fn test_individual_extrude_face_bridge_and_wood_texture() {
+    // 1. Individual per-face extrude + scale (like 4 tapered legs!)
+    let mut bm = create_primitive(&PrimitiveSpec::Grid {
+        x_subdivisions: 2,
+        y_subdivisions: 1,
+        size: 2.0,
+    });
+    bm.select_mode = SelectMode::Face;
+    apply_selection_query(&mut bm, &SelectionQuery::All, SelectAction::Set, &Mat4::IDENTITY).unwrap();
+    extrude_region_opts(&mut bm, 1.0, None, Some(0.5), true).unwrap();
+    assert!(bm.validate().is_ok());
+    // Each of the 2 faces extruded independently around its own center -> 2 distinct top caps!
+    assert_eq!(bm.stats().selected_faces, 2);
+
+    // 2. IndividualOrigins pivot scaling on 2 separate islands
+    transform_selection(
+        &mut bm,
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [0.5, 0.5, 1.0],
+        PivotMode::IndividualOrigins,
+        Vec3::ZERO,
+        None,
+    )
+    .unwrap();
+    assert!(bm.validate().is_ok());
+
+    // 3. Face-based bridge_edge_loops: two opposing faces on two separate cubes joined into one mesh
+    let mut c1 = create_primitive(&PrimitiveSpec::Cube { size: 1.0 });
+    c1.transform_all(&Mat4::translation(Vec3::new(-1.5, 0.0, 0.0)));
+    let mut c2 = create_primitive(&PrimitiveSpec::Cube { size: 1.0 });
+    c2.transform_all(&Mat4::translation(Vec3::new(1.5, 0.0, 0.0)));
+    let mut vmap = std::collections::HashMap::new();
+    for vid in c2.vert_ids() {
+        vmap.insert(vid, c1.add_vert(c2.vert(vid).unwrap().pos));
+    }
+    for fid in c2.face_ids() {
+        let fv: Vec<_> = c2.face_verts(fid).into_iter().map(|v| vmap[&v]).collect();
+        c1.add_face(&fv).unwrap();
+    }
+    c1.recompute_normals();
+    c1.select_mode = SelectMode::Face;
+    // Select the two inner opposing faces (+X on c1 and -X on c2)
+    apply_selection_query(
+        &mut c1,
+        &SelectionQuery::Box {
+            min: [-1.05, -0.2, -0.2],
+            max: [-0.95, 0.2, 0.2],
+            world_space: false,
+        },
+        SelectAction::Set,
+        &Mat4::IDENTITY,
+    )
+    .unwrap();
+    apply_selection_query(
+        &mut c1,
+        &SelectionQuery::Box {
+            min: [0.95, -0.2, -0.2],
+            max: [1.05, 0.2, 0.2],
+            world_space: false,
+        },
+        SelectAction::Add,
+        &Mat4::IDENTITY,
+    )
+    .unwrap();
+    assert_eq!(c1.stats().selected_faces, 2);
+    bridge_edge_loops(&mut c1, 4, 0).unwrap();
+    assert!(c1.validate().is_ok());
+    assert_eq!(c1.stats().boundary_edges, 0);
+
+    // 4. Procedural Wood texture + GLB embedding + Software Render
+    let mut scene = Scene::new();
+    let chair = scene.add_primitive(
+        Some("WoodBlock"),
+        &PrimitiveSpec::Cube { size: 1.0 },
+        [0.0, 0.0, 0.5],
+        [0.0; 3],
+        [1.0; 3],
+    );
+    scene.set_material_with_texture(
+        "OakWood",
+        Some([0.70, 0.50, 0.31, 1.0]),
+        Some(0.0),
+        Some(0.45),
+        None,
+        Some(Some(ProceduralTexture::Wood {
+            secondary_color: [0.48, 0.30, 0.16],
+            ring_scale: 16.0,
+            grain_scale: 4.5,
+        })),
+    );
+    scene.assign_material_slot(&chair, "OakWood").unwrap();
+    let glb = export_glb_bytes(&scene).unwrap();
+    assert!(glb.starts_with(b"glTF"));
+    let png = render_scene_png(&scene, &RenderOptions::default());
+    assert!(png.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+}
+
+#[test]
+fn test_sculpt_brushes_curve_mesh_and_shrinkwrap() {
+    // 1. Sculpt stroke with symmetry_x
+    let mut sphere = create_primitive(&PrimitiveSpec::UvSphere {
+        segments: 24,
+        rings: 16,
+        radius: 1.0,
+    });
+    let before_z = sphere.aabb().max.z;
+    let hit = apply_sculpt_stroke(
+        &mut sphere,
+        &SculptStrokeParams {
+            brush: SculptBrush::Draw,
+            points: vec![[0.3, -0.8, 0.2], [0.4, -0.7, 0.3]],
+            radius: 0.35,
+            strength: 0.8,
+            invert: false,
+            symmetry_x: true,
+            world_space: false,
+        },
+        &Mat4::IDENTITY,
+    )
+    .unwrap();
+    assert!(hit > 0);
+    let _ = before_z;
+
+    apply_sculpt_stroke(
+        &mut sphere,
+        &SculptStrokeParams {
+            brush: SculptBrush::Crease,
+            points: vec![[-0.2, -0.95, 0.0], [0.2, -0.95, 0.0]],
+            radius: 0.2,
+            strength: 0.7,
+            invert: false,
+            symmetry_x: false,
+            world_space: false,
+        },
+        &Mat4::IDENTITY,
+    )
+    .unwrap();
+    assert!(sphere.validate().is_ok());
+
+    // 2. Tapered Curve / Hair Strand Mesh
+    let curve_bm = build_curve_mesh(&CurveSweepSpec {
+        points: vec![[0.1, -0.2, 1.3], [0.25, -0.3, 1.2], [0.35, -0.1, 1.0]],
+        radii: None,
+        radius: 0.05,
+        taper_start: 0.5,
+        taper_end: 0.1,
+        aspect_y: 0.4,
+        steps_per_segment: 5,
+        ring_segments: 8,
+        cap_ends: true,
+        smooth: true,
+        up_hint: None,
+        mirror_x: true,
+    })
+    .unwrap();
+    assert!(curve_bm.validate().is_ok());
+    assert_eq!(curve_bm.stats().boundary_edges, 0);
+
+    // 3. Shrinkwrap plane onto sphere
+    let mut patch = create_primitive(&PrimitiveSpec::Grid {
+        x_subdivisions: 4,
+        y_subdivisions: 4,
+        size: 1.0,
+    });
+    patch.transform_all(&Mat4::translation(Vec3::new(0.0, 0.0, 1.5)));
+    let wrapped = shrinkwrap_to_mesh(&mut patch, &sphere, &Mat4::IDENTITY, 0.02, false).unwrap();
+    assert_eq!(wrapped, 25);
+    assert!(patch.aabb().max.z < 1.2);
+}

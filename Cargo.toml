@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/blend_core",
+    "crates/blend_server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Lightweight AI-native Blender engine with BMesh edit-mode modeling, modifiers, software viewport rendering, MCP server, and live Web 3D viewport"

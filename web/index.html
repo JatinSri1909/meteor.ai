@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI-Native Blender</title>
+  <link rel="stylesheet" href="/style.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <span class="brand-logo" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2l8.66 5v10L12 22l-8.66-5V7L12 2z"/>
+            <path d="M12 22V12"/>
+            <path d="M20.66 7L12 12 3.34 7"/>
+            <circle cx="12" cy="12" r="2.2" fill="currentColor" stroke="none"/>
+          </svg>
+        </span>
+        <span class="brand-title">AI-Native Blender</span>
+      </div>
+      <div id="ws-status" class="live-badge off">
+        <span class="live-dot"></span>
+        <span class="live-text">Offline</span>
+      </div>
+    </div>
+
+    <div class="topbar-center">
+      <div class="segmented" role="group" aria-label="Interaction Mode">
+        <button id="mode-object" class="seg-btn active" data-mode="object">Object</button>
+        <button id="mode-edit" class="seg-btn" data-mode="edit">Edit</button>
+      </div>
+
+      <div class="add-wrap">
+        <select id="add-primitive-select" class="tb-select" aria-label="Add Mesh">
+          <option value="">+  Add Mesh</option>
+          <option value="cube">Cube</option>
+          <option value="uv_sphere">UV Sphere</option>
+          <option value="icosphere">Icosphere</option>
+          <option value="cylinder">Cylinder</option>
+          <option value="cone">Cone</option>
+          <option value="torus">Torus</option>
+          <option value="plane">Plane</option>
+        </select>
+      </div>
+
+      <div class="undo-group">
+        <button id="btn-undo" class="tb-icon-btn" title="Undo" aria-label="Undo">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5v0a5.5 5.5 0 0 1-5.5 5.5H11"/>
+          </svg>
+        </button>
+        <button id="btn-redo" class="tb-icon-btn" title="Redo" aria-label="Redo">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M15 14l5-5-5-5"/><path d="M20 9H9.5A5.5 5.5 0 0 0 4 14.5v0A5.5 5.5 0 0 0 9.5 20H13"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="topbar-right">
+      <button id="btn-quad-snap" class="tb-btn" title="Open Software Quad View">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/>
+          <rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>
+        </svg>
+        <span>Quad View</span>
+      </button>
+      <a class="tb-btn" href="/api/export.obj" download="model.obj">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
+        </svg>
+        <span>Export OBJ</span>
+      </a>
+      <a class="tb-btn tb-primary" href="/api/export.glb" download="model.glb">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
+        </svg>
+        <span>Export GLB</span>
+      </a>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left Sidebar: Scene & History -->
+    <aside class="sidebar sidebar-left">
+      <section class="panel-block">
+        <div class="panel-head">
+          <span>Scene</span>
+          <button id="btn-scene-search" class="ghost-icon-btn" title="Filter Scene">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
+            </svg>
+          </button>
+        </div>
+        <input id="scene-filter" class="filter-input hidden" placeholder="Filter objects..." />
+        <div id="outliner-list" class="outliner-list"></div>
+      </section>
+
+      <div class="sep-h"></div>
+
+      <section class="panel-block grow">
+        <div class="panel-head">
+          <span>History</span>
+        </div>
+        <div id="tool-log" class="history-timeline"></div>
+      </section>
+    </aside>
+
+    <!-- Center 3D Viewport -->
+    <section class="viewport-wrap">
+      <div id="viewport-canvas-host" class="viewport-host"></div>
+
+      <div id="viewport-hud" class="viewport-pill-hud">
+        <span class="hud-muted">Scene</span>
+        <span class="hud-slash">/</span>
+        <span id="hud-active" class="hud-strong">No Selection</span>
+        <span class="hud-dot">·</span>
+        <span id="hud-mode" class="hud-mode-tag">Object</span>
+        <span class="hud-dot">·</span>
+        <span id="hud-stats" class="hud-muted">0 verts · 0 tris</span>
+      </div>
+
+      <!-- Top-Right 3D Axis Orientation Gizmo -->
+      <div class="gizmo-wrap" title="Click axis to snap view">
+        <canvas id="axis-gizmo" width="84" height="84"></canvas>
+        <div id="gizmo-label" class="gizmo-label">Perspective</div>
+      </div>
+
+      <!-- Bottom-Center Floating Controls Dock -->
+      <div class="viewport-dock">
+        <div class="segmented" role="group" aria-label="Viewport Shading">
+          <button class="seg-btn shading-btn" data-shading="solid">Solid</button>
+          <button class="seg-btn shading-btn active" data-shading="solid_wireframe">Wire + Solid</button>
+          <button class="seg-btn shading-btn" data-shading="wireframe">Wire</button>
+        </div>
+        <div class="dock-divider"></div>
+        <div class="segmented" role="group" aria-label="Camera View">
+          <button class="seg-btn cam-btn active" data-cam="persp">Persp</button>
+          <button class="seg-btn cam-btn" data-cam="front">Front</button>
+          <button class="seg-btn cam-btn" data-cam="right">Right</button>
+          <button class="seg-btn cam-btn" data-cam="top">Top</button>
+        </div>
+      </div>
+
+      <div id="quad-modal" class="modal hidden" role="dialog" aria-modal="true">
+        <div class="modal-sheet">
+          <div class="modal-head">
+            <div>
+              <div class="modal-title">Quad Viewport Snapshot</div>
+              <div class="modal-subtitle">CPU Software Rasterizer · Top, Perspective, Front &amp; Right</div>
+            </div>
+            <button id="btn-close-modal" class="tb-btn">Done</button>
+          </div>
+          <div class="modal-img-wrap">
+            <img id="quad-img" alt="Quad View Render" />
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right Inspector Sidebar -->
+    <aside class="sidebar sidebar-right">
+      <section class="insp-block">
+        <div class="insp-head">Transform</div>
+        <div id="props-body" class="insp-body muted-text">Select an object</div>
+      </section>
+
+      <div class="sep-h"></div>
+
+      <section class="insp-block">
+        <div class="insp-head">Material</div>
+        <div id="materials-body" class="insp-body muted-text">None</div>
+      </section>
+
+      <div class="sep-h"></div>
+
+      <section class="insp-block">
+        <div class="insp-head">Modifiers</div>
+        <div id="modifiers-body" class="insp-body muted-text">No modifiers</div>
+        <div class="mod-add-wrap">
+          <select id="add-modifier-select" class="ghost-add-select" aria-label="Add Modifier">
+            <option value="">+ Add Modifier</option>
+            <option value="subdivision_surface">Subdivision Surface</option>
+            <option value="mirror">Mirror (X Axis)</option>
+            <option value="solidify">Solidify</option>
+            <option value="bevel">Bevel</option>
+            <option value="array">Array</option>
+          </select>
+        </div>
+      </section>
+
+      <div class="sep-h"></div>
+
+      <section class="insp-block grow">
+        <div class="insp-head">AI Command</div>
+        <div class="cmd-panel">
+          <select id="cmd-tool-select" class="cmd-select" aria-label="Select Tool">
+            <option value="add_primitive">add_primitive</option>
+            <option value="extrude_region">extrude_region</option>
+            <option value="inset_faces">inset_faces</option>
+            <option value="bevel">bevel</option>
+            <option value="loop_cut">loop_cut</option>
+            <option value="subdivide">subdivide</option>
+            <option value="select_elements">select_elements</option>
+            <option value="set_material">set_material</option>
+            <option value="custom_json">Custom JSON…</option>
+          </select>
+
+          <div id="cmd-fields" class="cmd-fields"></div>
+
+          <textarea id="console-args" class="cmd-json-area" rows="3" placeholder='{"type":"torus","major_radius":1.0,"minor_radius":0.3}'></textarea>
+
+          <button id="console-run" class="cmd-exec-btn">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/>
+            </svg>
+            <span>Execute Command</span>
+          </button>
+          <div id="console-out" class="cmd-status hidden"></div>
+        </div>
+      </section>
+    </aside>
+  </main>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

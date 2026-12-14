@@ -1,0 +1,664 @@
+[
+  {
+    "name": "add_primitive",
+    "arguments": {
+      "type": "cube",
+      "name": "Head",
+      "size": 1.0,
+      "location": [0.0, 0.0, 1.05]
+    }
+  },
+  {
+    "name": "select_elements",
+    "arguments": { "select_mode": "face", "query": "all" }
+  },
+  {
+    "name": "subdivide",
+    "arguments": { "cuts": 7 }
+  },
+  {
+    "name": "select_elements",
+    "arguments": { "select_mode": "vertex", "query": "all" }
+  },
+  {
+    "name": "mesh_ops",
+    "arguments": { "operation": "to_sphere", "factor": 0.94, "radius": 0.44 }
+  },
+  {
+    "name": "transform_selection",
+    "arguments": { "scale": [0.78, 0.92, 1.08] }
+  },
+  {
+    "name": "add_modifier",
+    "arguments": {
+      "object": "Head",
+      "type": "subdivision_surface",
+      "levels": 1,
+      "smooth": true
+    }
+  },
+  {
+    "name": "modifier_ops",
+    "arguments": { "object": "Head", "operation": "apply", "index": 0 }
+  },
+  {
+    "name": "select_elements",
+    "arguments": {
+      "select_mode": "vertex",
+      "query": "box",
+      "min": [-0.45, -0.50, -0.55],
+      "max": [0.45, 0.16, -0.10]
+    }
+  },
+  {
+    "name": "transform_selection",
+    "arguments": {
+      "scale": [0.85, 0.90, 0.90],
+      "translate": [0.0, -0.01, 0.035],
+      "proportional": { "radius": 0.25, "falloff": "smooth" }
+    }
+  },
+  {
+    "name": "sculpt_stroke",
+    "arguments": {
+      "object": "Head",
+      "brush": "grab",
+      "points": [[0.0, -0.31, 0.71], [0.0, -0.36, 0.73]],
+      "radius": 0.16,
+      "strength": 0.85,
+      "symmetry_x": false
+    }
+  },
+  {
+    "name": "sculpt_stroke",
+    "arguments": {
+      "object": "Head",
+      "brush": "draw",
+      "invert": true,
+      "points": [[0.115, -0.36, 1.11], [0.135, -0.35, 1.11]],
+      "radius": 0.11,
+      "strength": 1.25,
+      "symmetry_x": true
+    }
+  },
+  {
+    "name": "sculpt_stroke",
+    "arguments": {
+      "object": "Head",
+      "brush": "draw",
+      "points": [[0.04, -0.37, 1.18], [0.12, -0.35, 1.19], [0.19, -0.30, 1.17]],
+      "radius": 0.085,
+      "strength": 0.9,
+      "symmetry_x": true
+    }
+  },
+  {
+    "name": "sculpt_stroke",
+    "arguments": {
+      "object": "Head",
+      "brush": "draw",
+      "points": [[0.13, -0.34, 1.015], [0.20, -0.28, 1.025]],
+      "radius": 0.105,
+      "strength": 0.8,
+      "symmetry_x": true
+    }
+  },
+  {
+    "name": "sculpt_stroke",
+    "arguments": {
+      "object": "Head",
+      "brush": "draw",
+      "points": [[0.0, -0.395, 1.12], [0.0, -0.405, 1.05], [0.0, -0.395, 0.99]],
+      "radius": 0.068,
+      "strength": 1.45,
+      "symmetry_x": false
+    }
+  },
+  {
+    "name": "sculpt_stroke",
+    "arguments": {
+      "object": "Head",
+      "brush": "grab",
+      "points": [[0.0, -0.425, 0.995], [0.0, -0.495, 0.980]],
+      "radius": 0.070,
+      "strength": 1.15,
+      "symmetry_x": false
+    }
+  },
+  {
+    "name": "sculpt_stroke",
+    "arguments": {
+      "object": "Head",
+      "brush": "draw",
+      "points": [[0.032, -0.405, 0.988]],
+      "radius": 0.045,
+      "strength": 0.85,
+      "symmetry_x": true
+    }
+  },
+  {
+    "name": "sculpt_stroke",
+    "arguments": {
+      "object": "Head",
+      "brush": "crease",
+      "points": [[0.0, -0.390, 0.905], [0.032, -0.380, 0.906], [0.064, -0.358, 0.912]],
+      "radius": 0.035,
+      "strength": 1.35,
+      "symmetry_x": true
+    }
+  },
+  {
+    "name": "sculpt_stroke",
+    "arguments": {
+      "object": "Head",
+      "brush": "crease",
+      "points": [[0.042, -0.385, 0.985], [0.075, -0.355, 0.935], [0.080, -0.340, 0.885]],
+      "radius": 0.032,
+      "strength": 0.22,
+      "symmetry_x": true
+    }
+  },
+  {
+    "name": "select_elements",
+    "arguments": {
+      "object": "Head",
+      "select_mode": "face",
+      "query": "box",
+      "min": [-0.14, -0.10, -0.58],
+      "max": [0.14, 0.20, -0.38]
+    }
+  },
+  {
+    "name": "extrude_region",
+    "arguments": { "along_normal": 0.19, "scale": 1.04 }
+  },
+  {
+    "name": "extrude_region",
+    "arguments": { "along_normal": 0.14, "offset": [0.0, 0.02, 0.0], "scale": 1.80 }
+  },
+  {
+    "name": "transform_selection",
+    "arguments": { "scale": [1.38, 0.85, 1.0] }
+  },
+  {
+    "name": "mesh_ops",
+    "arguments": { "operation": "shade_smooth", "smooth": true, "only_selected": false }
+  },
+  {
+    "name": "add_modifier",
+    "arguments": {
+      "object": "Head",
+      "type": "subdivision_surface",
+      "levels": 1,
+      "smooth": true
+    }
+  },
+  {
+    "name": "set_material",
+    "arguments": {
+      "material_name": "Skin",
+      "base_color": [0.87, 0.67, 0.55, 1.0],
+      "metallic": 0.0,
+      "roughness": 0.48,
+      "assign_to_object": "Head"
+    }
+  },
+  {
+    "name": "select_elements",
+    "arguments": {
+      "object": "Head",
+      "select_mode": "face",
+      "query": "box",
+      "min": [-0.55, -0.35, -0.86],
+      "max": [0.55, 0.45, -0.66]
+    }
+  },
+  {
+    "name": "set_material",
+    "arguments": {
+      "material_name": "CollarCloth",
+      "base_color": [0.18, 0.21, 0.27, 1.0],
+      "metallic": 0.0,
+      "roughness": 0.78,
+      "assign_to_selection": true
+    }
+  },
+  {
+    "name": "add_curve_mesh",
+    "arguments": {
+      "name": "CollarRim",
+      "points": [
+        [0.0, -0.145, 0.42],
+        [0.125, -0.095, 0.43],
+        [0.145, 0.04, 0.445],
+        [0.0, 0.155, 0.455],
+        [-0.145, 0.04, 0.445],
+        [-0.125, -0.095, 0.43],
+        [0.0, -0.145, 0.42]
+      ],
+      "radius": 0.028,
+      "taper_start": 1.0,
+      "taper_end": 1.0,
+      "aspect_y": 0.85,
+      "steps_per_segment": 6,
+      "ring_segments": 10,
+      "cap_ends": false,
+      "smooth": true
+    }
+  },
+  {
+    "name": "set_material",
+    "arguments": { "material_name": "CollarCloth", "assign_to_object": "CollarRim" }
+  },
+  {
+    "name": "add_curve_mesh",
+    "arguments": {
+      "name": "UpperLip",
+      "points": [
+        [-0.075, -0.358, 0.905],
+        [-0.038, -0.388, 0.918],
+        [-0.015, -0.398, 0.925],
+        [0.0, -0.400, 0.920],
+        [0.015, -0.398, 0.925],
+        [0.038, -0.388, 0.918],
+        [0.075, -0.358, 0.905]
+      ],
+      "radii": [0.004, 0.012, 0.015, 0.014, 0.015, 0.012, 0.004],
+      "aspect_y": 0.65,
+      "steps_per_segment": 5,
+      "ring_segments": 10,
+      "smooth": true
+    }
+  },
+  {
+    "name": "add_curve_mesh",
+    "arguments": {
+      "name": "LowerLip",
+      "points": [
+        [-0.070, -0.358, 0.902],
+        [-0.035, -0.386, 0.891],
+        [0.0, -0.396, 0.887],
+        [0.035, -0.386, 0.891],
+        [0.070, -0.358, 0.902]
+      ],
+      "radii": [0.004, 0.014, 0.017, 0.014, 0.004],
+      "aspect_y": 0.72,
+      "steps_per_segment": 5,
+      "ring_segments": 10,
+      "smooth": true
+    }
+  },
+  {
+    "name": "set_material",
+    "arguments": {
+      "material_name": "LipTone",
+      "base_color": [0.74, 0.44, 0.39, 1.0],
+      "metallic": 0.0,
+      "roughness": 0.34,
+      "assign_to_object": "UpperLip"
+    }
+  },
+  {
+    "name": "set_material",
+    "arguments": { "material_name": "LipTone", "assign_to_object": "LowerLip" }
+  },
+  {
+    "name": "add_curve_mesh",
+    "arguments": {
+      "name": "Ears",
+      "points": [
+        [0.31, 0.00, 1.09],
+        [0.355, 0.02, 1.125],
+        [0.375, 0.055, 1.08],
+        [0.355, 0.05, 1.01],
+        [0.32, 0.025, 0.99]
+      ],
+      "radius": 0.024,
+      "taper_start": 0.65,
+      "taper_end": 0.85,
+      "aspect_y": 0.72,
+      "steps_per_segment": 6,
+      "ring_segments": 10,
+      "smooth": true,
+      "mirror_x": true
+    }
+  },
+  {
+    "name": "set_material",
+    "arguments": { "material_name": "Skin", "assign_to_object": "Ears" }
+  },
+  {
+    "name": "add_primitive",
+    "arguments": {
+      "type": "uv_sphere",
+      "name": "LeftEye",
+      "segments": 24,
+      "rings": 14,
+      "radius": 0.048,
+      "location": [-0.122, -0.342, 1.110]
+    }
+  },
+  {
+    "name": "add_primitive",
+    "arguments": {
+      "type": "uv_sphere",
+      "name": "RightEye",
+      "segments": 24,
+      "rings": 14,
+      "radius": 0.048,
+      "location": [0.122, -0.342, 1.110]
+    }
+  },
+  {
+    "name": "set_material",
+    "arguments": {
+      "material_name": "Sclera",
+      "base_color": [0.96, 0.96, 0.97, 1.0],
+      "metallic": 0.0,
+      "roughness": 0.12,
+      "assign_to_object": "LeftEye"
+    }
+  },
+  {
+    "name": "set_material",
+    "arguments": { "material_name": "Sclera", "assign_to_object": "RightEye" }
+  },
+  {
+    "name": "add_primitive",
+    "arguments": {
+      "type": "uv_sphere",
+      "name": "LeftIris",
+      "segments": 20,
+      "rings": 12,
+      "radius": 0.028,
+      "location": [-0.122, -0.372, 1.110],
+      "scale": [1.0, 0.6, 1.0]
+    }
+  },
+  {
+    "name": "add_primitive",
+    "arguments": {
+      "type": "uv_sphere",
+      "name": "RightIris",
+      "segments": 20,
+      "rings": 12,
+      "radius": 0.028,
+      "location": [0.122, -0.372, 1.110],
+      "scale": [1.0, 0.6, 1.0]
+    }
+  },
+  {
+    "name": "set_material",
+    "arguments": {
+      "material_name": "IrisBlue",
+      "base_color": [0.20, 0.42, 0.58, 1.0],
+      "metallic": 0.05,
+      "roughness": 0.12,
+      "assign_to_object": "LeftIris"
+    }
+  },
+  {
+    "name": "set_material",
+    "arguments": { "material_name": "IrisBlue", "assign_to_object": "RightIris" }
+  },
+  {
+    "name": "add_primitive",
+    "arguments": {
+      "type": "uv_sphere",
+      "name": "LeftPupil",
+      "segments": 16,
+      "rings": 10,
+      "radius": 0.014,
+      "location": [-0.122, -0.385, 1.110],
+      "scale": [1.0, 0.5, 1.0]
+    }
+  },
+  {
+    "name": "add_primitive",
+    "arguments": {
+      "type": "uv_sphere",
+      "name": "RightPupil",
+      "segments": 16,
+      "rings": 10,
+      "radius": 0.014,
+      "location": [0.122, -0.385, 1.110],
+      "scale": [1.0, 0.5, 1.0]
+    }
+  },
+  {
+    "name": "set_material",
+    "arguments": {
+      "material_name": "PupilBlack",
+      "base_color": [0.05, 0.06, 0.08, 1.0],
+      "metallic": 0.0,
+      "roughness": 0.08,
+      "assign_to_object": "LeftPupil"
+    }
+  },
+  {
+    "name": "set_material",
+    "arguments": { "material_name": "PupilBlack", "assign_to_object": "RightPupil" }
+  },
+  {
+    "name": "add_curve_mesh",
+    "arguments": {
+      "name": "UpperEyelids",
+      "points": [
+        [0.072, -0.354, 1.105],
+        [0.098, -0.382, 1.135],
+        [0.125, -0.389, 1.142],
+        [0.152, -0.374, 1.132],
+        [0.174, -0.346, 1.106]
+      ],
+      "radius": 0.013,
+      "taper_start": 0.35,
+      "taper_end": 0.35,
+      "aspect_y": 0.65,
+      "steps_per_segment": 6,
+      "ring_segments": 10,
+      "smooth": true,
+      "mirror_x": true
+    }
+  },
+  {
+    "name": "set_material",
+    "arguments": { "material_name": "Skin", "assign_to_object": "UpperEyelids" }
+  },
+  {
+    "name": "add_curve_mesh",
+    "arguments": {
+      "name": "LowerEyelids",
+      "points": [
+        [0.074, -0.354, 1.098],
+        [0.100, -0.379, 1.080],
+        [0.125, -0.383, 1.076],
+        [0.150, -0.372, 1.082],
+        [0.172, -0.346, 1.098]
+      ],
+      "radius": 0.009,
+      "taper_start": 0.35,
+      "taper_end": 0.35,
+      "aspect_y": 0.6,
+      "steps_per_segment": 5,
+      "ring_segments": 8,
+      "smooth": true,
+      "mirror_x": true
+    }
+  },
+  {
+    "name": "set_material",
+    "arguments": { "material_name": "Skin", "assign_to_object": "LowerEyelids" }
+  },
+  {
+    "name": "add_curve_mesh",
+    "arguments": {
+      "name": "Eyebrows",
+      "points": [
+        [0.055, -0.395, 1.182],
+        [0.105, -0.386, 1.202],
+        [0.155, -0.358, 1.200],
+        [0.200, -0.318, 1.178]
+      ],
+      "radius": 0.019,
+      "taper_start": 0.85,
+      "taper_end": 0.15,
+      "aspect_y": 0.45,
+      "steps_per_segment": 6,
+      "ring_segments": 8,
+      "smooth": true,
+      "mirror_x": true
+    }
+  },
+  {
+    "name": "set_material",
+    "arguments": {
+      "material_name": "HairBrown",
+      "base_color": [0.18, 0.11, 0.07, 1.0],
+      "metallic": 0.0,
+      "roughness": 0.62,
+      "assign_to_object": "Eyebrows"
+    }
+  },
+  {
+    "name": "add_primitive",
+    "arguments": {
+      "type": "uv_sphere",
+      "name": "HairCap",
+      "segments": 24,
+      "rings": 14,
+      "radius": 0.35,
+      "location": [0.0, 0.09, 1.40],
+      "scale": [0.89, 1.00, 0.54]
+    }
+  },
+  {
+    "name": "shrinkwrap",
+    "arguments": {
+      "object": "HairCap",
+      "target_object": "Head",
+      "offset": 0.014
+    }
+  },
+  {
+    "name": "set_material",
+    "arguments": { "material_name": "HairBrown", "assign_to_object": "HairCap" }
+  },
+  {
+    "name": "add_curve_mesh",
+    "arguments": {
+      "name": "HairBangMain",
+      "points": [
+        [-0.08, 0.02, 1.54],
+        [-0.02, -0.18, 1.50],
+        [0.08, -0.29, 1.38],
+        [0.21, -0.25, 1.29],
+        [0.29, -0.13, 1.22]
+      ],
+      "radii": [0.07, 0.095, 0.085, 0.060, 0.02],
+      "aspect_y": 0.42,
+      "steps_per_segment": 8,
+      "ring_segments": 10,
+      "smooth": true
+    }
+  },
+  {
+    "name": "set_material",
+    "arguments": { "material_name": "HairBrown", "assign_to_object": "HairBangMain" }
+  },
+  {
+    "name": "add_curve_mesh",
+    "arguments": {
+      "name": "HairBangLeft",
+      "points": [
+        [-0.06, 0.02, 1.53],
+        [-0.14, -0.17, 1.47],
+        [-0.24, -0.22, 1.34],
+        [-0.31, -0.10, 1.22],
+        [-0.32, 0.00, 1.12]
+      ],
+      "radii": [0.06, 0.085, 0.075, 0.045, 0.015],
+      "aspect_y": 0.45,
+      "steps_per_segment": 8,
+      "ring_segments": 10,
+      "smooth": true
+    }
+  },
+  {
+    "name": "set_material",
+    "arguments": { "material_name": "HairBrown", "assign_to_object": "HairBangLeft" }
+  },
+  {
+    "name": "add_curve_mesh",
+    "arguments": {
+      "name": "HairSideLocks",
+      "points": [
+        [0.14, 0.06, 1.50],
+        [0.29, 0.04, 1.36],
+        [0.33, 0.09, 1.19],
+        [0.30, 0.14, 1.03]
+      ],
+      "radii": [0.075, 0.10, 0.085, 0.03],
+      "aspect_y": 0.55,
+      "steps_per_segment": 7,
+      "ring_segments": 10,
+      "smooth": true,
+      "mirror_x": true
+    }
+  },
+  {
+    "name": "set_material",
+    "arguments": { "material_name": "HairBrown", "assign_to_object": "HairSideLocks" }
+  },
+  {
+    "name": "add_curve_mesh",
+    "arguments": {
+      "name": "HairBackSides",
+      "points": [
+        [0.08, 0.12, 1.51],
+        [0.22, 0.22, 1.35],
+        [0.24, 0.27, 1.15],
+        [0.18, 0.25, 0.95]
+      ],
+      "radii": [0.09, 0.13, 0.12, 0.05],
+      "aspect_y": 0.50,
+      "steps_per_segment": 7,
+      "ring_segments": 10,
+      "smooth": true,
+      "mirror_x": true
+    }
+  },
+  {
+    "name": "set_material",
+    "arguments": { "material_name": "HairBrown", "assign_to_object": "HairBackSides" }
+  },
+  {
+    "name": "add_curve_mesh",
+    "arguments": {
+      "name": "HairBackFlow",
+      "points": [
+        [0.0, 0.06, 1.54],
+        [0.0, 0.28, 1.42],
+        [0.0, 0.37, 1.20],
+        [0.0, 0.31, 0.96],
+        [0.0, 0.22, 0.80]
+      ],
+      "radii": [0.14, 0.22, 0.24, 0.18, 0.08],
+      "aspect_y": 0.45,
+      "steps_per_segment": 8,
+      "ring_segments": 12,
+      "smooth": true
+    }
+  },
+  {
+    "name": "set_material",
+    "arguments": { "material_name": "HairBrown", "assign_to_object": "HairBackFlow" }
+  },
+  {
+    "name": "object_ops",
+    "arguments": { "operation": "select_active", "object": "Head" }
+  },
+  {
+    "name": "set_mode",
+    "arguments": { "mode": "object" }
+  }
+]

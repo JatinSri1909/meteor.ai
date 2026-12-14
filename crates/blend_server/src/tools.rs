@@ -1,0 +1,1489 @@
+use crate::base64::encode_base64;
+use blend_core::bmesh::SelectMode;
+use blend_core::curves::CurveSweepSpec;
+use blend_core::edit_ops::{
+    self, assign_face_group, assign_material_to_selected, box_project_uvs, set_edge_crease,
+    set_shade_smooth, DeleteTarget, MergeMode, PivotMode, ProportionalEdit,
+};
+use blend_core::export::{export_glb_bytes, export_obj_string, import_obj_into_scene};
+use blend_core::material::ProceduralTexture;
+use blend_core::math::{Axis, Mat4, Vec3};
+use blend_core::modifiers::Modifier;
+use blend_core::primitives::PrimitiveSpec;
+use blend_core::renderer::{render_scene_png, RenderOptions};
+use blend_core::scene::{InteractionMode, LightKind, ObjectData, Scene, SceneData};
+use blend_core::sculpt::{apply_sculpt_stroke, shrinkwrap_to_mesh, symmetrize_x, SculptStrokeParams};
+use blend_core::selection::{
+    apply_selection_query, set_select_mode, summarize_selection, SelectAction, SelectionQuery,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::sync::mpsc::Sender;
+use std::sync::Mutex;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolLogEntry {
+    pub seq: usize,
+    pub tool: String,
+    pub ok: bool,
+    pub message: String,
+}
+
+pub struct ToolOutput {
+    pub text: String,
+    pub data: Value,
+    pub image_png: Option<Vec<u8>>,
+    pub mutated: bool,
+}
+
+impl ToolOutput {
+    pub fn ok(msg: impl Into<String>, data: Value, mutated: bool) -> Self {
+        Self {
+            text: msg.into(),
+            data,
+            image_png: None,
+            mutated,
+        }
+    }
+
+    pub fn with_image(msg: impl Into<String>, data: Value, png: Vec<u8>) -> Self {
+        Self {
+            text: msg.into(),
+            data,
+            image_png: Some(png),
+            mutated: false,
+        }
+    }
+}
+
+pub struct EngineState {
+    pub scene: Mutex<Scene>,
+    pub log: Mutex<Vec<ToolLogEntry>>,
+    pub ws_clients: Mutex<Vec<Sender<String>>>,
+}
+
+impl Default for EngineState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EngineState {
+    pub fn new() -> Self {
+        Self {
+            scene: Mutex::new(Scene::new()),
+            log: Mutex::new(Vec::new()),
+            ws_clients: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn register_ws(&self, tx: Sender<String>) -> String {
+        self.ws_clients.lock().unwrap().push(tx);
+        self.viewport_snapshot_json()
+    }
+
+    pub fn viewport_snapshot_json(&self) -> String {
+        let scene = self.scene.lock().unwrap();
+        let payload = scene.to_viewport_payload();
+        let log = self.log.lock().unwrap();
+        let recent_log: Vec<&ToolLogEntry> = log.iter().rev().take(40).collect();
+        serde_json::to_string(&json!({
+            "type": "scene_update",
+            "scene": payload,
+            "tool_log": recent_log
+        }))
+        .unwrap_or_else(|_| "{}".to_string())
+    }
+
+    pub fn broadcast_scene(&self) {
+        let msg = self.viewport_snapshot_json();
+        let mut clients = self.ws_clients.lock().unwrap();
+        clients.retain(|tx| tx.send(msg.clone()).is_ok());
+    }
+
+    pub fn execute_tool(&self, name: &str, args: Value) -> Result<ToolOutput, String> {
+        let result = {
+            let mut scene = self.scene.lock().unwrap();
+            dispatch_tool(&mut scene, name, args)
+        };
+
+        let mut log = self.log.lock().unwrap();
+        let seq = log.len() + 1;
+        match &result {
+            Ok(out) => {
+                log.push(ToolLogEntry {
+                    seq,
+                    tool: name.to_string(),
+                    ok: true,
+                    message: out.text.clone(),
+                });
+            }
+            Err(err) => {
+                log.push(ToolLogEntry {
+                    seq,
+                    tool: name.to_string(),
+                    ok: false,
+                    message: err.clone(),
+                });
+            }
+        }
+        drop(log);
+
+        if let Ok(out) = &result {
+            if out.mutated {
+                self.broadcast_scene();
+            }
+        }
+        result
+    }
+}
+
+fn dispatch_tool(scene: &mut Scene, name: &str, args: Value) -> Result<ToolOutput, String> {
+    match name {
+        "get_scene_info" => {
+            let summary = scene.summary();
+            Ok(ToolOutput::ok(
+                format!(
+                    "Scene has {} objects; mode={:?}, active={:?}",
+                    summary.object_count, summary.mode, summary.active_object
+                ),
+                serde_json::to_value(summary).unwrap(),
+                false,
+            ))
+        }
+
+        "set_mode" => {
+            let mode: InteractionMode = parse_field(&args, "mode")?;
+            let target = args.get("object").and_then(|v| v.as_str());
+            scene.set_mode(mode, target)?;
+            Ok(ToolOutput::ok(
+                format!("Switched to {:?} mode (active={:?})", mode, scene.data.active_object),
+                json!({ "mode": scene.data.mode, "active_object": scene.data.active_object }),
+                true,
+            ))
+        }
+
+        "add_primitive" => {
+            let spec: PrimitiveSpec = serde_json::from_value(args.clone())
+                .map_err(|e| format!("Invalid primitive spec: {}", e))?;
+            let obj_name = args.get("name").and_then(|v| v.as_str());
+            let location = parse_vec3_opt(&args, "location", [0.0, 0.0, 0.0])?;
+            let rotation_deg = parse_vec3_opt(&args, "rotation_deg", [0.0, 0.0, 0.0])?;
+            let scale = parse_vec3_opt(&args, "scale", [1.0, 1.0, 1.0])?;
+
+            let created = scene.add_primitive(obj_name, &spec, location, rotation_deg, scale);
+            let stats = scene
+                .find_object(&created)
+                .and_then(|o| match &o.data {
+                    ObjectData::Mesh { mesh } => Some(mesh.stats()),
+                    _ => None,
+                });
+            Ok(ToolOutput::ok(
+                format!("Created mesh '{}'", created),
+                json!({ "name": created, "stats": stats }),
+                true,
+            ))
+        }
+
+        "add_light" => {
+            let light_kind: LightKind = parse_field_or(&args, "light_kind", LightKind::Sun)?;
+            let obj_name = args.get("name").and_then(|v| v.as_str());
+            let location = parse_vec3_opt(&args, "location", [3.0, -3.0, 5.0])?;
+            let rotation_deg = parse_vec3_opt(&args, "rotation_deg", [45.0, 0.0, 35.0])?;
+            let color = parse_vec3_opt(&args, "color", [1.0, 1.0, 1.0])?;
+            let energy = args.get("energy").and_then(|v| v.as_f64()).unwrap_or(2.0) as f32;
+            let created = scene.add_light(obj_name, light_kind, location, rotation_deg, color, energy);
+            Ok(ToolOutput::ok(
+                format!("Added light '{}'", created),
+                json!({ "name": created }),
+                true,
+            ))
+        }
+
+        "add_empty" => {
+            let obj_name = args.get("name").and_then(|v| v.as_str());
+            let location = parse_vec3_opt(&args, "location", [0.0, 0.0, 0.0])?;
+            let created = scene.add_empty(obj_name, location);
+            Ok(ToolOutput::ok(
+                format!("Added empty '{}'", created),
+                json!({ "name": created }),
+                true,
+            ))
+        }
+
+        "object_transform" => {
+            let target = resolve_object_name(scene, &args)?;
+            let apply = args.get("apply_transforms").and_then(|v| v.as_bool()).unwrap_or(false);
+            let origin_geo = args.get("origin_to_geometry").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            if origin_geo {
+                let new_loc = scene.origin_to_geometry(&target)?;
+                return Ok(ToolOutput::ok(
+                    format!("Moved origin of '{}' to geometry center", target),
+                    json!({ "name": target, "location": new_loc }),
+                    true,
+                ));
+            }
+            if apply {
+                scene.apply_transforms(&target)?;
+                return Ok(ToolOutput::ok(
+                    format!("Applied transforms to '{}'", target),
+                    json!({ "name": target }),
+                    true,
+                ));
+            }
+
+            if scene.find_object(&target).is_none() {
+                return Err(format!("Object '{}' not found", target));
+            }
+            scene.push_undo(format!("object_transform:{}", target));
+            let delta_mode = args.get("delta").and_then(|v| v.as_bool()).unwrap_or(false);
+            let obj = scene.find_object_mut(&target).unwrap();
+
+            if let Some(loc) = args.get("location") {
+                let v: [f32; 3] = serde_json::from_value(loc.clone()).map_err(|e| e.to_string())?;
+                if delta_mode {
+                    for (dst, src) in obj.location.iter_mut().zip(v.iter()) { *dst += *src; }
+                } else {
+                    obj.location = v;
+                }
+            }
+            if let Some(rot) = args.get("rotation_deg") {
+                let v: [f32; 3] = serde_json::from_value(rot.clone()).map_err(|e| e.to_string())?;
+                if delta_mode {
+                    for (dst, src) in obj.rotation_deg.iter_mut().zip(v.iter()) { *dst += *src; }
+                } else {
+                    obj.rotation_deg = v;
+                }
+            }
+            if let Some(sc) = args.get("scale") {
+                let v: [f32; 3] = serde_json::from_value(sc.clone()).map_err(|e| e.to_string())?;
+                if delta_mode {
+                    for (dst, src) in obj.scale.iter_mut().zip(v.iter()) { *dst *= *src; }
+                } else {
+                    obj.scale = v;
+                }
+            }
+            if let Some(vis) = args.get("visible").and_then(|v| v.as_bool()) {
+                obj.visible = vis;
+            }
+            if let Some(parent_val) = args.get("parent") {
+                obj.parent = parent_val.as_str().map(|s| s.to_string());
+            }
+            let summary = json!({
+                "name": obj.name,
+                "location": obj.location,
+                "rotation_deg": obj.rotation_deg,
+                "scale": obj.scale,
+                "visible": obj.visible,
+                "parent": obj.parent,
+            });
+            Ok(ToolOutput::ok(
+                format!("Updated object '{}'", target),
+                summary,
+                true,
+            ))
+        }
+
+        "object_ops" => {
+            let op = args
+                .get("operation")
+                .and_then(|v| v.as_str())
+                .ok_or("Missing 'operation'")?;
+            match op {
+                "select_active" => {
+                    let target = args.get("object").and_then(|v| v.as_str()).ok_or("Missing 'object'")?;
+                    if scene.find_object(target).is_none() {
+                        return Err(format!("Object '{}' not found", target));
+                    }
+                    scene.data.active_object = Some(target.to_string());
+                    scene.data.selected_objects = vec![target.to_string()];
+                    Ok(ToolOutput::ok(
+                        format!("Selected active object '{}'", target),
+                        json!({ "active_object": target }),
+                        true,
+                    ))
+                }
+                "duplicate" => {
+                    let target = resolve_object_name(scene, &args)?;
+                    let new_name = args.get("new_name").and_then(|v| v.as_str());
+                    let offset = parse_vec3_opt(&args, "offset", [0.0, 0.0, 0.0])?;
+                    let created = scene.duplicate_object(&target, new_name, offset)?;
+                    Ok(ToolOutput::ok(
+                        format!("Duplicated '{}' as '{}'", target, created),
+                        json!({ "name": created }),
+                        true,
+                    ))
+                }
+                "delete" => {
+                    let target = resolve_object_name(scene, &args)?;
+                    scene.delete_object(&target)?;
+                    Ok(ToolOutput::ok(
+                        format!("Deleted object '{}'", target),
+                        json!({ "deleted": target }),
+                        true,
+                    ))
+                }
+                "join" => {
+                    let target = resolve_object_name(scene, &args)?;
+                    let sources: Vec<String> = parse_field(&args, "sources")?;
+                    scene.join_objects(&sources, &target)?;
+                    Ok(ToolOutput::ok(
+                        format!("Joined {:?} into '{}'", sources, target),
+                        json!({ "target": target }),
+                        true,
+                    ))
+                }
+                "separate_selected" => {
+                    let new_name = args.get("new_name").and_then(|v| v.as_str());
+                    let created = scene.separate_selected(new_name)?;
+                    Ok(ToolOutput::ok(
+                        format!("Separated selection into '{}'", created),
+                        json!({ "name": created }),
+                        true,
+                    ))
+                }
+                "set_cursor" => {
+                    let loc: [f32; 3] = parse_field(&args, "location")?;
+                    scene.data.cursor_location = loc;
+                    Ok(ToolOutput::ok(
+                        format!("Moved 3D cursor to {:?}", loc),
+                        json!({ "cursor_location": loc }),
+                        true,
+                    ))
+                }
+                _ => Err(format!("Unknown object_ops operation '{}'", op)),
+            }
+        }
+
+        "select_elements" => {
+            ensure_edit_mode(scene, &args)?;
+            if let Some(m_val) = args.get("select_mode") {
+                let sm: SelectMode = serde_json::from_value(m_val.clone()).map_err(|e| e.to_string())?;
+                let (_, bm, _) = scene.active_mesh_mut()?;
+                set_select_mode(bm, sm);
+            }
+            let action: SelectAction = parse_field_or(&args, "action", SelectAction::Set)?;
+            let query: SelectionQuery = serde_json::from_value(args.clone())
+                .map_err(|e| format!("Invalid selection query: {}", e))?;
+            let (obj_name, bm, world_mat) = scene.active_mesh_mut()?;
+            let summary = apply_selection_query(bm, &query, action, &world_mat)?;
+            Ok(ToolOutput::ok(
+                format!(
+                    "Selected on '{}': {} faces, {} edges, {} verts",
+                    obj_name, summary.selected_faces, summary.selected_edges, summary.selected_verts
+                ),
+                serde_json::to_value(summary).unwrap(),
+                true,
+            ))
+        }
+
+        "get_selection_info" => {
+            ensure_edit_mode(scene, &args)?;
+            let (obj_name, bm, _) = scene.active_mesh_mut()?;
+            let summary = summarize_selection(bm);
+            Ok(ToolOutput::ok(
+                format!("Selection on '{}'", obj_name),
+                serde_json::to_value(summary).unwrap(),
+                false,
+            ))
+        }
+
+        "extrude_region" => {
+            ensure_edit_mode(scene, &args)?;
+            let along_normal = args.get("along_normal").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            let offset = if let Some(ov) = args.get("offset") {
+                Some(serde_json::from_value::<[f32; 3]>(ov.clone()).map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
+            let scale = args.get("scale").and_then(|v| v.as_f64()).map(|x| x as f32);
+            let individual = args.get("individual").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            scene.push_undo("extrude_region");
+            let (_, bm, _) = scene.active_mesh_mut()?;
+            let summary = edit_ops::extrude_region_opts(bm, along_normal, offset, scale, individual)?;
+            let stats = bm.stats();
+            Ok(ToolOutput::ok(
+                format!(
+                    "Extruded selection (along_normal={}, faces_now={})",
+                    along_normal, stats.faces
+                ),
+                json!({ "selection": summary, "stats": stats }),
+                true,
+            ))
+        }
+
+        "inset_faces" => {
+            ensure_edit_mode(scene, &args)?;
+            let thickness = args.get("thickness").and_then(|v| v.as_f64()).unwrap_or(0.1) as f32;
+            let depth = args.get("depth").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            let individual = args.get("individual").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            scene.push_undo("inset_faces");
+            let (_, bm, _) = scene.active_mesh_mut()?;
+            let summary = edit_ops::inset_faces(bm, thickness, depth, individual)?;
+            let stats = bm.stats();
+            Ok(ToolOutput::ok(
+                format!("Inset faces (thickness={}, depth={})", thickness, depth),
+                json!({ "selection": summary, "stats": stats }),
+                true,
+            ))
+        }
+
+        "bevel" => {
+            ensure_edit_mode(scene, &args)?;
+            let offset = args.get("offset").and_then(|v| v.as_f64()).unwrap_or(0.05) as f32;
+            let segments = args.get("segments").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+            let profile = args.get("profile").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
+
+            scene.push_undo("bevel");
+            let (_, bm, _) = scene.active_mesh_mut()?;
+            let summary = edit_ops::bevel(bm, offset, segments, profile)?;
+            let stats = bm.stats();
+            Ok(ToolOutput::ok(
+                format!("Beveled selection (offset={}, segments={})", offset, segments),
+                json!({ "selection": summary, "stats": stats }),
+                true,
+            ))
+        }
+
+        "loop_cut" => {
+            ensure_edit_mode(scene, &args)?;
+            let seed_edge = args.get("seed_edge").and_then(|v| v.as_u64()).map(|x| x as u32);
+            let near_point = if let Some(pt) = args.get("near_point") {
+                Some(serde_json::from_value::<[f32; 3]>(pt.clone()).map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
+            let cuts = args.get("cuts").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+            let slide = args.get("slide").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+
+            scene.push_undo("loop_cut");
+            let (_, bm, _) = scene.active_mesh_mut()?;
+            let summary = edit_ops::loop_cut(bm, seed_edge, near_point, cuts, slide)?;
+            let stats = bm.stats();
+            Ok(ToolOutput::ok(
+                format!("Inserted {} loop cut(s) (faces_now={})", cuts, stats.faces),
+                json!({ "selection": summary, "stats": stats }),
+                true,
+            ))
+        }
+
+        "subdivide" => {
+            ensure_edit_mode(scene, &args)?;
+            let cuts = args.get("cuts").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+            let smoothness = args.get("smoothness").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+
+            scene.push_undo("subdivide");
+            let (_, bm, _) = scene.active_mesh_mut()?;
+            let summary = edit_ops::subdivide(bm, cuts, smoothness)?;
+            let stats = bm.stats();
+            Ok(ToolOutput::ok(
+                format!("Subdivided selection (cuts={}, faces_now={})", cuts, stats.faces),
+                json!({ "selection": summary, "stats": stats }),
+                true,
+            ))
+        }
+
+        "bridge_edge_loops" => {
+            ensure_edit_mode(scene, &args)?;
+            let segments = args.get("segments").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+            let twist = args.get("twist").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+
+            scene.push_undo("bridge_edge_loops");
+            let (_, bm, _) = scene.active_mesh_mut()?;
+            let summary = edit_ops::bridge_edge_loops(bm, segments, twist)?;
+            let stats = bm.stats();
+            Ok(ToolOutput::ok(
+                format!("Bridged edge loops (segments={})", segments),
+                json!({ "selection": summary, "stats": stats }),
+                true,
+            ))
+        }
+
+        "transform_selection" => {
+            ensure_edit_mode(scene, &args)?;
+            let translate = parse_vec3_opt(&args, "translate", [0.0, 0.0, 0.0])?;
+            let rotate_deg = parse_vec3_opt(&args, "rotate_deg", [0.0, 0.0, 0.0])?;
+            let scale = parse_vec3_opt(&args, "scale", [1.0, 1.0, 1.0])?;
+            let pivot: PivotMode = parse_field_or(&args, "pivot", PivotMode::Median)?;
+            let proportional: Option<ProportionalEdit> = if let Some(pv) = args.get("proportional") {
+                if pv.is_null() {
+                    None
+                } else {
+                    Some(serde_json::from_value(pv.clone()).map_err(|e| e.to_string())?)
+                }
+            } else {
+                None
+            };
+
+            let cursor_world = Vec3::from_array(scene.data.cursor_location);
+            scene.push_undo("transform_selection");
+            let (_, bm, world_mat) = scene.active_mesh_mut()?;
+            let cursor_local = world_mat
+                .inverse()
+                .unwrap_or(blend_core::math::Mat4::IDENTITY)
+                .transform_point(cursor_world);
+            let summary = edit_ops::transform_selection(
+                bm,
+                translate,
+                rotate_deg,
+                scale,
+                pivot,
+                cursor_local,
+                proportional,
+            )?;
+            Ok(ToolOutput::ok(
+                "Transformed selected geometry".to_string(),
+                serde_json::to_value(summary).unwrap(),
+                true,
+            ))
+        }
+
+        "mesh_ops" => {
+            ensure_edit_mode(scene, &args)?;
+            let op = args
+                .get("operation")
+                .and_then(|v| v.as_str())
+                .ok_or("Missing 'operation'")?;
+            let cursor_world = Vec3::from_array(scene.data.cursor_location);
+            scene.push_undo(format!("mesh_ops:{}", op));
+            let (_, bm, world_mat) = scene.active_mesh_mut()?;
+            let cursor_local = world_mat
+                .inverse()
+                .unwrap_or(blend_core::math::Mat4::IDENTITY)
+                .transform_point(cursor_world);
+
+            let summary = match op {
+                "make_face" => edit_ops::make_face(bm)?,
+                "merge_vertices" => {
+                    let mode: MergeMode = parse_field_or(&args, "merge_mode", MergeMode::Center)?;
+                    edit_ops::merge_vertices(bm, mode, cursor_local)?
+                }
+                "delete" => {
+                    let target: DeleteTarget = parse_field_or(&args, "target", DeleteTarget::Faces)?;
+                    edit_ops::delete_selected(bm, target)?
+                }
+                "smooth_vertices" => {
+                    let iters = args.get("iterations").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+                    let factor = args.get("factor").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
+                    edit_ops::smooth_vertices(bm, iters, factor)
+                }
+                "to_sphere" => {
+                    let factor = args.get("factor").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                    let radius = args.get("radius").and_then(|v| v.as_f64()).map(|x| x as f32);
+                    edit_ops::to_sphere(bm, factor, radius)?
+                }
+                "flatten" => {
+                    let axis: Axis = parse_field(&args, "axis")?;
+                    edit_ops::flatten(bm, axis)?
+                }
+                "poke_faces" => {
+                    let offset = args.get("offset").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                    edit_ops::poke_faces(bm, offset)?
+                }
+                "triangulate" => edit_ops::triangulate_selected(bm),
+                "recalculate_normals" => {
+                    let inside = args.get("inside").and_then(|v| v.as_bool()).unwrap_or(false);
+                    bm.recalculate_normals(inside);
+                    summarize_selection(bm)
+                }
+                "flip_normals" => {
+                    let fids: Vec<_> = bm
+                        .face_ids()
+                        .into_iter()
+                        .filter(|&f| bm.face(f).map(|x| x.select).unwrap_or(false))
+                        .collect();
+                    for f in fids {
+                        bm.flip_face(f);
+                    }
+                    bm.recompute_normals();
+                    summarize_selection(bm)
+                }
+                "spin" => {
+                    let steps = args.get("steps").and_then(|v| v.as_u64()).unwrap_or(16) as usize;
+                    let angle_deg = args.get("angle_deg").and_then(|v| v.as_f64()).unwrap_or(360.0) as f32;
+                    let axis: Axis = parse_field_or(&args, "axis", Axis::Z)?;
+                    let center = parse_vec3_opt(&args, "center", [0.0, 0.0, 0.0])?;
+                    edit_ops::spin(bm, steps, angle_deg, axis, center)?
+                }
+                "box_project_uvs" => {
+                    let scale = args.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                    box_project_uvs(bm, scale);
+                    summarize_selection(bm)
+                }
+                "shade_smooth" => {
+                    let smooth = args.get("smooth").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let only_sel = args.get("only_selected").and_then(|v| v.as_bool()).unwrap_or(false);
+                    set_shade_smooth(bm, smooth, only_sel);
+                    summarize_selection(bm)
+                }
+                "assign_face_group" => {
+                    let group_name = args
+                        .get("group_name")
+                        .and_then(|v| v.as_str())
+                        .ok_or("Missing 'group_name'")?;
+                    assign_face_group(bm, group_name);
+                    summarize_selection(bm)
+                }
+                "set_edge_crease" => {
+                    let crease = args.get("crease").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                    set_edge_crease(bm, crease);
+                    summarize_selection(bm)
+                }
+                "symmetrize_x" => {
+                    let pos_to_neg = args
+                        .get("positive_to_negative")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    symmetrize_x(bm, pos_to_neg);
+                    summarize_selection(bm)
+                }
+                _ => return Err(format!("Unknown mesh_ops operation '{}'", op)),
+            };
+
+            let stats = bm.stats();
+            Ok(ToolOutput::ok(
+                format!("Executed mesh_ops '{}'", op),
+                json!({ "selection": summary, "stats": stats }),
+                true,
+            ))
+        }
+
+        "add_curve_mesh" => {
+            let spec: CurveSweepSpec = serde_json::from_value(args.clone())
+                .map_err(|e| format!("Invalid curve spec: {}", e))?;
+            let obj_name = args.get("name").and_then(|v| v.as_str());
+            let location = parse_vec3_opt(&args, "location", [0.0, 0.0, 0.0])?;
+            let created = scene.add_curve_mesh(obj_name, &spec, location)?;
+            let stats = scene.find_object(&created).and_then(|o| match &o.data {
+                ObjectData::Mesh { mesh } => Some(mesh.stats()),
+                _ => None,
+            });
+            Ok(ToolOutput::ok(
+                format!("Created curve mesh '{}'", created),
+                json!({ "name": created, "stats": stats }),
+                true,
+            ))
+        }
+
+        "sculpt_stroke" => {
+            let target = resolve_object_name(scene, &args)?;
+            let params: SculptStrokeParams = serde_json::from_value(args.clone())
+                .map_err(|e| format!("Invalid sculpt_stroke params: {}", e))?;
+            let world_mat = scene.object_world_matrix(&target);
+            if scene.find_object(&target).is_none() {
+                return Err(format!("Object '{}' not found", target));
+            }
+            scene.push_undo(format!("sculpt_stroke:{}", target));
+            let obj = scene.find_object_mut(&target).unwrap();
+            let ObjectData::Mesh { mesh } = &mut obj.data else {
+                return Err(format!("Object '{}' is not a mesh", target));
+            };
+            let affected = apply_sculpt_stroke(mesh, &params, &world_mat)?;
+            let stats = mesh.stats();
+            Ok(ToolOutput::ok(
+                format!("Applied {:?} sculpt stroke on '{}' ({} vert hits)", params.brush, target, affected),
+                json!({ "object": target, "affected": affected, "stats": stats }),
+                true,
+            ))
+        }
+
+        "shrinkwrap" => {
+            let source = resolve_object_name(scene, &args)?;
+            let target_name = args
+                .get("target_object")
+                .and_then(|v| v.as_str())
+                .ok_or("Missing 'target_object'")?;
+            let offset = args.get("offset").and_then(|v| v.as_f64()).unwrap_or(0.002) as f32;
+            let only_selected = args
+                .get("only_selected")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            let target_eval = scene
+                .evaluated_mesh(target_name)
+                .ok_or_else(|| format!("Target mesh '{}' not found", target_name))?;
+            let src_inv = scene
+                .object_world_matrix(&source)
+                .inverse()
+                .unwrap_or(Mat4::IDENTITY);
+            let target_to_local = src_inv * scene.object_world_matrix(target_name);
+
+            if scene.find_object(&source).is_none() {
+                return Err(format!("Object '{}' not found", source));
+            }
+            scene.push_undo(format!("shrinkwrap:{}", source));
+            let obj = scene.find_object_mut(&source).unwrap();
+            let ObjectData::Mesh { mesh } = &mut obj.data else {
+                return Err(format!("Object '{}' is not a mesh", source));
+            };
+            let wrapped = shrinkwrap_to_mesh(mesh, &target_eval, &target_to_local, offset, only_selected)?;
+            Ok(ToolOutput::ok(
+                format!("Shrinkwrapped {} vertices of '{}' onto '{}'", wrapped, source, target_name),
+                json!({ "object": source, "target": target_name, "wrapped_verts": wrapped }),
+                true,
+            ))
+        }
+
+        "add_modifier" => {
+            let target = resolve_object_name(scene, &args)?;
+            let mod_val = args
+                .get("modifier")
+                .cloned()
+                .unwrap_or_else(|| args.clone());
+            let modifier: Modifier =
+                serde_json::from_value(mod_val).map_err(|e| format!("Invalid modifier: {}", e))?;
+            if scene.find_object(&target).is_none() {
+                return Err(format!("Object '{}' not found", target));
+            }
+            scene.push_undo(format!("add_modifier:{}", target));
+            let mname = modifier.name().to_string();
+            let obj = scene.find_object_mut(&target).unwrap();
+            obj.modifiers.push(modifier);
+            let idx = obj.modifiers.len() - 1;
+            let eval_stats = scene.evaluated_mesh(&target).map(|m| m.stats());
+            Ok(ToolOutput::ok(
+                format!("Added {} modifier (#{} ) to '{}'", mname, idx, target),
+                json!({ "object": target, "modifier_index": idx, "evaluated_stats": eval_stats }),
+                true,
+            ))
+        }
+
+        "modifier_ops" => {
+            let target = resolve_object_name(scene, &args)?;
+            let op = args
+                .get("operation")
+                .and_then(|v| v.as_str())
+                .ok_or("Missing 'operation'")?;
+            let index = args.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            match op {
+                "apply" => {
+                    let mname = scene.apply_modifier(&target, index)?;
+                    Ok(ToolOutput::ok(
+                        format!("Applied {} modifier to '{}'", mname, target),
+                        json!({ "object": target, "applied": mname }),
+                        true,
+                    ))
+                }
+                "remove" => {
+                    if scene.find_object(&target).is_none() {
+                        return Err(format!("Object '{}' not found", target));
+                    }
+                    scene.push_undo(format!("remove_modifier:{}", target));
+                    let obj = scene.find_object_mut(&target).unwrap();
+                    if index >= obj.modifiers.len() {
+                        return Err("Modifier index out of bounds".into());
+                    }
+                    let removed = obj.modifiers.remove(index).name().to_string();
+                    Ok(ToolOutput::ok(
+                        format!("Removed {} modifier from '{}'", removed, target),
+                        json!({ "object": target, "removed": removed }),
+                        true,
+                    ))
+                }
+                _ => Err(format!("Unknown modifier_ops operation '{}'", op)),
+            }
+        }
+
+        "set_material" => {
+            let mat_name = args
+                .get("material_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("DefaultMat");
+            let base_color = if let Some(bc) = args.get("base_color") {
+                Some(serde_json::from_value::<[f32; 4]>(bc.clone()).map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
+            let metallic = args.get("metallic").and_then(|v| v.as_f64()).map(|x| x as f32);
+            let roughness = args.get("roughness").and_then(|v| v.as_f64()).map(|x| x as f32);
+            let emissive = if let Some(em) = args.get("emissive") {
+                Some(serde_json::from_value::<[f32; 3]>(em.clone()).map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
+            let texture: Option<Option<ProceduralTexture>> = if let Some(tv) = args.get("texture") {
+                if tv.is_null() {
+                    Some(None)
+                } else {
+                    let pt: ProceduralTexture =
+                        serde_json::from_value(tv.clone()).map_err(|e| format!("Invalid texture: {}", e))?;
+                    Some(Some(pt))
+                }
+            } else {
+                None
+            };
+
+            scene.set_material_with_texture(mat_name, base_color, metallic, roughness, emissive, texture);
+
+            if let Some(obj_name) = args
+                .get("assign_to_object")
+                .and_then(|v| v.as_str())
+            {
+                let obj_owned = obj_name.to_string();
+                let slot = scene.assign_material_slot(&obj_owned, mat_name)?;
+                if let Some(ObjectData::Mesh { mesh }) =
+                    scene.find_object_mut(&obj_owned).map(|o| &mut o.data)
+                {
+                    for fid in mesh.face_ids() {
+                        if let Some(f) = mesh.face_mut(fid) {
+                            f.material_index = slot;
+                        }
+                    }
+                }
+            } else if args.get("assign_to_selection").and_then(|v| v.as_bool()).unwrap_or(false) {
+                if let Some(obj_owned) = scene.data.active_object.clone() {
+                    let slot = scene.assign_material_slot(&obj_owned, mat_name)?;
+                    if let Some(ObjectData::Mesh { mesh }) =
+                        scene.find_object_mut(&obj_owned).map(|o| &mut o.data)
+                    {
+                        assign_material_to_selected(mesh, slot);
+                    }
+                }
+            }
+
+            Ok(ToolOutput::ok(
+                format!("Updated material '{}'", mat_name),
+                json!({ "material": scene.data.materials.get(mat_name) }),
+                true,
+            ))
+        }
+
+        "undo" => {
+            let label = scene.undo()?;
+            Ok(ToolOutput::ok(
+                format!("Undid '{}'", label),
+                json!({ "undid": label }),
+                true,
+            ))
+        }
+
+        "redo" => {
+            let label = scene.redo()?;
+            Ok(ToolOutput::ok(
+                format!("Redid '{}'", label),
+                json!({ "redid": label }),
+                true,
+            ))
+        }
+
+        "checkpoint" => {
+            let op = args
+                .get("operation")
+                .and_then(|v| v.as_str())
+                .unwrap_or("save");
+            let cp_name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or("Missing checkpoint 'name'")?;
+            match op {
+                "save" => {
+                    scene.save_checkpoint(cp_name);
+                    Ok(ToolOutput::ok(
+                        format!("Saved checkpoint '{}'", cp_name),
+                        json!({ "checkpoint": cp_name }),
+                        false,
+                    ))
+                }
+                "restore" => {
+                    scene.restore_checkpoint(cp_name)?;
+                    Ok(ToolOutput::ok(
+                        format!("Restored checkpoint '{}'", cp_name),
+                        json!({ "restored": cp_name }),
+                        true,
+                    ))
+                }
+                _ => Err(format!("Unknown checkpoint op '{}'", op)),
+            }
+        }
+
+        "render_viewport" => {
+            let opts: RenderOptions =
+                serde_json::from_value(args.clone()).unwrap_or_default();
+            let png = render_scene_png(scene, &opts);
+            if let Some(save_path) = args.get("save_path").and_then(|v| v.as_str()) {
+                std::fs::write(save_path, &png).map_err(|e| e.to_string())?;
+            }
+            let summary = scene.summary();
+            Ok(ToolOutput::with_image(
+                format!(
+                    "Rendered {:?} ({:?}) {}x{} ({} bytes)",
+                    opts.view,
+                    opts.shading,
+                    opts.width,
+                    opts.height,
+                    png.len()
+                ),
+                json!({
+                    "view": opts.view,
+                    "shading": opts.shading,
+                    "png_bytes": png.len(),
+                    "base64_preview_len": encode_base64(&png).len(),
+                    "scene": summary
+                }),
+                png,
+            ))
+        }
+
+        "export_model" => {
+            let format = args.get("format").and_then(|v| v.as_str()).unwrap_or("glb");
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or("Missing export 'path'")?;
+            match format {
+                "glb" => {
+                    let bytes = export_glb_bytes(scene)?;
+                    std::fs::write(path, &bytes).map_err(|e| e.to_string())?;
+                    Ok(ToolOutput::ok(
+                        format!("Exported GLB ({} bytes) to {}", bytes.len(), path),
+                        json!({ "path": path, "bytes": bytes.len() }),
+                        false,
+                    ))
+                }
+                "obj" => {
+                    let txt = export_obj_string(scene);
+                    std::fs::write(path, txt.as_bytes()).map_err(|e| e.to_string())?;
+                    Ok(ToolOutput::ok(
+                        format!("Exported OBJ ({} bytes) to {}", txt.len(), path),
+                        json!({ "path": path, "bytes": txt.len() }),
+                        false,
+                    ))
+                }
+                "json" => {
+                    let txt = serde_json::to_string_pretty(&scene.data).map_err(|e| e.to_string())?;
+                    std::fs::write(path, txt.as_bytes()).map_err(|e| e.to_string())?;
+                    Ok(ToolOutput::ok(
+                        format!("Saved scene JSON to {}", path),
+                        json!({ "path": path, "bytes": txt.len() }),
+                        false,
+                    ))
+                }
+                _ => Err(format!("Unsupported export format '{}'", format)),
+            }
+        }
+
+        "import_file" => {
+            let format = args.get("format").and_then(|v| v.as_str()).unwrap_or("obj");
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or("Missing import 'path'")?;
+            let content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+            match format {
+                "obj" => {
+                    let names = import_obj_into_scene(scene, &content, "ImportedObj")?;
+                    Ok(ToolOutput::ok(
+                        format!("Imported {} object(s) from {}", names.len(), path),
+                        json!({ "objects": names }),
+                        true,
+                    ))
+                }
+                "json" => {
+                    let data: SceneData = serde_json::from_str(&content).map_err(|e| e.to_string())?;
+                    scene.push_undo("load_scene");
+                    scene.data = data;
+                    scene.rebuild_all_caches();
+                    Ok(ToolOutput::ok(
+                        format!("Loaded scene JSON from {}", path),
+                        json!({ "object_count": scene.data.objects.len() }),
+                        true,
+                    ))
+                }
+                _ => Err(format!("Unsupported import format '{}'", format)),
+            }
+        }
+
+        _ => Err(format!("Unknown tool '{}'", name)),
+    }
+}
+
+fn resolve_object_name(scene: &Scene, args: &Value) -> Result<String, String> {
+    if let Some(n) = args.get("object").and_then(|v| v.as_str()) {
+        Ok(n.to_string())
+    } else if let Some(a) = &scene.data.active_object {
+        Ok(a.clone())
+    } else {
+        Err("No 'object' specified and no active object selected".into())
+    }
+}
+
+fn ensure_edit_mode(scene: &mut Scene, args: &Value) -> Result<(), String> {
+    if let Some(target) = args.get("object").and_then(|v| v.as_str()) {
+        if scene.data.active_object.as_deref() != Some(target) || scene.data.mode != InteractionMode::Edit {
+            scene.set_mode(InteractionMode::Edit, Some(target))?;
+        }
+    } else if scene.data.mode != InteractionMode::Edit {
+        scene.set_mode(InteractionMode::Edit, None)?;
+    }
+    Ok(())
+}
+
+fn parse_field<T: for<'de> Deserialize<'de>>(args: &Value, key: &str) -> Result<T, String> {
+    let val = args
+        .get(key)
+        .ok_or_else(|| format!("Missing field '{}'", key))?;
+    serde_json::from_value(val.clone()).map_err(|e| format!("Invalid '{}': {}", key, e))
+}
+
+fn parse_field_or<T: for<'de> Deserialize<'de>>(
+    args: &Value,
+    key: &str,
+    default: T,
+) -> Result<T, String> {
+    match args.get(key) {
+        None => Ok(default),
+        Some(v) => serde_json::from_value(v.clone()).map_err(|e| format!("Invalid '{}': {}", key, e)),
+    }
+}
+
+fn parse_vec3_opt(args: &Value, key: &str, default: [f32; 3]) -> Result<[f32; 3], String> {
+    match args.get(key) {
+        None => Ok(default),
+        Some(v) => serde_json::from_value(v.clone()).map_err(|e| format!("Invalid '{}': {}", key, e)),
+    }
+}
+
+pub fn mcp_tool_definitions() -> Value {
+    Value::Array(vec![
+        json!({
+            "name": "get_scene_info",
+            "description": "Inspect the current 3D scene (Z-up right-handed coordinate system): all objects, world bounding boxes, mesh topology counts, active mode (object/edit), modifiers, and undo stack.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "set_mode",
+            "description": "Switch between 'object' and 'edit' mode. Entering 'edit' mode targets the active or specified mesh object.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["object", "edit"] },
+                    "object": { "type": "string" }
+                },
+                "required": ["mode"]
+            }
+        }),
+        json!({
+            "name": "add_primitive",
+            "description": "Add a Blender mesh primitive (cube, plane, grid, circle, cylinder, cone, uv_sphere, icosphere, torus) in Z-up space.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "type": { "type": "string", "enum": ["cube", "plane", "grid", "circle", "cylinder", "cone", "uv_sphere", "icosphere", "torus"] },
+                    "name": { "type": "string" },
+                    "location": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "size": { "type": "number" },
+                    "radius": { "type": "number" },
+                    "radius1": { "type": "number" },
+                    "radius2": { "type": "number" },
+                    "depth": { "type": "number" },
+                    "vertices": { "type": "integer" },
+                    "segments": { "type": "integer" },
+                    "rings": { "type": "integer" },
+                    "subdivisions": { "type": "integer" },
+                    "major_segments": { "type": "integer" },
+                    "minor_segments": { "type": "integer" },
+                    "major_radius": { "type": "number" },
+                    "minor_radius": { "type": "number" },
+                    "cap_ends": { "type": "boolean" }
+                },
+                "required": ["type"]
+            }
+        }),
+        json!({
+            "name": "add_light",
+            "description": "Add a scene light (sun, point, or area).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "light_kind": { "type": "string", "enum": ["sun", "point", "area"] },
+                    "location": { "type": "array", "items": { "type": "number" } },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" } },
+                    "color": { "type": "array", "items": { "type": "number" } },
+                    "energy": { "type": "number" }
+                }
+            }
+        }),
+        json!({
+            "name": "object_transform",
+            "description": "Transform an object in Object mode, set parent/visibility, apply transforms into mesh geometry, or move origin to geometry center.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "object": { "type": "string" },
+                    "location": { "type": "array", "items": { "type": "number" } },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" } },
+                    "scale": { "type": "array", "items": { "type": "number" } },
+                    "delta": { "type": "boolean" },
+                    "visible": { "type": "boolean" },
+                    "parent": { "type": ["string", "null"] },
+                    "apply_transforms": { "type": "boolean" },
+                    "origin_to_geometry": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "object_ops",
+            "description": "Object-level operations: select_active, duplicate, delete, join, separate_selected, set_cursor.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "operation": { "type": "string", "enum": ["select_active", "duplicate", "delete", "join", "separate_selected", "set_cursor"] },
+                    "object": { "type": "string" },
+                    "new_name": { "type": "string" },
+                    "offset": { "type": "array", "items": { "type": "number" } },
+                    "sources": { "type": "array", "items": { "type": "string" } },
+                    "location": { "type": "array", "items": { "type": "number" } }
+                },
+                "required": ["operation"]
+            }
+        }),
+        json!({
+            "name": "select_elements",
+            "description": "Edit-mode semantic, spatial, or topological selection (automatically enters Edit mode). Use by_normal, extreme, box, sphere, edge_loop, edge_ring, boundary, linked, more, less, face_group, or by_ids.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "object": { "type": "string" },
+                    "select_mode": { "type": "string", "enum": ["vertex", "edge", "face"] },
+                    "action": { "type": "string", "enum": ["set", "add", "subtract", "toggle"] },
+                    "query": { "type": "string", "enum": ["all", "none", "invert", "by_ids", "box", "sphere", "by_normal", "extreme", "closest_to", "edge_loop", "edge_ring", "linked", "more", "less", "boundary", "face_group"] },
+                    "ids": { "type": "array", "items": { "type": "integer" } },
+                    "min": { "type": "array", "items": { "type": "number" } },
+                    "max": { "type": "array", "items": { "type": "number" } },
+                    "center": { "type": "array", "items": { "type": "number" } },
+                    "radius": { "type": "number" },
+                    "direction": { "type": ["array", "string"] },
+                    "max_angle_deg": { "type": "number" },
+                    "axis": { "type": "string", "enum": ["x", "y", "z"] },
+                    "tolerance": { "type": "number" },
+                    "point": { "type": "array", "items": { "type": "number" } },
+                    "count": { "type": "integer" },
+                    "seed_edge": { "type": "integer" },
+                    "name": { "type": "string" },
+                    "world_space": { "type": "boolean" }
+                },
+                "required": ["query"]
+            }
+        }),
+        json!({
+            "name": "get_selection_info",
+            "description": "Get detailed info about current Edit-mode selection (counts, centroid, average normal, AABB, element IDs).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "object": { "type": "string" } }
+            }
+        }),
+        json!({
+            "name": "extrude_region",
+            "description": "Blender Extrude Region (E key): extrudes selected faces/edges/verts along normal and/or offset, with optional cap scale and per-face individual extrude.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "object": { "type": "string" },
+                    "along_normal": { "type": "number" },
+                    "offset": { "type": "array", "items": { "type": "number" } },
+                    "scale": { "type": "number" },
+                    "individual": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "inset_faces",
+            "description": "Blender Inset Faces (I key): insets selected faces with thickness and optional depth.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "object": { "type": "string" },
+                    "thickness": { "type": "number" },
+                    "depth": { "type": "number" },
+                    "individual": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "bevel",
+            "description": "Blender Bevel (Ctrl+B): chamfers or rounds selected edges (or vertices in Vertex mode) with offset and segment count.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "object": { "type": "string" },
+                    "offset": { "type": "number" },
+                    "segments": { "type": "integer" },
+                    "profile": { "type": "number" }
+                }
+            }
+        }),
+        json!({
+            "name": "loop_cut",
+            "description": "Blender Loop Cut (Ctrl+R): inserts edge loops across a quad strip starting from seed_edge or the edge closest to near_point.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "object": { "type": "string" },
+                    "seed_edge": { "type": "integer" },
+                    "near_point": { "type": "array", "items": { "type": "number" } },
+                    "cuts": { "type": "integer" },
+                    "slide": { "type": "number" }
+                }
+            }
+        }),
+        json!({
+            "name": "subdivide",
+            "description": "Subdivide selected faces with optional spherical smoothness.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "object": { "type": "string" },
+                    "cuts": { "type": "integer" },
+                    "smoothness": { "type": "number" }
+                }
+            }
+        }),
+        json!({
+            "name": "bridge_edge_loops",
+            "description": "Bridge two selected edge loops OR two disconnected opposing faces (auto-opens faces and bridges their boundary loops) with quad segments.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "object": { "type": "string" },
+                    "segments": { "type": "integer" },
+                    "twist": { "type": "integer" }
+                }
+            }
+        }),
+        json!({
+            "name": "transform_selection",
+            "description": "Translate, rotate, or scale selected Edit-mode geometry around a pivot (median, individual_origins, origin, cursor, custom), with optional Proportional Editing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "object": { "type": "string" },
+                    "translate": { "type": "array", "items": { "type": "number" } },
+                    "rotate_deg": { "type": "array", "items": { "type": "number" } },
+                    "scale": { "type": "array", "items": { "type": "number" } },
+                    "pivot": { "type": "object" },
+                    "proportional": {
+                        "type": "object",
+                        "properties": {
+                            "radius": { "type": "number" },
+                            "falloff": { "type": "string", "enum": ["smooth", "sphere", "root", "linear", "sharp", "constant"] }
+                        }
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "mesh_ops",
+            "description": "Additional Edit-mode operators: make_face (F), merge_vertices (M), delete (X), smooth_vertices, to_sphere, flatten, poke_faces, triangulate, recalculate_normals, flip_normals, spin (lathe profile edges), box_project_uvs, shade_smooth, assign_face_group.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "object": { "type": "string" },
+                    "operation": { "type": "string", "enum": ["make_face", "merge_vertices", "delete", "smooth_vertices", "to_sphere", "flatten", "poke_faces", "triangulate", "recalculate_normals", "flip_normals", "spin", "box_project_uvs", "shade_smooth", "assign_face_group", "set_edge_crease", "symmetrize_x"] },
+                    "target": { "type": "string", "enum": ["vertices", "edges", "faces", "only_faces", "dissolve"] },
+                    "merge_mode": { "type": "object" },
+                    "axis": { "type": "string", "enum": ["x", "y", "z"] },
+                    "iterations": { "type": "integer" },
+                    "factor": { "type": "number" },
+                    "offset": { "type": "number" },
+                    "steps": { "type": "integer" },
+                    "angle_deg": { "type": "number" },
+                    "center": { "type": "array", "items": { "type": "number" } },
+                    "smooth": { "type": "boolean" },
+                    "only_selected": { "type": "boolean" },
+                    "inside": { "type": "boolean" },
+                    "scale": { "type": "number" },
+                    "group_name": { "type": "string" }
+                },
+                "required": ["operation"]
+            }
+        }),
+        json!({
+            "name": "add_modifier",
+            "description": "Add a non-destructive modifier: mirror, subdivision_surface, solidify, array, bevel, or boolean.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "object": { "type": "string" },
+                    "type": { "type": "string", "enum": ["mirror", "subdivision_surface", "solidify", "array", "bevel", "boolean"] },
+                    "axis_x": { "type": "boolean" },
+                    "axis_y": { "type": "boolean" },
+                    "axis_z": { "type": "boolean" },
+                    "bisect": { "type": "boolean" },
+                    "merge_threshold": { "type": "number" },
+                    "levels": { "type": "integer" },
+                    "thickness": { "type": "number" },
+                    "offset": { "type": "number" },
+                    "count": { "type": "integer" },
+                    "relative_offset": { "type": "array", "items": { "type": "number" } },
+                    "constant_offset": { "type": "array", "items": { "type": "number" } },
+                    "radial_angle_deg": { "type": "number" },
+                    "radial_axis": { "type": "string", "enum": ["x", "y", "z"] },
+                    "width": { "type": "number" },
+                    "segments": { "type": "integer" },
+                    "angle_limit_deg": { "type": "number" },
+                    "operation": { "type": "string", "enum": ["union", "difference", "intersection"] },
+                    "target_object": { "type": "string" }
+                },
+                "required": ["type"]
+            }
+        }),
+        json!({
+            "name": "modifier_ops",
+            "description": "Apply or remove a modifier by index.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "object": { "type": "string" },
+                    "operation": { "type": "string", "enum": ["apply", "remove"] },
+                    "index": { "type": "integer" }
+                },
+                "required": ["operation"]
+            }
+        }),
+        json!({
+            "name": "set_material",
+            "description": "Create or update a PBR material (with optional procedural wood or checker texture) and optionally assign it to an object or selected faces.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "material_name": { "type": "string" },
+                    "base_color": { "type": "array", "items": { "type": "number" } },
+                    "metallic": { "type": "number" },
+                    "roughness": { "type": "number" },
+                    "emissive": { "type": "array", "items": { "type": "number" } },
+                    "texture": { "type": ["object", "null"] },
+                    "assign_to_object": { "type": "string" },
+                    "assign_to_selection": { "type": "boolean" }
+                },
+                "required": ["material_name"]
+            }
+        }),
+        json!({
+            "name": "undo",
+            "description": "Undo the last modeling action.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "redo",
+            "description": "Redo a previously undone action.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "checkpoint",
+            "description": "Save or restore a named scene checkpoint.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "operation": { "type": "string", "enum": ["save", "restore"] },
+                    "name": { "type": "string" }
+                },
+                "required": ["operation", "name"]
+            }
+        }),
+        json!({
+            "name": "render_viewport",
+            "description": "Render a visual snapshot of the current 3D model as a PNG image so you can inspect silhouette, proportions, topology, and selection.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "view": { "type": "string", "enum": ["quad", "perspective", "front", "back", "right", "left", "top", "bottom", "iso"] },
+                    "shading": { "type": "string", "enum": ["solid", "solid_wireframe", "wireframe"] },
+                    "width": { "type": "integer" },
+                    "height": { "type": "integer" },
+                    "eye": { "type": "array", "items": { "type": "number" } },
+                    "target": { "type": "array", "items": { "type": "number" } },
+                    "show_grid": { "type": "boolean" },
+                    "show_axes": { "type": "boolean" },
+                    "save_path": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "export_model",
+            "description": "Export the current scene to binary glTF (.glb), Wavefront (.obj), or scene JSON (.json).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "format": { "type": "string", "enum": ["glb", "obj", "json"] },
+                    "path": { "type": "string" }
+                },
+                "required": ["format", "path"]
+            }
+        }),
+        json!({
+            "name": "import_file",
+            "description": "Import a Wavefront .obj mesh or saved .json scene file.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "format": { "type": "string", "enum": ["obj", "json"] },
+                    "path": { "type": "string" }
+                },
+                "required": ["format", "path"]
+            }
+        }),
+        json!({
+            "name": "sculpt_stroke",
+            "description": "Blender Sculpt-Mode brush stroke along a 3D polyline with optional X-symmetry. Brushes: draw, clay, crease (carves sharp folds like mouth line/eyelids/nasolabial), grab, inflate, flatten, pinch, smooth.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "object": { "type": "string" },
+                    "brush": { "type": "string", "enum": ["draw", "clay", "crease", "grab", "inflate", "flatten", "pinch", "smooth"] },
+                    "points": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } },
+                    "radius": { "type": "number" },
+                    "strength": { "type": "number" },
+                    "invert": { "type": "boolean" },
+                    "symmetry_x": { "type": "boolean" },
+                    "world_space": { "type": "boolean" }
+                },
+                "required": ["brush", "points"]
+            }
+        }),
+        json!({
+            "name": "add_curve_mesh",
+            "description": "Create a smooth tapered Catmull-Rom curve/tube/ribbon mesh (ideal for organic hair locks, eyebrows, eyelids, tentacles, pipes, handles) with optional mirror_x.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "points": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } },
+                    "radii": { "type": "array", "items": { "type": "number" } },
+                    "radius": { "type": "number" },
+                    "taper_start": { "type": "number" },
+                    "taper_end": { "type": "number" },
+                    "aspect_y": { "type": "number" },
+                    "steps_per_segment": { "type": "integer" },
+                    "ring_segments": { "type": "integer" },
+                    "cap_ends": { "type": "boolean" },
+                    "smooth": { "type": "boolean" },
+                    "up_hint": { "type": "array", "items": { "type": "number" } },
+                    "mirror_x": { "type": "boolean" },
+                    "location": { "type": "array", "items": { "type": "number" } }
+                },
+                "required": ["points"]
+            }
+        }),
+        json!({
+            "name": "shrinkwrap",
+            "description": "Snap vertices of an object cleanly onto the surface of target_object with an offset (e.g. wrap hair cap, clothing, or eyebrows onto head).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "object": { "type": "string" },
+                    "target_object": { "type": "string" },
+                    "offset": { "type": "number" },
+                    "only_selected": { "type": "boolean" }
+                },
+                "required": ["target_object"]
+            }
+        }),
+    ])
+}

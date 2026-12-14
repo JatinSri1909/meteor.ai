@@ -1,0 +1,669 @@
+use crate::material::Material;
+use crate::math::{Aabb, Mat4, Vec2, Vec3};
+use crate::scene::{InteractionMode, Scene};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraView {
+    Perspective,
+    Front,
+    Back,
+    Right,
+    Left,
+    Top,
+    Bottom,
+    Iso,
+    Quad,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShadingMode {
+    Solid,
+    SolidWireframe,
+    Wireframe,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenderOptions {
+    #[serde(default = "default_view")]
+    pub view: CameraView,
+    #[serde(default = "default_shading")]
+    pub shading: ShadingMode,
+    #[serde(default = "default_w")]
+    pub width: usize,
+    #[serde(default = "default_h")]
+    pub height: usize,
+    #[serde(default)]
+    pub eye: Option<[f32; 3]>,
+    #[serde(default)]
+    pub target: Option<[f32; 3]>,
+    #[serde(default = "default_true")]
+    pub show_grid: bool,
+    #[serde(default = "default_true")]
+    pub show_axes: bool,
+    #[serde(default = "default_true")]
+    pub show_selection: bool,
+}
+
+fn default_view() -> CameraView { CameraView::Quad }
+fn default_shading() -> ShadingMode { ShadingMode::SolidWireframe }
+fn default_w() -> usize { 768 }
+fn default_h() -> usize { 768 }
+fn default_true() -> bool { true }
+
+impl Default for RenderOptions {
+    fn default() -> Self {
+        Self {
+            view: CameraView::Quad,
+            shading: ShadingMode::SolidWireframe,
+            width: 768,
+            height: 768,
+            eye: None,
+            target: None,
+            show_grid: true,
+            show_axes: true,
+            show_selection: true,
+        }
+    }
+}
+
+struct Framebuffer {
+    width: usize,
+    height: usize,
+    color: Vec<u8>, // RGBA
+    depth: Vec<f32>,
+}
+
+impl Framebuffer {
+    fn new(width: usize, height: usize, bg: [u8; 4]) -> Self {
+        let count = width * height;
+        let mut color = Vec::with_capacity(count * 4);
+        for _ in 0..count {
+            color.extend_from_slice(&bg);
+        }
+        Self {
+            width,
+            height,
+            color,
+            depth: vec![1.0; count],
+        }
+    }
+
+    #[inline]
+    fn set_pixel(&mut self, x: i32, y: i32, z: f32, rgba: [u8; 4]) {
+        if x < 0 || y < 0 {
+            return;
+        }
+        let ux = x as usize;
+        let uy = y as usize;
+        if ux >= self.width || uy >= self.height {
+            return;
+        }
+        let idx = uy * self.width + ux;
+        if z <= self.depth[idx] {
+            self.depth[idx] = z;
+            let c = idx * 4;
+            self.color[c] = rgba[0];
+            self.color[c + 1] = rgba[1];
+            self.color[c + 2] = rgba[2];
+            self.color[c + 3] = rgba[3];
+        }
+    }
+
+    #[inline]
+    fn blend_pixel_no_depth(&mut self, x: i32, y: i32, rgba: [u8; 4]) {
+        if x < 0 || y < 0 {
+            return;
+        }
+        let ux = x as usize;
+        let uy = y as usize;
+        if ux >= self.width || uy >= self.height {
+            return;
+        }
+        let c = (uy * self.width + ux) * 4;
+        let a = rgba[3] as f32 / 255.0;
+        let inv = 1.0 - a;
+        self.color[c] = (self.color[c] as f32 * inv + rgba[0] as f32 * a) as u8;
+        self.color[c + 1] = (self.color[c + 1] as f32 * inv + rgba[1] as f32 * a) as u8;
+        self.color[c + 2] = (self.color[c + 2] as f32 * inv + rgba[2] as f32 * a) as u8;
+    }
+
+    fn blit_sub(&mut self, dst_x: usize, dst_y: usize, src: &Framebuffer) {
+        for sy in 0..src.height {
+            let dy = dst_y + sy;
+            if dy >= self.height {
+                break;
+            }
+            for sx in 0..src.width {
+                let dx = dst_x + sx;
+                if dx >= self.width {
+                    break;
+                }
+                let s_off = (sy * src.width + sx) * 4;
+                let d_off = (dy * self.width + dx) * 4;
+                self.color[d_off..d_off + 4].copy_from_slice(&src.color[s_off..s_off + 4]);
+            }
+        }
+    }
+}
+
+pub fn render_scene_png(scene: &Scene, opts: &RenderOptions) -> Vec<u8> {
+    let w = opts.width.clamp(128, 2048);
+    let h = opts.height.clamp(128, 2048);
+
+    let fb = if opts.view == CameraView::Quad {
+        let hw = w / 2;
+        let hh = h / 2;
+        let mut quad = Framebuffer::new(w, h, [32, 34, 38, 255]);
+        let views = [
+            (0, 0, CameraView::Top, "TOP (+Z)"),
+            (hw, 0, CameraView::Perspective, "PERSP"),
+            (0, hh, CameraView::Front, "FRONT (-Y)"),
+            (hw, hh, CameraView::Right, "RIGHT (+X)"),
+        ];
+        for (ox, oy, v, label) in views {
+            let mut sub_opts = opts.clone();
+            sub_opts.view = v;
+            sub_opts.width = hw;
+            sub_opts.height = hh;
+            sub_opts.eye = None;
+            let mut sub = render_single_view(scene, &sub_opts);
+            draw_text(&mut sub, 8, 8, label, [225, 228, 234, 255]);
+            quad.blit_sub(ox, oy, &sub);
+        }
+        // Crisp divider lines
+        for x in 0..w {
+            quad.blend_pixel_no_depth(x as i32, hh as i32, [75, 78, 86, 255]);
+        }
+        for y in 0..h {
+            quad.blend_pixel_no_depth(hw as i32, y as i32, [75, 78, 86, 255]);
+        }
+        quad
+    } else {
+        let mut single = render_single_view(scene, opts);
+        let label = match opts.view {
+            CameraView::Perspective => "PERSP",
+            CameraView::Front => "FRONT (-Y)",
+            CameraView::Back => "BACK (+Y)",
+            CameraView::Right => "RIGHT (+X)",
+            CameraView::Left => "LEFT (-X)",
+            CameraView::Top => "TOP (+Z)",
+            CameraView::Bottom => "BOTTOM (-Z)",
+            CameraView::Iso => "ISO",
+            CameraView::Quad => "QUAD",
+        };
+        draw_text(&mut single, 10, 10, label, [225, 228, 234, 255]);
+        single
+    };
+
+    encode_rgba_png(fb.width as u32, fb.height as u32, &fb.color)
+}
+
+fn scene_world_aabb(scene: &Scene) -> Aabb {
+    let mut b = Aabb::empty();
+    for obj in &scene.data.objects {
+        if !obj.visible {
+            continue;
+        }
+        if let Some(bm) = scene.evaluated_mesh(&obj.name) {
+            let wm = scene.object_world_matrix(&obj.name);
+            for v in bm.verts.iter().flatten() {
+                b.expand_point(wm.transform_point(v.pos));
+            }
+        }
+    }
+    if !b.is_valid() {
+        b.expand_point(Vec3::new(-1.0, -1.0, -1.0));
+        b.expand_point(Vec3::new(1.0, 1.0, 1.0));
+    }
+    b
+}
+
+fn render_single_view(scene: &Scene, opts: &RenderOptions) -> Framebuffer {
+    let w = opts.width;
+    let h = opts.height;
+    let mut fb = Framebuffer::new(w, h, [42, 44, 48, 255]);
+
+    let aabb = scene_world_aabb(scene);
+    let center = opts.target.map(Vec3::from_array).unwrap_or_else(|| aabb.center());
+    let radius = (aabb.diagonal() * 0.5).max(0.75);
+    let aspect = (w as f32) / (h as f32).max(1.0);
+
+    let (eye, up, is_ortho) = match opts.view {
+        CameraView::Perspective | CameraView::Quad => {
+            let e = opts
+                .eye
+                .map(Vec3::from_array)
+                .unwrap_or_else(|| center + Vec3::new(1.85, -2.15, 1.35).normalized() * (radius * 2.9));
+            (e, Vec3::Z, false)
+        }
+        CameraView::Iso => {
+            let e = center + Vec3::new(1.0, -1.0, 0.85).normalized() * (radius * 3.0);
+            (e, Vec3::Z, true)
+        }
+        CameraView::Front => (center + Vec3::new(0.0, -radius * 3.0, 0.0), Vec3::Z, true),
+        CameraView::Back => (center + Vec3::new(0.0, radius * 3.0, 0.0), Vec3::Z, true),
+        CameraView::Right => (center + Vec3::new(radius * 3.0, 0.0, 0.0), Vec3::Z, true),
+        CameraView::Left => (center + Vec3::new(-radius * 3.0, 0.0, 0.0), Vec3::Z, true),
+        CameraView::Top => (center + Vec3::new(0.0, 0.0, radius * 3.0), Vec3::Y, true),
+        CameraView::Bottom => (center + Vec3::new(0.0, 0.0, -radius * 3.0), Vec3::new(0.0, -1.0, 0.0), true),
+    };
+
+    let view_mat = Mat4::look_at_rh(eye, center, up);
+    let proj_mat = if is_ortho {
+        let half_h = radius * 1.35;
+        let half_w = half_h * aspect;
+        Mat4::orthographic_rh(half_w, half_h, 0.01, radius * 20.0)
+    } else {
+        Mat4::perspective_rh(45.0f32.to_radians(), aspect, 0.05, radius * 50.0)
+    };
+    let vp = proj_mat * view_mat;
+    let cam_dir = (center - eye).normalized();
+
+    // 1. Ground Grid & Axes
+    if opts.show_grid {
+        let extent = (radius * 2.2).ceil().clamp(4.0, 20.0) as i32;
+        for i in -extent..=extent {
+            let f = i as f32;
+            let col = if i == 0 {
+                [82, 85, 92, 255]
+            } else if i % 5 == 0 {
+                [66, 69, 75, 255]
+            } else {
+                [53, 55, 60, 255]
+            };
+            draw_line_3d(&mut fb, &vp, Vec3::new(-extent as f32, f, 0.0), Vec3::new(extent as f32, f, 0.0), col, 0.0);
+            draw_line_3d(&mut fb, &vp, Vec3::new(f, -extent as f32, 0.0), Vec3::new(f, extent as f32, 0.0), col, 0.0);
+        }
+    }
+    if opts.show_axes {
+        let ax_len = (radius * 1.8).max(1.5);
+        draw_line_3d(&mut fb, &vp, Vec3::ZERO, Vec3::new(ax_len, 0.0, 0.0), [215, 68, 68, 255], -0.0001);
+        draw_line_3d(&mut fb, &vp, Vec3::ZERO, Vec3::new(0.0, ax_len, 0.0), [82, 195, 82, 255], -0.0001);
+        draw_line_3d(&mut fb, &vp, Vec3::ZERO, Vec3::new(0.0, 0.0, ax_len), [72, 130, 230, 255], -0.0001);
+    }
+
+    // 2. Render each visible mesh object
+    let key_light = Vec3::new(0.6, -0.5, 0.85).normalized();
+    let fill_light = Vec3::new(-0.7, 0.3, 0.4).normalized();
+    let rim_light = Vec3::new(0.1, 0.8, 0.3).normalized();
+
+    for obj in &scene.data.objects {
+        if !obj.visible {
+            continue;
+        }
+        let Some(eval_bm) = scene.evaluated_mesh(&obj.name) else {
+            continue;
+        };
+        let rm = eval_bm.to_render_mesh();
+        let wm = scene.object_world_matrix(&obj.name);
+        let is_edit_obj = scene.data.mode == InteractionMode::Edit
+            && scene.data.active_object.as_deref() == Some(obj.name.as_str());
+        let is_active_obj = scene.data.active_object.as_deref() == Some(obj.name.as_str());
+
+        let default_mat = Material::default();
+        let mats: Vec<&Material> = obj
+            .materials
+            .iter()
+            .map(|mn| scene.data.materials.get(mn).unwrap_or(&default_mat))
+            .collect();
+
+        if opts.shading != ShadingMode::Wireframe {
+            let tri_count = rm.indices.len() / 3;
+            for t in 0..tri_count {
+                let i0 = rm.indices[t * 3] as usize;
+                let i1 = rm.indices[t * 3 + 1] as usize;
+                let i2 = rm.indices[t * 3 + 2] as usize;
+
+                let p0 = wm.transform_point(Vec3::from_array(rm.positions[i0]));
+                let p1 = wm.transform_point(Vec3::from_array(rm.positions[i1]));
+                let p2 = wm.transform_point(Vec3::from_array(rm.positions[i2]));
+
+                let n0 = wm.transform_normal(Vec3::from_array(rm.normals[i0]));
+                let n1 = wm.transform_normal(Vec3::from_array(rm.normals[i1]));
+                let n2 = wm.transform_normal(Vec3::from_array(rm.normals[i2]));
+                let uv0 = Vec2::new(rm.uvs[i0][0], rm.uvs[i0][1]);
+                let uv1 = Vec2::new(rm.uvs[i1][0], rm.uvs[i1][1]);
+                let uv2 = Vec2::new(rm.uvs[i2][0], rm.uvs[i2][1]);
+                let face_n = ((p1 - p0).cross(p2 - p0)).normalized_or(n0);
+                let _ = face_n;
+
+                let mat_idx = rm.material_indices.get(t).copied().unwrap_or(0);
+                let mat = mats.get(mat_idx).copied().unwrap_or(&default_mat);
+                let sel = opts.show_selection
+                    && is_edit_obj
+                    && rm.face_selected.get(t).copied().unwrap_or(false);
+
+                rasterize_triangle(
+                    &mut fb,
+                    &vp,
+                    [p0, p1, p2],
+                    [n0, n1, n2],
+                    [uv0, uv1, uv2],
+                    mat,
+                    sel,
+                    key_light,
+                    fill_light,
+                    rim_light,
+                    cam_dir,
+                );
+            }
+        }
+
+        if opts.shading != ShadingMode::Solid {
+            for (ei, edge) in rm.wire_edges.iter().enumerate() {
+                let a = wm.transform_point(Vec3::from_array(rm.wire_positions[edge[0] as usize]));
+                let b = wm.transform_point(Vec3::from_array(rm.wire_positions[edge[1] as usize]));
+                let edge_sel = opts.show_selection
+                    && is_edit_obj
+                    && rm.wire_selected.get(ei).copied().unwrap_or(false);
+                let col = if edge_sel {
+                    [255, 165, 40, 255]
+                } else if is_active_obj && opts.shading == ShadingMode::Wireframe {
+                    [235, 165, 85, 255]
+                } else if opts.shading == ShadingMode::Wireframe {
+                    [175, 182, 195, 255]
+                } else {
+                    [28, 30, 34, 255]
+                };
+                draw_line_3d(&mut fb, &vp, a, b, col, -0.0005);
+            }
+        }
+
+        // Highlight selected vertices in Edit mode
+        if opts.show_selection && is_edit_obj {
+            for (vi, &vpos) in rm.vert_positions.iter().enumerate() {
+                if rm.vert_selected.get(vi).copied().unwrap_or(false) {
+                    let wp = wm.transform_point(Vec3::from_array(vpos));
+                    if let Some((sx, sy, sz)) = project_point(&vp, wp, w, h) {
+                        for dy in -2..=2 {
+                            for dx in -2..=2 {
+                                fb.set_pixel(sx + dx, sy + dy, sz - 0.001, [255, 195, 50, 255]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fb
+}
+
+fn project_point(vp: &Mat4, p: Vec3, w: usize, h: usize) -> Option<(i32, i32, f32)> {
+    let clip = *vp * crate::math::Vec4::new(p.x, p.y, p.z, 1.0);
+    if clip.w <= 1e-4 {
+        return None;
+    }
+    let ndc_x = clip.x / clip.w;
+    let ndc_y = clip.y / clip.w;
+    let ndc_z = clip.z / clip.w;
+    if !(-1.0..=1.0).contains(&ndc_z) {
+        return None;
+    }
+    let sx = ((ndc_x * 0.5 + 0.5) * (w as f32)).round() as i32;
+    let sy = ((0.5 - ndc_y * 0.5) * (h as f32)).round() as i32;
+    let depth = (ndc_z + 1.0) * 0.5;
+    Some((sx, sy, depth))
+}
+
+fn project_float(vp: &Mat4, p: Vec3, w: usize, h: usize) -> Option<(f32, f32, f32)> {
+    let clip = *vp * crate::math::Vec4::new(p.x, p.y, p.z, 1.0);
+    if clip.w <= 1e-4 {
+        return None;
+    }
+    let ndc_x = clip.x / clip.w;
+    let ndc_y = clip.y / clip.w;
+    let ndc_z = clip.z / clip.w;
+    let sx = (ndc_x * 0.5 + 0.5) * (w as f32);
+    let sy = (0.5 - ndc_y * 0.5) * (h as f32);
+    let depth = (ndc_z + 1.0) * 0.5;
+    Some((sx, sy, depth))
+}
+
+fn draw_line_3d(fb: &mut Framebuffer, vp: &Mat4, a: Vec3, b: Vec3, col: [u8; 4], depth_bias: f32) {
+    let Some((x0, y0, z0)) = project_float(vp, a, fb.width, fb.height) else { return };
+    let Some((x1, y1, z1)) = project_float(vp, b, fb.width, fb.height) else { return };
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let steps = dx.abs().max(dy.abs()).ceil() as i32;
+    if steps <= 0 {
+        fb.set_pixel(x0.round() as i32, y0.round() as i32, z0 + depth_bias, col);
+        return;
+    }
+    let steps = steps.min(4096);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let x = (x0 + dx * t).round() as i32;
+        let y = (y0 + dy * t).round() as i32;
+        let z = z0 + (z1 - z0) * t + depth_bias;
+        fb.set_pixel(x, y, z, col);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_triangle(
+    fb: &mut Framebuffer,
+    vp: &Mat4,
+    pts: [Vec3; 3],
+    norms: [Vec3; 3],
+    uvs: [Vec2; 3],
+    mat: &Material,
+    selected: bool,
+    key_l: Vec3,
+    fill_l: Vec3,
+    rim_l: Vec3,
+    cam_dir: Vec3,
+) {
+    let Some(s0) = project_float(vp, pts[0], fb.width, fb.height) else { return };
+    let Some(s1) = project_float(vp, pts[1], fb.width, fb.height) else { return };
+    let Some(s2) = project_float(vp, pts[2], fb.width, fb.height) else { return };
+
+    let min_x = s0.0.min(s1.0).min(s2.0).floor().max(0.0) as i32;
+    let max_x = s0.0.max(s1.0).max(s2.0).ceil().min((fb.width - 1) as f32) as i32;
+    let min_y = s0.1.min(s1.1).min(s2.1).floor().max(0.0) as i32;
+    let max_y = s0.1.max(s1.1).max(s2.1).ceil().min((fb.height - 1) as f32) as i32;
+
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+
+    let area = (s1.0 - s0.0) * (s2.1 - s0.1) - (s1.1 - s0.1) * (s2.0 - s0.0);
+    if area.abs() < 1e-4 {
+        return;
+    }
+    let inv_area = 1.0 / area;
+
+    for y in min_y..=max_y {
+        let py = y as f32 + 0.5;
+        for x in min_x..=max_x {
+            let px = x as f32 + 0.5;
+            let w0 = ((s1.0 - px) * (s2.1 - py) - (s1.1 - py) * (s2.0 - px)) * inv_area;
+            let w1 = ((s2.0 - px) * (s0.1 - py) - (s2.1 - py) * (s0.0 - px)) * inv_area;
+            let w2 = 1.0 - w0 - w1;
+            if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
+                continue;
+            }
+            let z = w0 * s0.2 + w1 * s1.2 + w2 * s2.2;
+            if !(0.0..=1.0).contains(&z) {
+                continue;
+            }
+
+            let idx = (y as usize) * fb.width + (x as usize);
+            if z > fb.depth[idx] {
+                continue;
+            }
+
+            let mut base_rgb = if mat.texture.is_some() {
+                let u = uvs[0].x * w0 + uvs[1].x * w1 + uvs[2].x * w2;
+                let v = uvs[0].y * w0 + uvs[1].y * w1 + uvs[2].y * w2;
+                mat.sample_color(u, v)
+            } else {
+                [mat.base_color[0], mat.base_color[1], mat.base_color[2]]
+            };
+            if selected {
+                base_rgb = [
+                    base_rgb[0] * 0.45 + 1.0 * 0.55,
+                    base_rgb[1] * 0.45 + 0.52 * 0.55,
+                    base_rgb[2] * 0.45 + 0.08 * 0.55,
+                ];
+            }
+
+            let mut n = (norms[0] * w0 + norms[1] * w1 + norms[2] * w2).normalized_or(Vec3::Z);
+            if n.dot(-cam_dir) < 0.0 {
+                n = -n;
+            }
+            let hemi = 0.22 + 0.14 * (n.z * 0.5 + 0.5);
+            let kd = n.dot(key_l).max(0.0) * 0.72;
+            let fd = n.dot(fill_l).max(0.0) * 0.28;
+            let rd = n.dot(rim_l).max(0.0) * 0.22;
+            let half_vec = (key_l - cam_dir).normalized();
+            let spec = n.dot(half_vec).max(0.0).powf(24.0) * 0.18;
+
+            let light = hemi + kd + fd + rd;
+            let r = ((base_rgb[0] * light + spec).clamp(0.0, 1.0) * 255.0) as u8;
+            let g = ((base_rgb[1] * light + spec).clamp(0.0, 1.0) * 255.0) as u8;
+            let b = ((base_rgb[2] * light + spec).clamp(0.0, 1.0) * 255.0) as u8;
+
+            fb.depth[idx] = z;
+            let c = idx * 4;
+            fb.color[c] = r;
+            fb.color[c + 1] = g;
+            fb.color[c + 2] = b;
+            fb.color[c + 3] = 255;
+        }
+    }
+}
+
+// ============================================================================
+// Minimal 5x7 Bitmap HUD Font
+// ============================================================================
+
+fn glyph_rows(ch: char) -> [u8; 7] {
+    match ch {
+        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
+        'D' => [0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100],
+        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
+        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
+        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+        'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
+        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
+        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
+        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
+        '+' => [0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000],
+        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+        '(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
+        ')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
+        _ => [0; 7],
+    }
+}
+
+fn draw_text(fb: &mut Framebuffer, x: i32, y: i32, text: &str, rgba: [u8; 4]) {
+    let mut cx = x;
+    for ch in text.chars() {
+        let rows = glyph_rows(ch);
+        for (ry, bits) in rows.iter().enumerate() {
+            for rx in 0..5 {
+                if (bits >> (4 - rx)) & 1 == 1 {
+                    fb.blend_pixel_no_depth(cx + rx, y + ry as i32, rgba);
+                }
+            }
+        }
+        cx += 6;
+    }
+}
+
+// ============================================================================
+// Pure-Rust PNG Encoder (Zlib Stored Blocks + CRC32 + Adler32)
+// ============================================================================
+
+pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    let stride = (width as usize) * 4;
+    let mut raw = Vec::with_capacity((stride + 1) * (height as usize));
+    for y in 0..(height as usize) {
+        raw.push(0); // filter type 0 (None)
+        raw.extend_from_slice(&rgba[y * stride..(y + 1) * stride]);
+    }
+
+    // Wrap raw scanlines in zlib stored blocks
+    let mut zlib = Vec::with_capacity(raw.len() + 64);
+    zlib.push(0x78); // CMF
+    zlib.push(0x01); // FLG
+    let mut pos = 0;
+    while pos < raw.len() {
+        let chunk_len = (raw.len() - pos).min(65535);
+        let is_final = if pos + chunk_len >= raw.len() { 1u8 } else { 0u8 };
+        zlib.push(is_final);
+        let len_u16 = chunk_len as u16;
+        zlib.extend_from_slice(&len_u16.to_le_bytes());
+        zlib.extend_from_slice(&(!len_u16).to_le_bytes());
+        zlib.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos += chunk_len;
+    }
+    let adler = adler32(&raw);
+    zlib.extend_from_slice(&adler.to_be_bytes());
+
+    let mut out = Vec::with_capacity(zlib.len() + 64);
+    out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]); // PNG signature
+
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.push(8); // bit depth
+    ihdr.push(6); // color type RGBA
+    ihdr.push(0); // compression
+    ihdr.push(0); // filter
+    ihdr.push(0); // interlace
+    write_png_chunk(&mut out, b"IHDR", &ihdr);
+    write_png_chunk(&mut out, b"IDAT", &zlib);
+    write_png_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+fn write_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(tag);
+    out.extend_from_slice(data);
+    let mut crc_buf = Vec::with_capacity(4 + data.len());
+    crc_buf.extend_from_slice(tag);
+    crc_buf.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&crc_buf).to_be_bytes());
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let mut a: u32 = 1;
+    let mut b: u32 = 0;
+    for &byte in data {
+        a = (a + byte as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    (b << 16) | a
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &byte in data {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}

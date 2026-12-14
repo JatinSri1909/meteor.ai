@@ -1,0 +1,404 @@
+use crate::base64::{encode_base64, sha1};
+use crate::tools::{mcp_tool_definitions, EngineState};
+use blend_core::export::{export_glb_bytes, export_obj_string};
+use blend_core::renderer::{render_scene_png, CameraView, RenderOptions, ShadingMode};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::thread;
+
+const EMBED_HTML: &str = include_str!("../../../web/index.html");
+const EMBED_CSS: &str = include_str!("../../../web/style.css");
+const EMBED_JS: &str = include_str!("../../../web/app.js");
+
+pub fn start_http_ws_server(
+    state: Arc<EngineState>,
+    addr: &str,
+    web_dir: Option<PathBuf>,
+) -> std::io::Result<()> {
+    let listener = TcpListener::bind(addr)?;
+    for stream_res in listener.incoming() {
+        let Ok(stream) = stream_res else { continue };
+        let st = Arc::clone(&state);
+        let wd = web_dir.clone();
+        thread::spawn(move || {
+            let _ = handle_connection(stream, st, wd);
+        });
+    }
+    Ok(())
+}
+
+fn load_web_asset(web_dir: &Option<PathBuf>, filename: &str, fallback: &str) -> String {
+    if let Some(dir) = web_dir {
+        let path = dir.join(filename);
+        if let Ok(txt) = std::fs::read_to_string(path) {
+            return txt;
+        }
+    }
+    fallback.to_string()
+}
+
+fn handle_connection(
+    mut stream: TcpStream,
+    state: Arc<EngineState>,
+    web_dir: Option<PathBuf>,
+) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line)? == 0 {
+        return Ok(());
+    }
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return Ok(());
+    }
+    let method = parts[0];
+    let raw_target = parts[1];
+
+    let mut headers: HashMap<String, String> = HashMap::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        let t = line.trim();
+        if t.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = t.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    // WebSocket upgrade check
+    if raw_target == "/ws"
+        && headers
+            .get("upgrade")
+            .map(|v| v.eq_ignore_ascii_case("websocket"))
+            .unwrap_or(false)
+    {
+        if let Some(ws_key) = headers.get("sec-websocket-key") {
+            return handle_websocket(stream, reader, ws_key, state);
+        }
+    }
+
+    let content_len: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let mut body = vec![0u8; content_len.min(16 * 1024 * 1024)];
+    if !body.is_empty() {
+        reader.read_exact(&mut body)?;
+    }
+
+    let (path, query_str) = raw_target.split_once('?').unwrap_or((raw_target, ""));
+
+    if method == "OPTIONS" {
+        return write_http_response(&mut stream, "204 No Content", "text/plain", &[]);
+    }
+
+    match (method, path) {
+        ("GET", "/") | ("GET", "/index.html") => {
+            let html = load_web_asset(&web_dir, "index.html", EMBED_HTML);
+            write_http_response(&mut stream, "200 OK", "text/html; charset=utf-8", html.as_bytes())
+        }
+        ("GET", "/style.css") => {
+            let css = load_web_asset(&web_dir, "style.css", EMBED_CSS);
+            write_http_response(&mut stream, "200 OK", "text/css; charset=utf-8", css.as_bytes())
+        }
+        ("GET", "/app.js") => {
+            let js = load_web_asset(&web_dir, "app.js", EMBED_JS);
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/javascript; charset=utf-8",
+                js.as_bytes(),
+            )
+        }
+        ("GET", "/api/scene") => {
+            let snap = state.viewport_snapshot_json();
+            write_http_response(&mut stream, "200 OK", "application/json", snap.as_bytes())
+        }
+        ("GET", "/api/tools") => {
+            let defs = serde_json::to_string(&mcp_tool_definitions()).unwrap_or_default();
+            write_http_response(&mut stream, "200 OK", "application/json", defs.as_bytes())
+        }
+        ("POST", "/api/tool") => {
+            let req_json: Value = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    let err = json!({ "ok": false, "error": format!("Invalid JSON: {}", e) });
+                    return write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        err.to_string().as_bytes(),
+                    );
+                }
+            };
+            let tool_name = req_json.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let args = req_json
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+
+            match state.execute_tool(tool_name, args) {
+                Ok(out) => {
+                    let mut resp = json!({
+                        "ok": true,
+                        "text": out.text,
+                        "data": out.data,
+                    });
+                    if let Some(png) = out.image_png {
+                        resp["image_base64"] = json!(encode_base64(&png));
+                    }
+                    write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        resp.to_string().as_bytes(),
+                    )
+                }
+                Err(e) => {
+                    let resp = json!({ "ok": false, "error": e });
+                    write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        resp.to_string().as_bytes(),
+                    )
+                }
+            }
+        }
+        ("GET", "/api/render.png") => {
+            let params = parse_query(query_str);
+            let mut opts = RenderOptions::default();
+            if let Some(v) = params.get("view") {
+                opts.view = match v.as_str() {
+                    "perspective" => CameraView::Perspective,
+                    "front" => CameraView::Front,
+                    "back" => CameraView::Back,
+                    "right" => CameraView::Right,
+                    "left" => CameraView::Left,
+                    "top" => CameraView::Top,
+                    "bottom" => CameraView::Bottom,
+                    "iso" => CameraView::Iso,
+                    _ => CameraView::Quad,
+                };
+            }
+            if let Some(s) = params.get("shading") {
+                opts.shading = match s.as_str() {
+                    "solid" => ShadingMode::Solid,
+                    "wireframe" => ShadingMode::Wireframe,
+                    _ => ShadingMode::SolidWireframe,
+                };
+            }
+            if let Some(w) = params.get("width").and_then(|x| x.parse().ok()) {
+                opts.width = w;
+            }
+            if let Some(h) = params.get("height").and_then(|x| x.parse().ok()) {
+                opts.height = h;
+            }
+            let png = {
+                let scene = state.scene.lock().unwrap();
+                render_scene_png(&scene, &opts)
+            };
+            write_http_response(&mut stream, "200 OK", "image/png", &png)
+        }
+        ("GET", "/api/export.glb") => {
+            let bytes = {
+                let scene = state.scene.lock().unwrap();
+                export_glb_bytes(&scene)
+            };
+            match bytes {
+                Ok(b) => write_http_response_with_disposition(
+                    &mut stream,
+                    "200 OK",
+                    "model/gltf-binary",
+                    "attachment; filename=\"model.glb\"",
+                    &b,
+                ),
+                Err(e) => write_http_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    "text/plain",
+                    e.as_bytes(),
+                ),
+            }
+        }
+        ("GET", "/api/export.obj") => {
+            let txt = {
+                let scene = state.scene.lock().unwrap();
+                export_obj_string(&scene)
+            };
+            write_http_response_with_disposition(
+                &mut stream,
+                "200 OK",
+                "text/plain; charset=utf-8",
+                "attachment; filename=\"model.obj\"",
+                txt.as_bytes(),
+            )
+        }
+        _ => write_http_response(&mut stream, "404 Not Found", "text/plain", b"Not Found"),
+    }
+}
+
+fn parse_query(q: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            map.insert(k.to_string(), v.to_string());
+        }
+    }
+    map
+}
+
+fn write_http_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let header = format!(
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n",
+        status,
+        content_type,
+        body.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
+fn write_http_response_with_disposition(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    disposition: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let header = format!(
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Disposition: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+        status,
+        content_type,
+        disposition,
+        body.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
+fn handle_websocket(
+    mut stream: TcpStream,
+    mut reader: BufReader<TcpStream>,
+    ws_key: &str,
+    state: Arc<EngineState>,
+) -> std::io::Result<()> {
+    const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    let mut key_concat = String::with_capacity(ws_key.len() + WS_GUID.len());
+    key_concat.push_str(ws_key.trim());
+    key_concat.push_str(WS_GUID);
+    let accept = encode_base64(&sha1(key_concat.as_bytes()));
+
+    let handshake = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+        accept
+    );
+    stream.write_all(handshake.as_bytes())?;
+    stream.flush()?;
+
+    let (tx, rx) = mpsc::channel::<String>();
+    let initial = state.register_ws(tx);
+    let mut write_stream = stream.try_clone()?;
+
+    // Writer thread pushes scene updates to client
+    thread::spawn(move || {
+        let _ = write_ws_frame(&mut write_stream, 0x1, initial.as_bytes());
+        while let Ok(msg) = rx.recv() {
+            if write_ws_frame(&mut write_stream, 0x1, msg.as_bytes()).is_err() {
+                break;
+            }
+        }
+    });
+
+    // Reader loop processes client pings / tool requests
+    while let Ok(Some((opcode, payload))) = read_ws_frame(&mut reader) {
+        match opcode {
+            0x8 => break, // Close
+            0x9 => {
+                let _ = write_ws_frame(&mut stream, 0xA, &payload);
+            }
+            0x1 => {
+                if let Ok(msg) = serde_json::from_slice::<Value>(&payload) {
+                    if msg.get("type").and_then(|v| v.as_str()) == Some("tool_call") {
+                        let name = msg.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        let args = msg.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                        let _ = state.execute_tool(name, args);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(())
+}
+
+fn write_ws_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> std::io::Result<()> {
+    let mut header = Vec::with_capacity(10);
+    header.push(0x80 | (opcode & 0x0F));
+    let len = payload.len();
+    if len < 126 {
+        header.push(len as u8);
+    } else if len <= 65535 {
+        header.push(126);
+        header.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        header.push(127);
+        header.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    stream.write_all(&header)?;
+    stream.write_all(payload)?;
+    stream.flush()
+}
+
+fn read_ws_frame<R: Read>(r: &mut R) -> std::io::Result<Option<(u8, Vec<u8>)>> {
+    let mut hdr = [0u8; 2];
+    if r.read_exact(&mut hdr).is_err() {
+        return Ok(None);
+    }
+    let opcode = hdr[0] & 0x0F;
+    let masked = (hdr[1] & 0x80) != 0;
+    let mut len = (hdr[1] & 0x7F) as u64;
+    if len == 126 {
+        let mut b = [0u8; 2];
+        r.read_exact(&mut b)?;
+        len = u16::from_be_bytes(b) as u64;
+    } else if len == 127 {
+        let mut b = [0u8; 8];
+        r.read_exact(&mut b)?;
+        len = u64::from_be_bytes(b);
+    }
+    if len > 32 * 1024 * 1024 {
+        return Ok(None);
+    }
+    let mut mask = [0u8; 4];
+    if masked {
+        r.read_exact(&mut mask)?;
+    }
+    let mut payload = vec![0u8; len as usize];
+    if !payload.is_empty() {
+        r.read_exact(&mut payload)?;
+    }
+    if masked {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mask[i % 4];
+        }
+    }
+    Ok(Some((opcode, payload)))
+}
