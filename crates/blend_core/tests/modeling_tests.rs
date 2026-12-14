@@ -10,9 +10,9 @@ use blend_core::material::ProceduralTexture;
 use blend_core::math::{Axis, Mat4, Vec3};
 use blend_core::modifiers::{evaluate_modifiers, BooleanOp, Modifier};
 use blend_core::primitives::{create_primitive, CircleFill, PrimitiveSpec};
-use blend_core::renderer::{render_scene_png, CameraView, RenderOptions, ShadingMode};
+use blend_core::renderer::{pick_viewport_surface, render_scene_png, CameraView, RenderOptions, ShadingMode};
 use blend_core::scene::{InteractionMode, ObjectData, Scene};
-use blend_core::sculpt::{apply_mask_operation, apply_sculpt_stroke, shrinkwrap_to_mesh, voxel_remesh, MaskOperation, SculptBrush, SculptStrokeParams};
+use blend_core::sculpt::{apply_mask_operation, apply_sculpt_stroke, shrinkwrap_to_mesh, voxel_remesh, voxel_remesh_with_blending, MaskOperation, SculptBrush, SculptStrokeParams};
 use blend_core::selection::{apply_selection_query, ExtremeKind, SelectAction, SelectionQuery};
 
 #[test]
@@ -744,6 +744,43 @@ fn test_voxel_remesh_dyntopo_ray_snap_mask_and_cavity_render() {
 }
 
 #[test]
+fn test_viewport_pick_returns_world_space_hits_and_background_misses() {
+    let mut scene = Scene::new();
+    scene.add_primitive(
+        Some("Target"),
+        &PrimitiveSpec::Cube { size: 2.0 },
+        [2.0, 3.0, 4.0],
+        [0.0; 3],
+        [1.0, 2.0, 1.0],
+    );
+    let options = RenderOptions {
+        view: CameraView::Front,
+        width: 512,
+        height: 384,
+        ..RenderOptions::default()
+    };
+    let points = pick_viewport_surface(&scene, "Target", &options, &[[255.5, 191.5], [0.0, 0.0]])
+        .unwrap();
+    let hit = Vec3::from_array(points[0].unwrap());
+    assert!(hit.distance(Vec3::new(2.0, 1.0, 4.0)) < 1e-4);
+    assert_eq!(points[1], None);
+    let perspective = RenderOptions {
+        view: CameraView::Perspective,
+        eye: Some([2.0, -5.0, 4.0]),
+        target: Some([2.0, 3.0, 4.0]),
+        ..options
+    };
+    let points = pick_viewport_surface(&scene, "Target", &perspective, &[[255.5, 191.5]])
+        .unwrap();
+    assert!(Vec3::from_array(points[0].unwrap()).distance(hit) < 1e-4);
+
+    let quad = RenderOptions { view: CameraView::Quad, ..perspective };
+    let error = pick_viewport_surface(&scene, "Target", &quad, &[[255.5, 191.5]])
+        .unwrap_err();
+    assert!(error.contains("single view"));
+}
+
+#[test]
 fn test_voxel_remesh_overlapping_union_snake_hook_and_dyntopo_collapse() {
     // 1. Overlapping joined meshes -> voxel_remesh produces solid union without hollow pocket
     let mut scene = Scene::new();
@@ -753,6 +790,7 @@ fn test_voxel_remesh_overlapping_union_snake_hook_and_dyntopo_collapse() {
     let ObjectData::Mesh { mesh: joined } = &mut scene.find_object_mut(&a).unwrap().data else {
         panic!("expected mesh");
     };
+    let mut blended = joined.clone();
     let (vc, fc) = voxel_remesh(joined, 0.14, 1).unwrap();
     assert!(vc > 24 && fc > 24);
     assert!(joined.validate().is_ok());
@@ -767,6 +805,17 @@ fn test_voxel_remesh_overlapping_union_snake_hook_and_dyntopo_collapse() {
         .filter(|v| v.pos.x > 0.1 && v.pos.x < 0.4 && v.pos.y.abs() < 0.2 && v.pos.z.abs() < 0.2)
         .count();
     assert_eq!(interior_verts, 0, "Overlapping interior should be solid union, not hollow");
+    voxel_remesh_with_blending(&mut blended, 0.14, 1, 3).unwrap();
+    assert!(blended.validate().is_ok());
+    assert_eq!(blended.stats().boundary_edges, 0);
+    assert_eq!(blended.stats().non_manifold_edges, 0);
+    // The exposed box corner rounds off compared with the unblended union.
+    let corner = Vec3::new(-0.6, -0.6, 0.6);
+    let corner_distance = |mesh: &blend_core::bmesh::BMesh| {
+        mesh.verts.iter().flatten().map(|vertex| vertex.pos.distance(corner))
+            .fold(f32::INFINITY, f32::min)
+    };
+    assert!(corner_distance(&blended) > corner_distance(joined) + 0.03);
 
     // 2. SnakeHook brush with Dyntopo pulls out geometry smoothly
     let mut sphere = create_primitive(&PrimitiveSpec::UvSphere {

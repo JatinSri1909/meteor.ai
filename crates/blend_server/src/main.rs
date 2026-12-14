@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
-use tools::EngineState;
+use tools::{mcp_tool_definitions, EngineState};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -17,6 +17,20 @@ fn main() {
     let web_dir = detect_web_dir();
 
     match cmd {
+        "tools" => {
+            let definitions = mcp_tool_definitions();
+            if let Some(name) = args.get(1) {
+                let Some(definition) = definitions.as_array().unwrap().iter()
+                    .find(|definition| definition["name"].as_str() == Some(name.as_str()))
+                else {
+                    eprintln!("Unknown tool '{name}'. Run 'blend_server tools' to see available tools.");
+                    std::process::exit(1);
+                };
+                println!("{}", serde_json::to_string_pretty(definition).unwrap());
+            } else {
+                println!("{}", serde_json::to_string_pretty(&definitions).unwrap());
+            }
+        }
         "mcp" => {
             let mut viewport_port: Option<u16> = None;
             let mut i = 1;
@@ -83,30 +97,49 @@ fn main() {
         }
 
         "exec" => {
-            let Some(path) = args.get(1) else {
-                eprintln!("Usage: blend_server exec <steps.json>");
-                std::process::exit(1);
+            let json_output = args.iter().skip(1).any(|arg| arg == "--json");
+            let Some(path) = args.get(1).filter(|arg| arg.as_str() != "--json") else {
+                exec_error(json_output, None, "Usage: blend_server exec <steps.json> [--json]");
             };
-            let content = std::fs::read_to_string(path).expect("Failed to read script");
-            let steps: Vec<Value> = serde_json::from_str(&content).expect("Invalid JSON array");
+            let content = std::fs::read_to_string(path).unwrap_or_else(|err| {
+                exec_error(json_output, None, &format!("Could not read '{path}': {err}"))
+            });
+            let steps: Vec<Value> = serde_json::from_str(&content).unwrap_or_else(|err| {
+                exec_error(json_output, None, &format!("Expected a JSON array in '{path}': {err}"))
+            });
             for (idx, step) in steps.into_iter().enumerate() {
                 let name = step.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let arguments = step.get("arguments").cloned().unwrap_or(Value::Object(Default::default()));
                 match state.execute_tool(name, arguments) {
+                    Ok(out) if json_output => println!("{}", serde_json::json!({
+                        "step": idx + 1, "name": name, "message": out.text, "data": out.data
+                    })),
                     Ok(out) => println!("[{}] {}: {}", idx + 1, name, out.text),
-                    Err(err) => {
-                        eprintln!("[{}] {} FAILED: {}", idx + 1, name, err);
-                        std::process::exit(1);
-                    }
+                    Err(err) => exec_error(json_output, Some((idx + 1, name)), &err),
                 }
             }
         }
 
         _ => {
-            eprintln!("Usage: blend_server <serve [--port 8765] [--demo] | mcp [--viewport-port 8765] | exec <steps.json>>");
+            eprintln!("Usage: blend_server <tools [name] | serve [--port 8765] [--demo] | mcp [--viewport-port 8765] | exec <steps.json> [--json]>");
             std::process::exit(1);
         }
     }
+}
+
+fn exec_error(json_output: bool, step: Option<(usize, &str)>, error: &str) -> ! {
+    if json_output {
+        let record = match step {
+            Some((step, name)) => serde_json::json!({ "step": step, "name": name, "error": error }),
+            None => serde_json::json!({ "error": error }),
+        };
+        println!("{record}");
+    } else if let Some((step, name)) = step {
+        eprintln!("[{step}] {name} FAILED: {error}");
+    } else {
+        eprintln!("{error}");
+    }
+    std::process::exit(1);
 }
 
 fn detect_web_dir() -> Option<PathBuf> {
@@ -119,8 +152,8 @@ fn detect_web_dir() -> Option<PathBuf> {
 }
 
 fn seed_demo_face(state: &EngineState) {
-    let steps: Vec<Value> = serde_json::from_str(include_str!("../../../examples/stylized_face.json"))
-        .expect("Valid stylized_face.json");
+    let steps: Vec<Value> = serde_json::from_str(include_str!("../../../examples/realistic_clay_head.json"))
+        .expect("Valid realistic_clay_head.json");
     for step in steps {
         let name = step.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let args = step.get("arguments").cloned().unwrap_or(Value::Object(Default::default()));

@@ -25,6 +25,8 @@ cmd /c '"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Bu
 
 ## Run Modes
 
+For agent onboarding and the sculpting workflow, see [AGENTS.md](AGENTS.md) and the [native modeling guide](docs/native-modeling.md). For full module details and what remains on the roadmap, see [Architecture & Roadmap](docs/architecture-and-roadmap.md). MCP `tools/list`, HTTP `GET /api/tools`, and `blend_server tools [name]` expose the running build's schemas.
+
 ### 1. Live Web Viewport + HTTP/WebSocket API
 ```powershell
 .\target\release\blend_server.exe serve --port 8765 --demo
@@ -49,5 +51,5 @@ Example MCP client config:
 
 ### 3. Headless Modeling Script
 ```powershell
-.\target\release\blend_server.exe exec examples/stylized_mug.json
+cargo run --release -p blend_server -- exec examples/sculpt_workflow.json --json
 ```

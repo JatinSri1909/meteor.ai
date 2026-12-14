@@ -278,7 +278,7 @@ pub fn apply_sculpt_stroke(
     Ok(total_affected)
 }
 
-fn build_triangle_soup(bm: &BMesh) -> Vec<([Vec3; 3], Vec3)> {
+pub(crate) fn build_triangle_soup(bm: &BMesh) -> Vec<([Vec3; 3], Vec3)> {
     let mut tris = Vec::new();
     for fid in bm.face_ids() {
         let Some(f) = bm.face(fid) else { continue };
@@ -334,7 +334,7 @@ fn snap_point_to_mesh(
     best_pt
 }
 
-fn ray_triangle_intersect(
+pub(crate) fn ray_triangle_intersect(
     orig: Vec3,
     dir: Vec3,
     v0: Vec3,
@@ -901,6 +901,15 @@ pub fn voxel_remesh(
     voxel_size: f32,
     smooth_iterations: usize,
 ) -> Result<(usize, usize), String> {
+    voxel_remesh_with_blending(bm, voxel_size, smooth_iterations, 0)
+}
+
+pub fn voxel_remesh_with_blending(
+    bm: &mut BMesh,
+    voxel_size: f32,
+    smooth_iterations: usize,
+    blend_iterations: usize,
+) -> Result<(usize, usize), String> {
     let tris = build_triangle_soup(bm);
     if tris.is_empty() {
         return Err("Cannot voxel remesh an empty mesh".into());
@@ -911,7 +920,7 @@ pub fn voxel_remesh(
     }
     let diag = aabb.diagonal().max(1e-4);
     let vs = voxel_size.max(diag / 110.0).max(1e-4);
-    let pad = vs * 2.5;
+    let pad = vs * if blend_iterations > 0 { 4.5 } else { 2.5 };
     let min = aabb.min - Vec3::new(pad, pad, pad);
     let max = aabb.max + Vec3::new(pad, pad, pad);
     let extent = max - min;
@@ -1051,6 +1060,22 @@ pub fn voxel_remesh(
         }
     }
 
+    // Blend the implicit surface before extraction so seams between overlapping
+    // pieces round over. Taubin smoothing after extraction preserves more volume.
+    if blend_iterations > 0 {
+        let mut scratch = vec![0.0; sdf.len()];
+        for _ in 0..blend_iterations.min(8) {
+            for (stride, count) in [(1, nx), (nx, ny), (nx * ny, nz)] {
+                for (index, value) in scratch.iter_mut().enumerate() {
+                    let axis_position = index / stride % count;
+                    let prev = if axis_position > 0 { index - stride } else { index };
+                    let next = if axis_position + 1 < count { index + stride } else { index };
+                    *value = (sdf[prev] + 2.0 * sdf[index] + sdf[next]) * 0.25;
+                }
+                std::mem::swap(&mut sdf, &mut scratch);
+            }
+        }
+    }
     let sdf_at = |x: usize, y: usize, z: usize| -> f32 { sdf[(z * ny + y) * nx + x] };
 
     // Surface Nets: 1 vertex per active cell

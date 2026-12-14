@@ -10,9 +10,9 @@ use blend_core::material::ProceduralTexture;
 use blend_core::math::{Axis, Mat4, Vec3};
 use blend_core::modifiers::Modifier;
 use blend_core::primitives::PrimitiveSpec;
-use blend_core::renderer::{render_scene_png, RenderOptions};
+use blend_core::renderer::{pick_viewport_surface, render_scene_png, RenderOptions};
 use blend_core::scene::{InteractionMode, LightKind, ObjectData, Scene, SceneData};
-use blend_core::sculpt::{apply_mask_operation, apply_sculpt_stroke, shrinkwrap_to_mesh, symmetrize_x, voxel_remesh, MaskOperation, SculptStrokeParams};
+use blend_core::sculpt::{apply_mask_operation, apply_sculpt_stroke, shrinkwrap_to_mesh, symmetrize_x, voxel_remesh_with_blending, MaskOperation, SculptStrokeParams};
 use blend_core::selection::{
     apply_selection_query, set_select_mode, summarize_selection, SelectAction, SelectionQuery,
 };
@@ -693,7 +693,16 @@ fn dispatch_tool(scene: &mut Scene, name: &str, args: Value) -> Result<ToolOutpu
         "voxel_remesh" => {
             let target = resolve_object_name(scene, &args)?;
             let voxel_size = args.get("voxel_size").and_then(|v| v.as_f64()).unwrap_or(0.06) as f32;
-            let smooth_iterations = args.get("smooth_iterations").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+            let iterations = |field, default, max| match args.get(field) {
+                None => Ok(default),
+                Some(value) => value
+                    .as_u64()
+                    .filter(|&count| count <= max)
+                    .map(|count| count as usize)
+                    .ok_or_else(|| format!("'{field}' must be an integer from 0 through {max}")),
+            };
+            let smooth_iterations = iterations("smooth_iterations", 1, 10)?;
+            let blend_iterations = iterations("blend_iterations", 0, 8)?;
             match scene.find_object(&target) {
                 None => return Err(format!("Object '{}' not found", target)),
                 Some(o) if !matches!(o.data, ObjectData::Mesh { .. }) => {
@@ -706,11 +715,11 @@ fn dispatch_tool(scene: &mut Scene, name: &str, args: Value) -> Result<ToolOutpu
             let ObjectData::Mesh { mesh } = &mut obj.data else {
                 unreachable!();
             };
-            let (verts, faces) = voxel_remesh(mesh, voxel_size, smooth_iterations)?;
+            let (verts, faces) = voxel_remesh_with_blending(mesh, voxel_size, smooth_iterations, blend_iterations)?;
             let stats = mesh.stats();
             Ok(ToolOutput::ok(
                 format!("Voxel remeshed '{}' -> {} verts, {} quad faces", target, verts, faces),
-                json!({ "object": target, "voxel_size": voxel_size, "stats": stats }),
+                json!({ "object": target, "voxel_size": voxel_size, "blend_iterations": blend_iterations, "stats": stats }),
                 true,
             ))
         }
@@ -947,6 +956,25 @@ fn dispatch_tool(scene: &mut Scene, name: &str, args: Value) -> Result<ToolOutpu
                 }
                 _ => Err(format!("Unknown checkpoint op '{}'", op)),
             }
+        }
+
+        "pick_surface" => {
+            let options: RenderOptions = parse_field(&args, "camera")?;
+            if args["camera"].get("view").is_none() {
+                return Err("'camera.view' is required for surface picking".into());
+            }
+            let target = resolve_object_name(scene, &args)?;
+            let pixels: Vec<[f32; 2]> = parse_field(&args, "pixels")?;
+            if pixels.is_empty() || pixels.len() > 256 {
+                return Err("Pass between 1 and 256 pixels".into());
+            }
+            let points = pick_viewport_surface(scene, &target, &options, &pixels)?;
+            let hits = points.iter().flatten().count();
+            Ok(ToolOutput::ok(
+                format!("Picked {hits}/{} points on '{target}'", pixels.len()),
+                json!({ "object": target, "points": points }),
+                false,
+            ))
         }
 
         "render_viewport" => {
@@ -1438,6 +1466,33 @@ pub fn mcp_tool_definitions() -> Value {
             }
         }),
         json!({
+            "name": "pick_surface",
+            "description": "Convert pixels in a single render_viewport image to world-space points on the requested object's evaluated mesh. Use the same camera and unchanged scene. Misses return null.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "object": { "type": "string" },
+                    "camera": {
+                        "type": "object",
+                        "properties": {
+                            "view": { "enum": ["front", "back", "left", "right", "top", "bottom", "iso", "perspective"] },
+                            "width": { "type": "integer", "minimum": 128, "maximum": 2048 },
+                            "height": { "type": "integer", "minimum": 128, "maximum": 2048 },
+                            "eye": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                            "target": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+                        },
+                        "required": ["view"]
+                    },
+                    "pixels": {
+                        "description": "Zero-based pixel coordinates measured from the top left, in [x,y] order.",
+                        "type": "array", "minItems": 1, "maxItems": 256,
+                        "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
+                    }
+                },
+                "required": ["camera", "pixels"]
+            }
+        }),
+        json!({
             "name": "render_viewport",
             "description": "Render a visual snapshot of the current 3D model as a PNG image so you can inspect silhouette, proportions, topology, and selection.",
             "inputSchema": {
@@ -1505,13 +1560,14 @@ pub fn mcp_tool_definitions() -> Value {
         }),
         json!({
             "name": "voxel_remesh",
-            "description": "Rebuilds a mesh into a clean, uniform all-quad topology using a 3D signed distance field and Surface Nets, ideal for preparing sculpted meshes.",
+            "description": "Rebuild closed overlapping shells as a quad mesh. Use blend_iterations during blockout to soften their joins, then sculpt fine details.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "object": { "type": "string" },
                     "voxel_size": { "type": "number" },
-                    "smooth_iterations": { "type": "integer" }
+                    "smooth_iterations": { "type": "integer", "minimum": 0, "maximum": 10, "default": 1 },
+                    "blend_iterations": { "type": "integer", "minimum": 0, "maximum": 8, "default": 0 }
                 }
             }
         }),

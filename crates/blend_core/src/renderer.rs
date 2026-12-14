@@ -1,6 +1,7 @@
 use crate::material::Material;
 use crate::math::{Aabb, Mat4, Vec2, Vec3};
 use crate::scene::{InteractionMode, Scene};
+use crate::sculpt::{build_triangle_soup, ray_triangle_intersect};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,7 +189,10 @@ pub fn render_scene_png(scene: &Scene, opts: &RenderOptions) -> Vec<u8> {
         }
         quad
     } else {
-        let mut single = render_single_view(scene, opts);
+        let mut single_opts = opts.clone();
+        single_opts.width = w;
+        single_opts.height = h;
+        let mut single = render_single_view(scene, &single_opts);
         let label = match opts.view {
             CameraView::Perspective => "PERSP",
             CameraView::Front => "FRONT (-Y)",
@@ -227,15 +231,11 @@ fn scene_world_aabb(scene: &Scene) -> Aabb {
     b
 }
 
-fn render_single_view(scene: &Scene, opts: &RenderOptions) -> Framebuffer {
-    let w = opts.width;
-    let h = opts.height;
-    let mut fb = Framebuffer::new(w, h, [42, 44, 48, 255]);
-
+fn viewport_camera(scene: &Scene, opts: &RenderOptions) -> (Mat4, Vec3, f32) {
     let aabb = scene_world_aabb(scene);
     let center = opts.target.map(Vec3::from_array).unwrap_or_else(|| aabb.center());
     let radius = (aabb.diagonal() * 0.5).max(0.75);
-    let aspect = (w as f32) / (h as f32).max(1.0);
+    let aspect = opts.width as f32 / opts.height as f32;
 
     let (eye, up, is_ortho) = match opts.view {
         CameraView::Perspective | CameraView::Quad => {
@@ -265,8 +265,71 @@ fn render_single_view(scene: &Scene, opts: &RenderOptions) -> Framebuffer {
     } else {
         Mat4::perspective_rh(45.0f32.to_radians(), aspect, 0.05, radius * 50.0)
     };
-    let vp = proj_mat * view_mat;
-    let cam_dir = (center - eye).normalized();
+    (proj_mat * view_mat, (center - eye).normalized(), radius)
+}
+
+/// Project pixels from a single viewport onto an evaluated object mesh.
+/// Returns world-space hits in input order, with None for background pixels.
+pub fn pick_viewport_surface(
+    scene: &Scene,
+    object: &str,
+    opts: &RenderOptions,
+    pixels: &[[f32; 2]],
+) -> Result<Vec<Option<[f32; 3]>>, String> {
+    if opts.view == CameraView::Quad {
+        return Err("Surface picking requires a single view".into());
+    }
+    let obj = scene
+        .find_object(object)
+        .ok_or_else(|| format!("Object '{object}' not found"))?;
+    if !obj.visible {
+        return Err(format!("Object '{object}' is hidden"));
+    }
+    let mesh = scene
+        .evaluated_mesh(object)
+        .ok_or_else(|| format!("Object '{object}' is not a mesh"))?;
+    let mut opts = opts.clone();
+    opts.width = opts.width.clamp(128, 2048);
+    opts.height = opts.height.clamp(128, 2048);
+    for &[x, y] in pixels {
+        if !(0.0..opts.width as f32).contains(&x)
+            || !(0.0..opts.height as f32).contains(&y)
+        {
+            return Err(format!("Pixel [{x}, {y}] is outside the viewport"));
+        }
+    }
+    let (vp, _, _) = viewport_camera(scene, &opts);
+    let inverse = vp.inverse().ok_or("Invalid viewport camera")?;
+    let world = scene.object_world_matrix(object);
+    let triangles: Vec<_> = build_triangle_soup(&mesh)
+        .into_iter()
+        .map(|(vertices, _)| vertices.map(|vertex| world.transform_point(vertex)))
+        .collect();
+    Ok(pixels
+        .iter()
+        .map(|&[x, y]| {
+            let x_ndc = 2.0 * (x + 0.5) / opts.width as f32 - 1.0;
+            let y_ndc = 1.0 - 2.0 * (y + 0.5) / opts.height as f32;
+            let near = inverse.transform_point(Vec3::new(x_ndc, y_ndc, -1.0));
+            let far = inverse.transform_point(Vec3::new(x_ndc, y_ndc, 1.0));
+            let ray = far - near;
+            let direction = ray.normalized();
+            let length = ray.length();
+            triangles
+                .iter()
+                .filter_map(|&[a, b, c]| ray_triangle_intersect(near, direction, a, b, c))
+                .filter(|&distance| distance <= length)
+                .min_by(f32::total_cmp)
+                .map(|distance| (near + direction * distance).to_array())
+        })
+        .collect())
+}
+
+fn render_single_view(scene: &Scene, opts: &RenderOptions) -> Framebuffer {
+    let w = opts.width;
+    let h = opts.height;
+    let mut fb = Framebuffer::new(w, h, [42, 44, 48, 255]);
+    let (vp, cam_dir, radius) = viewport_camera(scene, opts);
 
     // 1. Ground Grid & Axes
     if opts.show_grid {

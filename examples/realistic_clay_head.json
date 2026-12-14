@@ -1,0 +1,1497 @@
+[
+    {
+        "name":  "add_primitive",
+        "arguments":  {
+                          "type":  "uv_sphere",
+                          "name":  "Head",
+                          "segments":  32,
+                          "rings":  20,
+                          "radius":  0.24,
+                          "location":  [
+                                           0.0,
+                                           0.03,
+                                           1.24
+                                       ],
+                          "scale":  [
+                                        0.85,
+                                        1.06,
+                                        1.06
+                                    ]
+                      }
+    },
+    {
+        "name":  "add_primitive",
+        "arguments":  {
+                          "type":  "uv_sphere",
+                          "name":  "FaceJaw",
+                          "segments":  28,
+                          "rings":  18,
+                          "radius":  0.175,
+                          "location":  [
+                                           0.0,
+                                           -0.042,
+                                           1.065
+                                       ],
+                          "rotation_deg":  [
+                                               6.0,
+                                               0.0,
+                                               0.0
+                                           ],
+                          "scale":  [
+                                        0.90,
+                                        0.92,
+                                        1.20
+                                    ]
+                      }
+    },
+    {
+        "name":  "add_primitive",
+        "arguments":  {
+                          "type":  "uv_sphere",
+                          "name":  "Neck",
+                          "segments":  28,
+                          "rings":  18,
+                          "radius":  0.122,
+                          "location":  [
+                                           0.0,
+                                           -0.022,
+                                           0.80
+                                       ],
+                          "rotation_deg":  [
+                                               -15.0,
+                                               0.0,
+                                               0.0
+                                           ],
+                          "scale":  [
+                                        0.94,
+                                        1.02,
+                                        2.15
+                                    ]
+                      }
+    },
+    {
+        "name":  "add_primitive",
+        "arguments":  {
+                          "type":  "uv_sphere",
+                          "name":  "NoseBlock",
+                          "segments":  20,
+                          "rings":  14,
+                          "radius":  0.064,
+                          "location":  [
+                                           0.0,
+                                           -0.200,
+                                           1.132
+                                       ],
+                          "rotation_deg":  [
+                                               -22.0,
+                                               0.0,
+                                               0.0
+                                           ],
+                          "scale":  [
+                                        0.34,
+                                        0.58,
+                                        1.08
+                                    ]
+                      }
+    },
+    {
+        "name":  "add_primitive",
+        "arguments":  {
+                          "type":  "uv_sphere",
+                          "name":  "Wing_R",
+                          "segments":  16,
+                          "rings":  12,
+                          "radius":  0.020,
+                          "location":  [
+                                           0.019,
+                                           -0.206,
+                                           1.086
+                                       ],
+                          "scale":  [
+                                        0.88,
+                                        1.0,
+                                        0.85
+                                    ]
+                      }
+    },
+    {
+        "name":  "add_primitive",
+        "arguments":  {
+                          "type":  "uv_sphere",
+                          "name":  "Wing_L",
+                          "segments":  16,
+                          "rings":  12,
+                          "radius":  0.020,
+                          "location":  [
+                                           -0.019,
+                                           -0.206,
+                                           1.086
+                                       ],
+                          "scale":  [
+                                        0.88,
+                                        1.0,
+                                        0.85
+                                    ]
+                      }
+    },
+    {
+        "name":  "add_primitive",
+        "arguments":  {
+                          "type":  "uv_sphere",
+                          "name":  "Ear_R",
+                          "segments":  20,
+                          "rings":  14,
+                          "radius":  0.062,
+                          "location":  [
+                                           0.198,
+                                           0.042,
+                                           1.125
+                                       ],
+                          "rotation_deg":  [
+                                               -10.0,
+                                               16.0,
+                                               -18.0
+                                           ],
+                          "scale":  [
+                                        0.28,
+                                        0.64,
+                                        1.18
+                                    ]
+                      }
+    },
+    {
+        "name":  "add_primitive",
+        "arguments":  {
+                          "type":  "uv_sphere",
+                          "name":  "Ear_L",
+                          "segments":  20,
+                          "rings":  14,
+                          "radius":  0.062,
+                          "location":  [
+                                           -0.198,
+                                           0.042,
+                                           1.125
+                                       ],
+                          "rotation_deg":  [
+                                               -10.0,
+                                               -16.0,
+                                               18.0
+                                           ],
+                          "scale":  [
+                                        0.28,
+                                        0.64,
+                                        1.18
+                                    ]
+                      }
+    },
+    {
+        "name":  "object_ops",
+        "arguments":  {
+                          "operation":  "join",
+                          "object":  "Head",
+                          "sources":  [
+                                          "FaceJaw",
+                                          "Neck",
+                                          "NoseBlock",
+                                          "Wing_R",
+                                          "Wing_L",
+                                          "Ear_R",
+                                          "Ear_L"
+                                      ]
+                      }
+    },
+    {
+        "name":  "voxel_remesh",
+        "arguments":  {
+                          "object":  "Head",
+                          "voxel_size":  0.0080,
+                          "smooth_iterations":  8
+                      }
+    },
+    {
+        "name":  "sculpt_stroke",
+        "arguments":  {
+                          "object":  "Head",
+                          "brush":  "smooth",
+                          "points":  [
+                                         [
+                                             0.0,
+                                             -0.21,
+                                             1.18
+                                         ],
+                                         [
+                                             0.09,
+                                             -0.19,
+                                             1.17
+                                         ],
+                                         [
+                                             0.15,
+                                             -0.12,
+                                             1.15
+                                         ]
+                                     ],
+                          "radius":  0.075,
+                          "strength":  0.65,
+                          "snap_to_surface":  true,
+                          "ray_origin":  [
+                                             0.0,
+                                             -1.5,
+                                             1.16
+                                         ],
+                          "symmetry_x":  true
+                      }
+    },
+    {
+        "name":  "sculpt_stroke",
+        "arguments":  {
+                          "object":  "Head",
+                          "brush":  "smooth",
+                          "points":  [
+                                         [
+                                             0.0,
+                                             0.14,
+                                             1.00
+                                         ],
+                                         [
+                                             0.0,
+                                             0.09,
+                                             0.90
+                                         ]
+                                     ],
+                          "radius":  0.085,
+                          "strength":  0.72,
+                          "snap_to_surface":  true,
+                          "ray_origin":  [
+                                             0.0,
+                                             1.2,
+                                             0.95
+                                         ],
+                          "symmetry_x":  false
+                      }
+    },
+    {
+        "name":  "sculpt_stroke",
+        "arguments":  {
+                          "object":  "Head",
+                          "brush":  "flatten",
+                          "points":  [
+                                         [
+                                             0.18,
+                                             -0.04,
+                                             1.26
+                                         ],
+                                         [
+                                             0.18,
+                                             -0.01,
+                                             1.15
+                                         ]
+                                     ],
+                          "radius":  0.095,
+                          "strength":  0.40,
+                          "snap_to_surface":  true,
+                          "ray_origin":  [
+                                             1.5,
+                                             -0.02,
+                                             1.20
+                                         ],
+                          "symmetry_x":  true
+                      }
+    },
+    {
+        "name":  "sculpt_stroke",
+        "arguments":  {
+                          "object":  "Head",
+                          "brush":  "crease",
+                          "points":  [
+                                         [
+                                             0.0,
+                                             -0.13,
+                                             0.86
+                                         ],
+                                         [
+                                             0.07,
+                                             -0.10,
+                                             0.88
+                                         ],
+                                         [
+                                             0.11,
+                                             -0.02,
+                                             0.94
+                                         ]
+                                     ],
+                          "radius":  0.040,
+                          "strength":  0.36,
+                          "snap_to_surface":  true,
+                          "ray_origin":  [
+                                             0.0,
+                                             -0.35,
+                                             0.42
+                                         ],
+                          "symmetry_x":  true
+                      }
+    },
+    {
+        "name":  "sculpt_stroke",
+        "arguments":  {
+                          "object":  "Head",
+                          "brush":  "smooth",
+                          "points":  [
+                                         [
+                                             0.0,
+                                             -0.13,
+                                             0.86
+                                         ],
+                                         [
+                                             0.07,
+                                             -0.10,
+                                             0.88
+                                         ]
+                                     ],
+                          "radius":  0.045,
+                          "strength":  0.40,
+                          "snap_to_surface":  true,
+                          "ray_origin":  [
+                                             0.0,
+                                             -0.35,
+                                             0.42
+                                         ],
+                          "symmetry_x":  true
+                      }
+    },
+    {
+        "name":  "sculpt_stroke",
+        "arguments":  {
+                          "object":  "Head",
+                          "brush":  "draw",
+                          "points":  [
+                                         [
+                                             0.0,
+                                             -0.21,
+                                             1.235
+                                         ],
+                                         [
+                                             0.055,
+                                             -0.20,
+                                             1.242
+                                         ],
+                                         [
+                                             0.11,
+                                             -0.17,
+                                             1.236
+                                         ]
+                                     ],
+                          "radius":  0.032,
+                          "strength":  0.28,
+                          "snap_to_surface":  true,
+                          "ray_origin":  [
+                                             0.0,
+                                             -1.5,
+                                             1.24
+                                         ],
+                          "symmetry_x":  true
+                      }
+    },
+    {
+        "name":  "sculpt_stroke",
+        "arguments":  {
+                          "object":  "Head",
+                          "brush":  "draw",
+                          "points":  [
+                                         [
+                                             0.024,
+                                             -0.21,
+                                             1.224
+                                         ],
+                                         [
+                                             0.064,
+                                             -0.20,
+                                             1.236
+                                         ],
+                                         [
+                                             0.106,
+                                             -0.18,
+                                             1.226
+                                         ]
+                                     ],
+                          "radius":  0.011,
+                          "strength":  0.24,
+                          "snap_to_surface":  true,
+                          "ray_origin":  [
+                                             0.0,
+                                             -1.5,
+                                             1.23
+                                         ],
+                          "dyntopo":  false,
+                          "symmetry_x":  true
+                      }
+    },
+    {
+        "name":  "sculpt_stroke",
+        "arguments":  {
+                          "object":  "Head",
+                          "brush":  "smooth",
+                          "points":  [
+                                         [
+                                             0.024,
+                                             -0.21,
+                                             1.224
+                                         ],
+                                         [
+                                             0.064,
+                                             -0.20,
+                                             1.236
+                                         ],
+                                         [
+                                             0.106,
+                                             -0.18,
+                                             1.226
+                                         ]
+                                     ],
+                          "radius":  0.015,
+                          "strength":  0.35,
+                          "snap_to_surface":  true,
+                          "ray_origin":  [
+                                             0.0,
+                                             -1.5,
+                                             1.23
+                                         ],
+                          "symmetry_x":  true
+                      }
+    },
+    {
+        "name":  "sculpt_stroke",
+        "arguments":  {
+                          "object":  "Head",
+                          "brush":  "draw",
+                          "invert":  true,
+                          "points":  [
+                                         [
+                                             0.040,
+                                             -0.21,
+                                             1.186
+                                         ],
+                                         [
+                                             0.072,
+                                             -0.20,
+                                             1.186
+                                         ],
+                                         [
+                                             0.105,
+                                             -0.18,
+                                             1.186
+                                         ]
+                                     ],
+                          "radius":  0.038,
+                          "strength":  0.80,
+                          "snap_to_surface":  true,
+                          "ray_origin":  [
+                                             0.0,
+                                             -1.5,
+                                             1.186
+                                         ],
+                          "symmetry_x":  true
+                      }
+    },
+    {
+        "name":  "sculpt_stroke",
+        "arguments":  {
+                          "object":  "Head",
+                          "brush":  "clay",
+                          "points":  [
+                                         [
+                                             0.056,
+                                             -0.20,
+                                             1.124
+                                         ],
+                                         [
+                                             0.106,
+                                             -0.17,
+                                             1.134
+                                         ],
+                                         [
+                                             0.148,
+                                             -0.11,
+                                             1.148
+                                         ]
+                                     ],
+                          "radius":  0.044,
+                          "strength":  0.34,
+                          "snap_to_surface":  true,
+                          "ray_origin":  [
+                                             0.0,
+                                             -1.5,
+                                             1.13
+                                         ],
+                          "symmetry_x":  true
+                      }
+    },
+    {
+        "name":  "sculpt_stroke",
+        "arguments":  {
+                          "object":  "Head",
+                          "brush":  "draw",
+                          "points":  [
+                                         [
+                                             0.062,
+                                             -0.19,
+                                             1.065
+                                         ],
+                                         [
+                                             0.096,
+                                             -0.16,
+                                             1.055
+                                         ]
+                                     ],
+                          "radius":  0.048,
+                          "strength":  0.22,
+                          "snap_to_surface":  true,
+                          "ray_origin":  [
+                                             0.5,
+                                             -1.4,
+                                             1.06
+                                         ],
+                          "symmetry_x":  true
+                      }
+    },
+    {
+        "name":  "sculpt_stroke",
+        "arguments":  {
+                          "object":  "Head",
+                          "brush":  "draw",
+                          "invert":  true,
+                          "points":  [
+                                         [
+                                             0.0,
+                                             -0.21,
+                                             1.198
+                                         ]
+                                     ],
+                          "radius":  0.018,
+                          "strength":  0.38,
+                          "snap_to_surface":  true,
+                          "ray_origin":  [
+                                             0.0,
+                                             -1.5,
+                                             1.198
+                                         ],
+                          "dyntopo":  false,
+                          "symmetry_x":  false
+                      }
+    },
+    {
+        "name":  "sculpt_stroke",
+        "arguments":  {
+                          "object":  "Head",
+                          "brush":  "snake_hook",
+                          "points":  [
+                                         [
+                                             0.0,
+                                             -0.23,
+                                             1.096
+                                         ],
+                                         [
+                                             0.0,
+                                             -0.258,
+                                             1.098
+                                         ]
+                                     ],
+                          "radius":  0.030,
+                          "strength":  0.65,
+                          "snap_to_surface":  true,
+                          "ray_origin":  [
+                                             0.0,
+                                             -1.5,
+                                             1.096
+                                         ],
+                          "dyntopo":  false,
+                          "symmetry_x":  false
+                      }
+    },
+    {
+        "name":  "sculpt_stroke",
+        "arguments":  {
+                          "object":  "Head",
+                          "brush":  "crease",
+                          "points":  [
+                                         [
+                                             0.025,
+                                             -0.21,
+                                             1.102
+                                         ],
+                                         [
+                                             0.027,
+                                             -0.20,
+                                             1.086
+                                         ],
+                                         [
+                                             0.020,
+                                             -0.20,
+                                             1.076
+                                         ]
+                                     ],
+                          "radius":  0.012,
+                          "strength":  0.52,
+                          "snap_to_surface":  true,
+                          "ray_origin":  [
+                                             0.4,
+                                             -1.2,
+                                             1.09
+                                         ],
+                          "dyntopo":  true,
+                          "dyntopo_detail":  0.0072,
+                          "symmetry_x":  true
+                      }
+    },
+    {
+        "name":  "sculpt_stroke",
+        "arguments":  {
+                          "object":  "Head",
+                          "brush":  "draw",
+                          "invert":  true,
+                          "points":  [
+                                         [
+                                             0.011,
+                                             -0.218,
+                                             1.080
+                                         ],
+                                         [
+                                             0.015,
+                                             -0.208,
+                                             1.078
+                                         ]
+                                     ],
+                          "radius":  0.011,
+                          "strength":  0.75,
+                          "snap_to_surface":  true,
+                          "ray_origin":  [
+                                             0.0,
+                                             -0.35,
+                                             0.82
+                                         ],
+                          "dyntopo":  true,
+                          "dyntopo_detail":  0.0072,
+                          "symmetry_x":  true
+                      }
+    },
+    {
+        "name":  "sculpt_stroke",
+        "arguments":  {
+                          "object":  "Head",
+                          "brush":  "smooth",
+                          "points":  [
+                                         [
+                                             0.0,
+                                             -0.25,
+                                             1.098
+                                         ],
+                                         [
+                                             0.022,
+                                             -0.22,
+                                             1.088
+                                         ]
+                                     ],
+                          "radius":  0.024,
+                          "strength":  0.42,
+                          "snap_to_surface":  true,
+                          "ray_origin":  [
+                                             0.0,
+                                             -1.5,
+                                             1.095
+                                         ],
+                          "symmetry_x":  true
+                      }
+    },
+    {
+        "name":  "sculpt_stroke",
+        "arguments":  {
+                          "object":  "Head",
+                          "brush":  "draw",
+                          "points":  [
+                                         [
+                                             0.0,
+                                             -0.20,
+                                             1.006
+                                         ],
+                                         [
+                                             0.036,
+                                             -0.19,
+                                             0.998
+                                         ]
+                                     ],
+                          "radius":  0.044,
+                          "strength":  0.34,
+                          "snap_to_surface":  true,
+                          "ray_origin":  [
+                                             0.0,
+                                             -1.5,
+                                             1.00
+                                         ],
+                          "symmetry_x":  true
+                      }
+    },
+    {
+        "name":  "sculpt_stroke",
+        "arguments":  {
+                          "object":  "Head",
+                          "brush":  "draw",
+                          "invert":  true,
+                          "points":  [
+                                         [
+                                             0.0,
+                                             -0.21,
+                                             1.052
+                                         ],
+                                         [
+                                             0.0,
+                                             -0.21,
+                                             1.022
+                                         ]
+                                     ],
+                          "radius":  0.010,
+                          "strength":  0.40,
+                          "snap_to_surface":  true,
+                          "ray_origin":  [
+                                             0.0,
+                                             -1.5,
+                                             1.036
+                                         ],
+                          "dyntopo":  true,
+                          "dyntopo_detail":  0.0072,
+                          "symmetry_x":  false
+                      }
+    },
+    {
+        "name":  "sculpt_stroke",
+        "arguments":  {
+                          "object":  "Head",
+                          "brush":  "draw",
+                          "points":  [
+                                         [
+                                             0.0,
+                                             -0.21,
+                                             1.002
+                                         ],
+                                         [
+                                             0.012,
+                                             -0.21,
+                                             1.006
+                                         ],
+                                         [
+                                             0.038,
+                                             -0.19,
+                                             0.994
+                                         ]
+                                     ],
+                          "radius":  0.013,
+                          "strength":  0.65,
+                          "snap_to_surface":  true,
+                          "ray_origin":  [
+                                             0.0,
+                                             -1.5,
+                                             1.00
+                                         ],
+                          "dyntopo":  true,
+                          "dyntopo_detail":  0.0072,
+                          "symmetry_x":  true
+                      }
+    },
+    {
+        "name":  "sculpt_stroke",
+        "arguments":  {
+                          "object":  "Head",
+                          "brush":  "draw",
+                          "points":  [
+                                         [
+                                             0.0,
+                                             -0.21,
+                                             0.978
+                                         ],
+                                         [
+                                             0.018,
+                                             -0.20,
+                                             0.979
+                                         ],
+                                         [
+                                             0.036,
+                                             -0.19,
+                                             0.987
+                                         ]
+                                     ],
+                          "radius":  0.014,
+                          "strength":  0.60,
+                          "snap_to_surface":  true,
+                          "ray_origin":  [
+                                             0.0,
+                                             -1.5,
+                                             0.982
+                                         ],
+                          "dyntopo":  true,
+                          "dyntopo_detail":  0.0072,
+                          "symmetry_x":  true
+                      }
+    },
+    {
+        "name":  "sculpt_stroke",
+        "arguments":  {
+                          "object":  "Head",
+                          "brush":  "crease",
+                          "points":  [
+                                         [
+                                             0.0,
+                                             -0.21,
+                                             0.991
+                                         ],
+                                         [
+                                             0.022,
+                                             -0.20,
+                                             0.990
+                                         ],
+                                         [
+                                             0.044,
+                                             -0.18,
+                                             0.988
+                                         ]
+                                     ],
+                          "radius":  0.011,
+                          "strength":  0.85,
+                          "snap_to_surface":  true,
+                          "ray_origin":  [
+                                             0.0,
+                                             -1.5,
+                                             0.990
+                                         ],
+                          "dyntopo":  true,
+                          "dyntopo_detail":  0.0068,
+                          "symmetry_x":  true
+                      }
+    },
+    {
+        "name":  "sculpt_stroke",
+        "arguments":  {
+                          "object":  "Head",
+                          "brush":  "draw",
+                          "invert":  true,
+                          "points":  [
+                                         [
+                                             0.046,
+                                             -0.18,
+                                             0.988
+                                         ]
+                                     ],
+                          "radius":  0.013,
+                          "strength":  0.42,
+                          "snap_to_surface":  true,
+                          "ray_origin":  [
+                                             0.25,
+                                             -1.4,
+                                             0.988
+                                         ],
+                          "symmetry_x":  true
+                      }
+    },
+    {
+        "name":  "sculpt_stroke",
+        "arguments":  {
+                          "object":  "Head",
+                          "brush":  "smooth",
+                          "points":  [
+                                         [
+                                             0.0,
+                                             -0.21,
+                                             0.992
+                                         ],
+                                         [
+                                             0.026,
+                                             -0.20,
+                                             0.990
+                                         ],
+                                         [
+                                             0.042,
+                                             -0.18,
+                                             0.988
+                                         ]
+                                     ],
+                          "radius":  0.016,
+                          "strength":  0.36,
+                          "snap_to_surface":  true,
+                          "ray_origin":  [
+                                             0.0,
+                                             -1.5,
+                                             0.990
+                                         ],
+                          "symmetry_x":  true
+                      }
+    },
+    {
+        "name":  "sculpt_stroke",
+        "arguments":  {
+                          "object":  "Head",
+                          "brush":  "draw",
+                          "invert":  true,
+                          "points":  [
+                                         [
+                                             0.0,
+                                             -0.21,
+                                             0.946
+                                         ],
+                                         [
+                                             0.022,
+                                             -0.20,
+                                             0.948
+                                         ]
+                                     ],
+                          "radius":  0.018,
+                          "strength":  0.42,
+                          "snap_to_surface":  true,
+                          "ray_origin":  [
+                                             0.0,
+                                             -1.5,
+                                             0.946
+                                         ],
+                          "symmetry_x":  true
+                      }
+    },
+    {
+        "name":  "sculpt_stroke",
+        "arguments":  {
+                          "object":  "Head",
+                          "brush":  "draw",
+                          "invert":  true,
+                          "points":  [
+                                         [
+                                             0.21,
+                                             0.036,
+                                             1.132
+                                         ],
+                                         [
+                                             0.21,
+                                             0.038,
+                                             1.108
+                                         ]
+                                     ],
+                          "radius":  0.026,
+                          "strength":  0.70,
+                          "snap_to_surface":  true,
+                          "ray_origin":  [
+                                             1.4,
+                                             0.03,
+                                             1.125
+                                         ],
+                          "dyntopo":  true,
+                          "dyntopo_detail":  0.0072,
+                          "symmetry_x":  true
+                      }
+    },
+    {
+        "name":  "sculpt_stroke",
+        "arguments":  {
+                          "object":  "Head",
+                          "brush":  "draw",
+                          "points":  [
+                                         [
+                                             0.20,
+                                             0.012,
+                                             1.142
+                                         ],
+                                         [
+                                             0.21,
+                                             0.024,
+                                             1.182
+                                         ],
+                                         [
+                                             0.21,
+                                             0.064,
+                                             1.162
+                                         ],
+                                         [
+                                             0.21,
+                                             0.062,
+                                             1.095
+                                         ],
+                                         [
+                                             0.20,
+                                             0.035,
+                                             1.072
+                                         ]
+                                     ],
+                          "radius":  0.012,
+                          "strength":  0.50,
+                          "snap_to_surface":  true,
+                          "ray_origin":  [
+                                             1.4,
+                                             0.04,
+                                             1.13
+                                         ],
+                          "dyntopo":  true,
+                          "dyntopo_detail":  0.0072,
+                          "symmetry_x":  true
+                      }
+    },
+    {
+        "name":  "sculpt_stroke",
+        "arguments":  {
+                          "object":  "Head",
+                          "brush":  "crease",
+                          "points":  [
+                                         [
+                                             0.21,
+                                             0.026,
+                                             1.168
+                                         ],
+                                         [
+                                             0.21,
+                                             0.056,
+                                             1.150
+                                         ],
+                                         [
+                                             0.21,
+                                             0.050,
+                                             1.102
+                                         ]
+                                     ],
+                          "radius":  0.010,
+                          "strength":  0.48,
+                          "snap_to_surface":  true,
+                          "ray_origin":  [
+                                             1.4,
+                                             0.04,
+                                             1.13
+                                         ],
+                          "dyntopo":  true,
+                          "dyntopo_detail":  0.0072,
+                          "symmetry_x":  true
+                      }
+    },
+    {
+        "name":  "sculpt_stroke",
+        "arguments":  {
+                          "object":  "Head",
+                          "brush":  "smooth",
+                          "points":  [
+                                         [
+                                             0.21,
+                                             0.020,
+                                             1.165
+                                         ],
+                                         [
+                                             0.21,
+                                             0.055,
+                                             1.145
+                                         ],
+                                         [
+                                             0.21,
+                                             0.045,
+                                             1.095
+                                         ]
+                                     ],
+                          "radius":  0.020,
+                          "strength":  0.40,
+                          "snap_to_surface":  true,
+                          "ray_origin":  [
+                                             1.4,
+                                             0.04,
+                                             1.13
+                                         ],
+                          "symmetry_x":  true
+                      }
+    },
+    {
+        "name":  "sculpt_stroke",
+        "arguments":  {
+                          "object":  "Head",
+                          "brush":  "draw",
+                          "points":  [
+                                         [
+                                             0.090,
+                                             0.01,
+                                             0.93
+                                         ],
+                                         [
+                                             0.058,
+                                             -0.04,
+                                             0.76
+                                         ],
+                                         [
+                                             0.020,
+                                             -0.10,
+                                             0.64
+                                         ]
+                                     ],
+                          "radius":  0.034,
+                          "strength":  0.16,
+                          "snap_to_surface":  true,
+                          "ray_origin":  [
+                                             0.5,
+                                             -1.2,
+                                             0.76
+                                         ],
+                          "symmetry_x":  true
+                      }
+    },
+    {
+        "name":  "sculpt_stroke",
+        "arguments":  {
+                          "object":  "Head",
+                          "brush":  "smooth",
+                          "points":  [
+                                         [
+                                             0.085,
+                                             0.0,
+                                             0.90
+                                         ],
+                                         [
+                                             0.050,
+                                             -0.05,
+                                             0.74
+                                         ],
+                                         [
+                                             0.015,
+                                             -0.10,
+                                             0.64
+                                         ]
+                                     ],
+                          "radius":  0.042,
+                          "strength":  0.35,
+                          "snap_to_surface":  true,
+                          "ray_origin":  [
+                                             0.4,
+                                             -1.2,
+                                             0.75
+                                         ],
+                          "symmetry_x":  true
+                      }
+    },
+    {
+        "name":  "add_primitive",
+        "arguments":  {
+                          "type":  "uv_sphere",
+                          "name":  "LeftEye",
+                          "segments":  24,
+                          "rings":  16,
+                          "radius":  0.025,
+                          "location":  [
+                                           -0.068,
+                                           -0.162,
+                                           1.185
+                                       ]
+                      }
+    },
+    {
+        "name":  "add_primitive",
+        "arguments":  {
+                          "type":  "uv_sphere",
+                          "name":  "RightEye",
+                          "segments":  24,
+                          "rings":  16,
+                          "radius":  0.025,
+                          "location":  [
+                                           0.068,
+                                           -0.162,
+                                           1.185
+                                       ]
+                      }
+    },
+    {
+        "name":  "add_curve_mesh",
+        "arguments":  {
+                          "name":  "UpperEyelid_R",
+                          "points":  [
+                                         [
+                                             0.036,
+                                             -0.174,
+                                             1.179
+                                         ],
+                                         [
+                                             0.051,
+                                             -0.186,
+                                             1.192
+                                         ],
+                                         [
+                                             0.070,
+                                             -0.188,
+                                             1.194
+                                         ],
+                                         [
+                                             0.089,
+                                             -0.181,
+                                             1.190
+                                         ],
+                                         [
+                                             0.100,
+                                             -0.166,
+                                             1.182
+                                         ]
+                                     ],
+                          "radii":  [
+                                        0.003,
+                                        0.007,
+                                        0.008,
+                                        0.006,
+                                        0.003
+                                    ],
+                          "aspect_y":  0.55,
+                          "steps_per_segment":  5,
+                          "ring_segments":  10,
+                          "smooth":  true
+                      }
+    },
+    {
+        "name":  "add_curve_mesh",
+        "arguments":  {
+                          "name":  "UpperEyelid_L",
+                          "points":  [
+                                         [
+                                             -0.036,
+                                             -0.174,
+                                             1.179
+                                         ],
+                                         [
+                                             -0.051,
+                                             -0.186,
+                                             1.192
+                                         ],
+                                         [
+                                             -0.070,
+                                             -0.188,
+                                             1.194
+                                         ],
+                                         [
+                                             -0.089,
+                                             -0.181,
+                                             1.190
+                                         ],
+                                         [
+                                             -0.100,
+                                             -0.166,
+                                             1.182
+                                         ]
+                                     ],
+                          "radii":  [
+                                        0.003,
+                                        0.007,
+                                        0.008,
+                                        0.006,
+                                        0.003
+                                    ],
+                          "aspect_y":  0.55,
+                          "steps_per_segment":  5,
+                          "ring_segments":  10,
+                          "smooth":  true
+                      }
+    },
+    {
+        "name":  "add_curve_mesh",
+        "arguments":  {
+                          "name":  "LowerEyelid_R",
+                          "points":  [
+                                         [
+                                             0.036,
+                                             -0.174,
+                                             1.178
+                                         ],
+                                         [
+                                             0.053,
+                                             -0.184,
+                                             1.172
+                                         ],
+                                         [
+                                             0.070,
+                                             -0.185,
+                                             1.172
+                                         ],
+                                         [
+                                             0.089,
+                                             -0.178,
+                                             1.175
+                                         ],
+                                         [
+                                             0.100,
+                                             -0.166,
+                                             1.181
+                                         ]
+                                     ],
+                          "radii":  [
+                                        0.003,
+                                        0.005,
+                                        0.005,
+                                        0.004,
+                                        0.003
+                                    ],
+                          "aspect_y":  0.55,
+                          "steps_per_segment":  5,
+                          "ring_segments":  10,
+                          "smooth":  true
+                      }
+    },
+    {
+        "name":  "add_curve_mesh",
+        "arguments":  {
+                          "name":  "LowerEyelid_L",
+                          "points":  [
+                                         [
+                                             -0.036,
+                                             -0.174,
+                                             1.178
+                                         ],
+                                         [
+                                             -0.053,
+                                             -0.184,
+                                             1.172
+                                         ],
+                                         [
+                                             -0.070,
+                                             -0.185,
+                                             1.172
+                                         ],
+                                         [
+                                             -0.089,
+                                             -0.178,
+                                             1.175
+                                         ],
+                                         [
+                                             -0.100,
+                                             -0.166,
+                                             1.181
+                                         ]
+                                     ],
+                          "radii":  [
+                                        0.003,
+                                        0.005,
+                                        0.005,
+                                        0.004,
+                                        0.003
+                                    ],
+                          "aspect_y":  0.55,
+                          "steps_per_segment":  5,
+                          "ring_segments":  10,
+                          "smooth":  true
+                      }
+    },
+    {
+        "name":  "select_elements",
+        "arguments":  {
+                          "object":  "Head",
+                          "select_mode":  "vertex",
+                          "query":  "box",
+                          "min":  [
+                                      -0.30,
+                                      -0.30,
+                                      0.40
+                                  ],
+                          "max":  [
+                                      0.30,
+                                      0.30,
+                                      0.66
+                                  ],
+                          "world_space":  true
+                      }
+    },
+    {
+        "name":  "transform_selection",
+        "arguments":  {
+                          "object":  "Head",
+                          "scale":  [
+                                        1.14,
+                                        1.08,
+                                        0.30
+                                    ],
+                          "translate":  [
+                                            0.0,
+                                            0.0,
+                                            0.04
+                                        ],
+                          "proportional":  {
+                                               "radius":  0.08,
+                                               "falloff":  "smooth"
+                                           }
+                      }
+    },
+    {
+        "name":  "select_elements",
+        "arguments":  {
+                          "object":  "Head",
+                          "select_mode":  "face",
+                          "query":  "all"
+                      }
+    },
+    {
+        "name":  "mesh_ops",
+        "arguments":  {
+                          "object":  "Head",
+                          "operation":  "recalculate_normals",
+                          "inside":  false
+                      }
+    },
+    {
+        "name":  "mesh_ops",
+        "arguments":  {
+                          "object":  "Head",
+                          "operation":  "shade_smooth",
+                          "smooth":  true
+                      }
+    },
+    {
+        "name":  "set_mode",
+        "arguments":  {
+                          "mode":  "object",
+                          "object":  "Head"
+                      }
+    },
+    {
+        "name":  "set_material",
+        "arguments":  {
+                          "material_name":  "SculptClay",
+                          "base_color":  [
+                                             0.64,
+                                             0.64,
+                                             0.65,
+                                             1.0
+                                         ],
+                          "metallic":  0.0,
+                          "roughness":  0.34,
+                          "assign_to_object":  "Head"
+                      }
+    },
+    {
+        "name":  "set_material",
+        "arguments":  {
+                          "material_name":  "SculptClay",
+                          "assign_to_object":  "LeftEye"
+                      }
+    },
+    {
+        "name":  "set_material",
+        "arguments":  {
+                          "material_name":  "SculptClay",
+                          "assign_to_object":  "RightEye"
+                      }
+    },
+    {
+        "name":  "set_material",
+        "arguments":  {
+                          "material_name":  "SculptClay",
+                          "assign_to_object":  "UpperEyelid_R"
+                      }
+    },
+    {
+        "name":  "set_material",
+        "arguments":  {
+                          "material_name":  "SculptClay",
+                          "assign_to_object":  "UpperEyelid_L"
+                      }
+    },
+    {
+        "name":  "set_material",
+        "arguments":  {
+                          "material_name":  "SculptClay",
+                          "assign_to_object":  "LowerEyelid_R"
+                      }
+    },
+    {
+        "name":  "set_material",
+        "arguments":  {
+                          "material_name":  "SculptClay",
+                          "assign_to_object":  "LowerEyelid_L"
+                      }
+    }
+]

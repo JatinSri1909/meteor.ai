@@ -100,7 +100,7 @@ fn handle_rpc(
                     "name": "ai-native-blender",
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "instructions": "AI-native lightweight Blender (Z-up right-handed coordinates). Workflow: add_primitive -> select_elements (by_normal, extreme, box, edge_loop, etc.) -> edit-mode ops (extrude_region, inset_faces, bevel, loop_cut, subdivide, bridge_edge_loops, transform_selection) -> add_modifier (mirror, subdivision_surface, solidify, array, boolean) -> set_material -> render_viewport (returns quad/perspective PNG image for visual verification!) -> export_model (.glb / .obj)."
+                "instructions": "Use tools/list for schemas and get_scene_info for scene state. Model with native primitives, edit operations, modifiers and sculpt brushes. For organic blockouts use voxel_remesh with blend_iterations. Render a single view and pass its camera settings and feature pixels to pick_surface, then use the returned world-space points with sculpt_stroke. Re-render after changes and export with export_model. See AGENTS.md and docs/native-modeling.md for examples."
             }
         })),
 
