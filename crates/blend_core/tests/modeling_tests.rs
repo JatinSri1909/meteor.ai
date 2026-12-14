@@ -742,3 +742,88 @@ fn test_voxel_remesh_dyntopo_ray_snap_mask_and_cavity_render() {
         assert!(mesh.verts.iter().flatten().all(|v| v.mask == 0.0));
     }
 }
+
+#[test]
+fn test_voxel_remesh_overlapping_union_snake_hook_and_dyntopo_collapse() {
+    // 1. Overlapping joined meshes -> voxel_remesh produces solid union without hollow pocket
+    let mut scene = Scene::new();
+    let a = scene.add_primitive(Some("Head"), &PrimitiveSpec::Cube { size: 1.2 }, [0.0, 0.0, 0.0], [0.0; 3], [1.0; 3]);
+    let b = scene.add_primitive(Some("Snout"), &PrimitiveSpec::Cube { size: 1.0 }, [0.5, 0.0, 0.0], [0.0; 3], [1.0; 3]);
+    scene.join_objects(&[b], &a).unwrap();
+    let ObjectData::Mesh { mesh: joined } = &mut scene.find_object_mut(&a).unwrap().data else {
+        panic!("expected mesh");
+    };
+    let (vc, fc) = voxel_remesh(joined, 0.14, 1).unwrap();
+    assert!(vc > 24 && fc > 24);
+    assert!(joined.validate().is_ok());
+    let st = joined.stats();
+    assert_eq!(st.boundary_edges, 0);
+    assert_eq!(st.non_manifold_edges, 0);
+    // Single outer shell: check no vertex sits inside the overlap interior (x in 0.1..0.4, |y|<0.2, |z|<0.2)
+    let interior_verts = joined
+        .verts
+        .iter()
+        .flatten()
+        .filter(|v| v.pos.x > 0.1 && v.pos.x < 0.4 && v.pos.y.abs() < 0.2 && v.pos.z.abs() < 0.2)
+        .count();
+    assert_eq!(interior_verts, 0, "Overlapping interior should be solid union, not hollow");
+
+    // 2. SnakeHook brush with Dyntopo pulls out geometry smoothly
+    let mut sphere = create_primitive(&PrimitiveSpec::UvSphere {
+        segments: 16,
+        rings: 12,
+        radius: 1.0,
+    });
+    let v_before = sphere.stats().vertices;
+    let min_y_before = sphere.aabb().min.y;
+    let hits = apply_sculpt_stroke(
+        &mut sphere,
+        &SculptStrokeParams {
+            brush: SculptBrush::SnakeHook,
+            points: vec![[0.0, -1.0, 0.0], [0.0, -1.7, 0.2]],
+            radius: 0.45,
+            strength: 1.0,
+            invert: false,
+            symmetry_x: false,
+            world_space: false,
+            snap_to_surface: false,
+            ray_origin: None,
+            dyntopo: true,
+            dyntopo_detail: 0.14,
+        },
+        &Mat4::IDENTITY,
+    )
+    .unwrap();
+    assert!(hits > 0);
+    assert!(sphere.stats().vertices > v_before);
+    assert!(sphere.aabb().min.y < min_y_before - 0.2);
+    assert!(sphere.validate().is_ok());
+
+    // 3. Dyntopo edge collapse on a dense sphere with large dyntopo_detail
+    let mut dense = create_primitive(&PrimitiveSpec::UvSphere {
+        segments: 24,
+        rings: 16,
+        radius: 1.0,
+    });
+    let dense_before = dense.stats().vertices;
+    apply_sculpt_stroke(
+        &mut dense,
+        &SculptStrokeParams {
+            brush: SculptBrush::Smooth,
+            points: vec![[0.0, -1.0, 0.0]],
+            radius: 0.6,
+            strength: 0.5,
+            invert: false,
+            symmetry_x: false,
+            world_space: false,
+            snap_to_surface: true,
+            ray_origin: None,
+            dyntopo: true,
+            dyntopo_detail: 0.55,
+        },
+        &Mat4::IDENTITY,
+    )
+    .unwrap();
+    assert!(dense.stats().vertices < dense_before);
+    assert!(dense.validate().is_ok());
+}

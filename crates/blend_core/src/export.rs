@@ -44,7 +44,7 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, String> {
             let img_offset = bin.len();
             bin.extend_from_slice(&png_bytes);
             let img_len = png_bytes.len();
-            while bin.len() % 4 != 0 {
+            while !bin.len().is_multiple_of(4) {
                 bin.push(0);
             }
             let bv_idx = buffer_views.len();
@@ -234,7 +234,7 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, String> {
         scene_nodes.push(node_idx);
     }
 
-    while bin.len() % 4 != 0 {
+    while !bin.len().is_multiple_of(4) {
         bin.push(0);
     }
 

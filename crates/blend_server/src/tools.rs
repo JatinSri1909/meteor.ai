@@ -1483,12 +1483,12 @@ pub fn mcp_tool_definitions() -> Value {
         }),
         json!({
             "name": "sculpt_stroke",
-            "description": "Blender Sculpt-Mode brush stroke along a 3D polyline with optional X-symmetry, surface-ray snapping, and Dyntopo dynamic subdivision. Brushes: draw, clay, crease, grab, inflate, flatten, pinch, smooth, mask.",
+            "description": "Blender Sculpt-Mode brush stroke along a 3D polyline with optional X-symmetry, surface-ray snapping, and Dyntopo dynamic subdivision. Brushes: draw, clay, crease, grab, snake_hook, inflate, flatten, pinch, smooth, mask.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "object": { "type": "string" },
-                    "brush": { "type": "string", "enum": ["draw", "clay", "crease", "grab", "inflate", "flatten", "pinch", "smooth", "mask"] },
+                    "brush": { "type": "string", "enum": ["draw", "clay", "crease", "grab", "snake_hook", "inflate", "flatten", "pinch", "smooth", "mask"] },
                     "points": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } },
                     "radius": { "type": "number" },
                     "strength": { "type": "number" },

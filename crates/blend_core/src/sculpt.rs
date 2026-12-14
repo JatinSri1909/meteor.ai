@@ -10,6 +10,7 @@ pub enum SculptBrush {
     Clay,
     Crease,
     Grab,
+    SnakeHook,
     Inflate,
     Flatten,
     Pinch,
@@ -132,6 +133,66 @@ pub fn apply_sculpt_stroke(
         return Ok(total_affected);
     }
 
+    if params.brush == SculptBrush::SnakeHook {
+        if local_pts.len() < 2 {
+            return Err("SnakeHook brush requires at least 2 points".into());
+        }
+        let dyntopo_detail = if params.dyntopo_detail > 1e-5 {
+            params.dyntopo_detail
+        } else {
+            (radius * 0.28).max(0.005)
+        };
+        let mut dyntopo_budget = 2000usize;
+        let step_len = (radius * 0.35).max(0.01);
+        let mut total_affected = 0usize;
+        let gain = params.strength.clamp(0.0, 2.0);
+
+        for seg in local_pts.windows(2) {
+            let a = seg[0];
+            let b = seg[1];
+            let dist = a.distance(b);
+            let n_steps = (dist / step_len).ceil().max(1.0) as usize;
+            for i in 0..n_steps {
+                let p0 = a.lerp(b, i as f32 / n_steps as f32);
+                let p1 = a.lerp(b, (i + 1) as f32 / n_steps as f32);
+                let delta = (p1 - p0) * gain;
+
+                if params.dyntopo && dyntopo_budget > 0 {
+                    let s1 = dyntopo_remesh_dab(
+                        bm,
+                        p0,
+                        radius,
+                        dyntopo_detail,
+                        dyntopo_budget.min(256),
+                        params.symmetry_x,
+                    );
+                    dyntopo_budget = dyntopo_budget.saturating_sub(s1);
+                    if params.symmetry_x && p0.x.abs() > 1e-4 && dyntopo_budget > 0 {
+                        let mp0 = Vec3::new(-p0.x, p0.y, p0.z);
+                        let s2 = dyntopo_remesh_dab(
+                            bm,
+                            mp0,
+                            radius,
+                            dyntopo_detail,
+                            dyntopo_budget.min(256),
+                            true,
+                        );
+                        dyntopo_budget = dyntopo_budget.saturating_sub(s2);
+                    }
+                }
+
+                total_affected += apply_grab_dab(bm, p0, delta, radius, params.symmetry_x);
+                if params.symmetry_x && p0.x.abs() > 1e-4 {
+                    let mp0 = Vec3::new(-p0.x, p0.y, p0.z);
+                    let m_delta = Vec3::new(-delta.x, delta.y, delta.z);
+                    total_affected += apply_grab_dab(bm, mp0, m_delta, radius, true);
+                }
+            }
+        }
+        bm.recompute_normals();
+        return Ok(total_affected);
+    }
+
     // Resample polyline into smooth dabs
     let step = (radius * 0.25).max(0.005);
     let mut dabs = Vec::new();
@@ -188,15 +249,16 @@ pub fn apply_sculpt_stroke(
             };
 
             if params.dyntopo && params.brush != SculptBrush::Mask && dyntopo_budget > 0 {
-                let splits = dyntopo_subdivide_dab(
+                let ops = dyntopo_remesh_dab(
                     bm,
                     dab,
                     radius,
                     dyntopo_detail,
                     dyntopo_budget.min(256),
+                    params.symmetry_x,
                 );
-                if splits > 0 {
-                    dyntopo_budget = dyntopo_budget.saturating_sub(splits);
+                if ops > 0 {
+                    dyntopo_budget = dyntopo_budget.saturating_sub(ops);
                     bm.recompute_normals();
                 }
             }
@@ -305,7 +367,25 @@ fn ray_triangle_intersect(
     }
 }
 
-/// Subdivides long edges inside the dab radius and keeps incident faces triangulated.
+/// Subdivides long edges and collapses tiny edges inside the dab radius.
+fn dyntopo_remesh_dab(
+    bm: &mut BMesh,
+    dab: Vec3,
+    radius: f32,
+    detail: f32,
+    max_ops: usize,
+    symmetry_x: bool,
+) -> usize {
+    let splits = dyntopo_subdivide_dab(bm, dab, radius, detail, max_ops);
+    let rem = max_ops.saturating_sub(splits);
+    let collapses = if rem > 0 {
+        dyntopo_collapse_dab(bm, dab, radius, detail * 0.4, rem.min(64), symmetry_x)
+    } else {
+        0
+    };
+    splits + collapses
+}
+
 fn dyntopo_subdivide_dab(
     bm: &mut BMesh,
     dab: Vec3,
@@ -409,6 +489,158 @@ fn dyntopo_subdivide_dab(
     }
 
     splits
+}
+
+fn dyntopo_collapse_dab(
+    bm: &mut BMesh,
+    dab: Vec3,
+    radius: f32,
+    min_detail: f32,
+    max_collapses: usize,
+    symmetry_x: bool,
+) -> usize {
+    let r2 = radius * radius;
+    let min2 = min_detail * min_detail;
+    let mut collapses = 0usize;
+
+    while collapses < max_collapses {
+        let mut candidates: Vec<(EdgeId, f32)> = Vec::new();
+        for eid in bm.edge_ids() {
+            let Some(e) = bm.edge(eid) else { continue };
+            let (Some(v1), Some(v2)) = (bm.vert(e.v1), bm.vert(e.v2)) else {
+                continue;
+            };
+            if v1.mask >= 0.999 || v2.mask >= 0.999 {
+                continue;
+            }
+            if v1.pos.distance_sq(dab) > r2 && v2.pos.distance_sq(dab) > r2 {
+                continue;
+            }
+            let len2 = v1.pos.distance_sq(v2.pos);
+            if len2 < min2 {
+                candidates.push((eid, len2));
+            }
+        }
+        if candidates.is_empty() {
+            break;
+        }
+        candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
+
+        let mut collapsed_any = false;
+        for (eid, _) in candidates {
+            if collapses >= max_collapses {
+                break;
+            }
+            let Some(e) = bm.edge(eid).cloned() else { continue };
+            let (v1, v2) = (e.v1, e.v2);
+            let adj_faces = bm.edge_faces(eid);
+            if adj_faces.len() != 2 {
+                continue;
+            }
+            if adj_faces.iter().any(|&fid| bm.face_verts(fid).len() != 3) {
+                continue;
+            }
+
+            let (Some(bv1), Some(bv2)) = (bm.vert(v1), bm.vert(v2)) else {
+                continue;
+            };
+            let v1_seam = symmetry_x && bv1.pos.x.abs() < 1e-4;
+            let v2_seam = symmetry_x && bv2.pos.x.abs() < 1e-4;
+            if v1_seam != v2_seam {
+                continue;
+            }
+
+            let n1: HashSet<VertId> = bv1
+                .edges
+                .iter()
+                .filter_map(|&oe| bm.edge(oe).and_then(|x| x.other_vert(v1)))
+                .collect();
+            let n2: HashSet<VertId> = bv2
+                .edges
+                .iter()
+                .filter_map(|&oe| bm.edge(oe).and_then(|x| x.other_vert(v2)))
+                .collect();
+            if n1.intersection(&n2).count() != 2 {
+                continue;
+            }
+
+            let v2_faces = bm.vert_faces(v2);
+            if v2_faces.iter().any(|&fid| bm.face_verts(fid).len() != 3) {
+                continue;
+            }
+
+            let mut mid_pos = bv1.pos.lerp(bv2.pos, 0.5);
+            if v1_seam && v2_seam {
+                mid_pos.x = 0.0;
+            }
+            let mid_mask = 0.5 * (bv1.mask + bv2.mask);
+
+            let mut flips = false;
+            for &fid in bm.vert_faces(v1).iter().chain(v2_faces.iter()) {
+                if adj_faces.contains(&fid) {
+                    continue;
+                }
+                let fverts = bm.face_verts(fid);
+                if fverts.len() != 3 {
+                    flips = true;
+                    break;
+                }
+                let orig_n = bm.face(fid).map(|f| f.normal).unwrap_or(Vec3::Z);
+                let p: Vec<Vec3> = fverts
+                    .iter()
+                    .map(|&vid| {
+                        if vid == v1 || vid == v2 {
+                            mid_pos
+                        } else {
+                            bm.vert(vid).unwrap().pos
+                        }
+                    })
+                    .collect();
+                let new_n = (p[1] - p[0]).cross(p[2] - p[0]);
+                if new_n.length_sq() < 1e-12 || new_n.dot(orig_n) <= 0.0 {
+                    flips = true;
+                    break;
+                }
+            }
+            if flips {
+                continue;
+            }
+
+            let mut restitch = Vec::new();
+            for fid in v2_faces {
+                if adj_faces.contains(&fid) {
+                    continue;
+                }
+                let Some(f) = bm.face(fid).cloned() else { continue };
+                let fverts = bm.face_verts(fid);
+                let fuvs = bm.face_uvs(fid);
+                let new_verts: Vec<VertId> = fverts
+                    .into_iter()
+                    .map(|vid| if vid == v2 { v1 } else { vid })
+                    .collect();
+                restitch.push((new_verts, fuvs, f.material_index, f.smooth, f.face_group));
+            }
+
+            if let Some(m1) = bm.vert_mut(v1) {
+                m1.pos = mid_pos;
+                m1.mask = mid_mask;
+            }
+            bm.remove_vert(v2);
+            for (nverts, nuvs, mat_idx, smooth, fg) in restitch {
+                if let Ok(nfid) = bm.add_face_with_uvs(&nverts, &nuvs, mat_idx, smooth) {
+                    if let Some(nf) = bm.face_mut(nfid) {
+                        nf.face_group = fg;
+                    }
+                }
+            }
+            collapses += 1;
+            collapsed_any = true;
+        }
+        if !collapsed_any {
+            break;
+        }
+    }
+    collapses
 }
 
 fn apply_grab_dab(
@@ -582,7 +814,7 @@ fn apply_surface_dab(
                 bm.vert_mut(vid).unwrap().pos = np;
             }
         }
-        SculptBrush::Grab => {}
+        SculptBrush::Grab | SculptBrush::SnakeHook => {}
     }
 
     affected.len()
@@ -753,15 +985,19 @@ pub fn voxel_remesh(
                 let px = min.x + ix as f32 * vs;
                 let p = Vec3::new(px, py, pz);
 
-                // Inside/outside via +X ray parity
-                let mut hits = 0usize;
+                // Inside/outside via normal-signed +X ray winding (solid union on overlapping shells)
+                let mut winding = 0i32;
                 for &ti in bucket {
-                    let tri = &tris[ti].0;
+                    let (tri, tri_n) = &tris[ti];
                     if ray_triangle_intersect(p, ray_dir, tri[0], tri[1], tri[2]).is_some() {
-                        hits += 1;
+                        if tri_n.dot(ray_dir) >= 0.0 {
+                            winding += 1;
+                        } else {
+                            winding -= 1;
+                        }
                     }
                 }
-                let inside = (hits % 2) == 1;
+                let inside = winding > 0;
 
                 // Closest distance using coarse 3D neighborhood
                 let cx = (((px - min.x) / csize.x).floor() as isize).clamp(0, cdim as isize - 1) as usize;
@@ -1014,7 +1250,6 @@ pub fn shrinkwrap_to_mesh(
     offset: f32,
     only_selected: bool,
 ) -> Result<usize, String> {
-    // Collect world-space (in bm's local space) triangles of target
     let mut tris: Vec<([Vec3; 3], Vec3)> = Vec::new();
     for fid in target_bm.face_ids() {
         let f = target_bm.face(fid).unwrap();
@@ -1084,7 +1319,6 @@ pub fn symmetrize_x(bm: &mut BMesh, positive_to_negative: bool) -> usize {
     for (&vid, &p) in &positions {
         if (positive_to_negative && p.x < -1e-4) || (!positive_to_negative && p.x > 1e-4) {
             let target = Vec3::new(-p.x, p.y, p.z);
-            // Find closest opposite-side vertex
             if let Some((_, best_p)) = positions
                 .iter()
                 .filter(|(&ovid, &op)| {
