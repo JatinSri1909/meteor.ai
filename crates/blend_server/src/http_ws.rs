@@ -14,6 +14,8 @@ use std::thread;
 const EMBED_HTML: &str = include_str!("../../../web/index.html");
 const EMBED_CSS: &str = include_str!("../../../web/style.css");
 const EMBED_JS: &str = include_str!("../../../web/app.js");
+const EMBED_LOGO_DARK: &[u8] = include_bytes!("../../../web/meteor-logo-dark.png");
+const EMBED_LOGO_LIGHT: &[u8] = include_bytes!("../../../web/meteor-logo-light.png");
 
 pub fn start_http_ws_server(
     state: Arc<EngineState>,
@@ -40,6 +42,16 @@ fn load_web_asset(web_dir: &Option<PathBuf>, filename: &str, fallback: &str) -> 
         }
     }
     fallback.to_string()
+}
+
+fn load_web_bytes(web_dir: &Option<PathBuf>, filename: &str, fallback: &[u8]) -> Vec<u8> {
+    if let Some(dir) = web_dir {
+        let path = dir.join(filename);
+        if let Ok(bytes) = std::fs::read(path) {
+            return bytes;
+        }
+    }
+    fallback.to_vec()
 }
 
 fn handle_connection(
@@ -118,6 +130,14 @@ fn handle_connection(
                 "application/javascript; charset=utf-8",
                 js.as_bytes(),
             )
+        }
+        ("GET", "/meteor-logo-dark.png") => {
+            let png = load_web_bytes(&web_dir, "meteor-logo-dark.png", EMBED_LOGO_DARK);
+            write_http_response(&mut stream, "200 OK", "image/png", &png)
+        }
+        ("GET", "/meteor-logo-light.png") => {
+            let png = load_web_bytes(&web_dir, "meteor-logo-light.png", EMBED_LOGO_LIGHT);
+            write_http_response(&mut stream, "200 OK", "image/png", &png)
         }
         ("GET", "/api/scene") => {
             let snap = state.viewport_snapshot_json();

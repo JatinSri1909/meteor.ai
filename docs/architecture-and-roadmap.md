@@ -10,7 +10,7 @@ AI-Native Blender is a lightweight, standalone 3D modeling engine built in Rust 
 | --- | --- | --- |
 | **Core Geometry & Render Kernel** | `crates/blend_core/src/` | Pure Rust mesh data structures, operators, sculpting, modifiers, materials, software renderer, and exporters. |
 | **Server & Tool Runtime** | `crates/blend_server/src/` | Unified tool dispatcher (`tools.rs`), MCP JSON-RPC 2.0 stdio transport (`mcp.rs`), HTTP + RFC 6455 WebSocket server (`http_ws.rs`), and CLI entrypoint (`main.rs`). |
-| **Live Web Viewport** | `web/` | Browser-based Three.js viewport (`app.js`, `index.html`, `style.css`) with GPU `InstancedMesh` batching for linked instances, `EffectComposer` post-processing (perspective/orthographic SSAO, `UnrealBloomPass`, pixelation), HDR `PMREMGenerator` IBL, selectable camera snapping, Render & Post-FX panel, skeleton visualization, Shape Keys inspector, floating Animation Timeline scrubber/playback bar, scene outliner, history timeline, transform/material/modifier inspectors, quad snapshot modal, and AI command console. |
+| **Live Web Viewport** | `web/` | Browser-based Three.js viewport (`app.js`, `index.html`, `style.css`) with `Object` / `Edit` / `Sculpt` modes, `TransformControls` Move/Rotate/Scale gizmos, direct raycast click & box marquee picking, mouse-driven `sculpt_stroke` brush bar, GPU `InstancedMesh` batching, `EffectComposer` post-processing (perspective/orthographic SSAO, `UnrealBloomPass`, pixelation), HDR `PMREMGenerator` IBL, selectable camera snapping, Render & Post-FX panel, skeleton visualization, Shape Keys inspector, floating Animation Timeline bar, scene outliner, history timeline, transform/material/modifier inspectors, quad snapshot modal, and full `/api/tools` schema-driven AI command console. |
 | **Examples & Guides** | `examples/`, `docs/` | Declarative JSON tool-call modeling recipes and technical guides (`docs/native-modeling.md`). |
 
 ### Core Modules (`crates/blend_core/src/`)
@@ -76,10 +76,52 @@ AI-Native Blender is a lightweight, standalone 3D modeling engine built in Rust 
 - `animation_ops` (`set_frame`, `set_range`, `insert_keyframe`, `delete_keyframe`, `list_tracks`, `clear_tracks`) drives `Constant`, `Linear`, and `Bezier` tracks across object TRS, bone TRS, and shape key values, paired with a floating Animation Timeline scrubber/playback bar in the web UI.
 - GLB export writes `skins[]` (with relative mesh-to-armature `inverseBindMatrices` and `JOINTS_0`/`WEIGHTS_0`), morph `targets[]`/`weights`, and `animations[]` sampling evaluated rig poses (with adaptive subdivision across constrained bone spans, mixed `Constant`+`Linear` hold samples, morph `STEP`/`LINEAR` interpolation, and shared time origins for negative keyframes).
 
+### Interactive Web Viewport (`web/`)
+
+- **Modes & Direct Canvas Manipulation:** `Object`, `Edit`, and `Sculpt` mode tabs with `TransformControls` 3D Move/Rotate/Scale gizmos (`G`/`R`/`S`) wired to `object_transform` and `transform_selection`.
+- **Direct Picking & Box Select:** Raycast object picking in `Object` mode (`object_ops`), `Vert`/`Edge`/`Face` click picking (`closest_to`), and screen-space box marquee selection (`B` or `Shift+Drag` → `box` query) in `Edit` mode with live vertex point overlays.
+- **Interactive Sculpting & Full Tool Parity:** Mouse-driven `sculpt_stroke` brush bar (`Draw`, `Clay`, `Crease`, `Grab`, `Snake Hook`, `Inflate`, `Flatten`, `Pinch`, `Smooth`, `Mask`, radius/strength/invert/SymX/Dyntopo, and `Remesh`), plus dynamic `/api/tools` schema-driven form generation in `AI Command` exposing every registered MCP tool.
+
 See the [agent guide](native-modeling.md) for usage and the [Lilac Square recipe](../examples/lilac_square/studio.json) for a complete camera and lighting setup.
 
-## 3. What is left to implement
+## 3. Roadmap Status
 
-### A. Interactive Web Viewport (`web/`)
-- **Interactive Sculpting & Direct Canvas Manipulation:** `web/index.html` currently toggles only `Object` and `Edit` modes (no `Sculpt` mode tab or mouse-driven brush strokes), lacks interactive 3D Move/Rotate/Scale gizmos, and lacks direct viewport click/box picking for vertices, edges, and faces.
-- **Full Tool Panel Parity:** The Web UI's `AI Command` dropdown exposes 19 operators directly (`add_primitive`, `extrude_region`, `inset_faces`, `bevel`, `loop_cut`, `subdivide`, `select_elements`, `set_material`, `add_light`, `add_camera`, `set_active_camera`, `set_environment`, `set_render_settings`, `add_armature`, `edit_armature`, `pose_bone`, `skin_mesh`, `shape_key_ops`, `animation_ops`), requiring `Custom JSON…` for `sculpt_stroke`, `voxel_remesh`, `sculpt_mask`, `add_curve_mesh`, `shrinkwrap`, `bridge_edge_loops`, `knife_cut`, `bisect_mesh`, and other advanced modeling/UV tools.
+All core architecture and workflow items (`Editing and geometry`, `Sculpting & Retopology`, `Materials, lighting and rendering`, `Rigging, Skinning & Animation`, and `Interactive Web Viewport`) are implemented.
+
+## 4. Next-Tier Roadmap & Future Capabilities
+
+### A. Global Illumination & Path Tracing
+- **BVH-Accelerated Multi-Bounce Path Tracing:** Upgrade the CPU software rasterizer into a hybrid or full path-traced backend with a Bounding Volume Hierarchy (BVH) acceleration structure, supporting multi-bounce diffuse and glossy indirect illumination (color bleeding, soft bounce fill, and true object-to-object reflections).
+- **Physically Based Transmission & Subsurface Scattering:** Replace screen-space/single-hit approximations with ray-traced Fresnel refraction, Beer–Lambert volumetric absorption for tinted glass/liquids, and random-walk subsurface scattering for skin, wax, and foliage.
+- **MIS & Importance Sampling:** Combine Next Event Estimation (NEE) and Multiple Importance Sampling (MIS) across `HdrEnvironment` domes, rectangular area emitters, point lights, and directional sun lights to converge complex studio and outdoor scenes cleanly.
+
+### B. Denoising & Headless GPU Acceleration
+- **Albedo & Normal-Guided Denoising:** Integrate a feature-guided denoiser (such as OpenImageDenoise or an edge-avoiding À-Trous wavelet filter) driven by auxiliary albedo and shading-normal buffers so low-sample path-traced renders (`4`–`32` spp) become noise-free.
+- **Headless `wgpu` Compute Backend:** Add an optional GPU compute/ray-query backend via `wgpu` (Vulkan, DX12, Metal) for headless CI, MCP tool calls, and `blend_server exec --fast` batch runs without requiring an open desktop window.
+- **Fast Agent Iteration Loop:** Cut high-resolution (`1080p`+) render times from seconds to sub-second turnaround while keeping deterministic CPU fallback for environments without GPU drivers.
+
+### C. Full PBR Texture Slots, Shader Nodes & Camera Optics
+- **Complete PBR Texture Mapping:** Extend `load_texture` beyond `color`, `normal`, and `bump` slots to support `roughness`, `metallic`, `emissive`, and `ao` (ambient occlusion) image maps with UV tiling/offset controls.
+- **Lightweight Shader Node & Color-Ramp Graph:** Introduce a composable material node graph (Mix, ColorRamp, Fresnel, Noise/Voronoi coordinate mapping, Math/Vector ops) for procedural wear, edge masks, and layered shaders without hardcoding material variants.
+- **Physical Camera Optics & Volumetrics:** Add thin-lens Depth of Field (aperture/f-stop and focus distance on `ObjectData::Camera`), temporal motion blur across `animation_ops` keyframes, and heterogeneous/homogeneous volumetric fog and god-rays.
+
+### D. Agent-Native Diagnostic & Sequence Rendering
+- **Multi-Pass AOV Output:** Allow `render_viewport` and `set_render_settings` to emit machine-readable Arbitrary Output Variables (`depth`, `normal`, `albedo`, `object_id`, `roughness`, `uv`) alongside the `beauty` pass so AI agents can programmatically verify silhouettes, scale, grounding, and material separation.
+- **Batch Sequence & Turntable Rendering:** Add first-class sequence rendering across `animation_ops` frame ranges, automated multi-angle camera turntables, and direct frame-sheet / GIF / MP4 export for visual review without external post-processing scripts.
+
+### E. Node-Based Procedural Geometry
+- **Procedural Geometry Graphs:** Introduce a Geometry Nodes-style directed acyclic graph beyond the fixed `Modifier` stack, enabling reusable parametric generators (stairs, foliage, architectural trims, procedural terrain) driven by exposed scalar/vector parameters.
+- **Attribute & Instancing Fields:** Support per-vertex/per-face attribute propagation, curve-to-mesh sweeps, and field-driven `scatter_objects` / `add_instance` distributions (slope, curvature, proximity, and noise masks).
+
+### F. Physics & Particle Simulation
+- **Rigid-Body & Collision Baking:** Add rigid-body dynamics (gravity, friction, restitution, convex/mesh colliders) that bake directly into `animation_ops` keyframe tracks for deterministic playback and `.glb` export.
+- **Deformable Cloth, Soft-Body & Fluid:** Support pinned cloth meshes, soft-body volume preservation, and basic smoke/liquid simulation caches for organic draping, capes, flags, and environmental effects.
+- **Hair & Particle Systems:** Add strand/card hair grooming and particle emitters (sparks, dust, debris, rain) with instanced geometry rendering.
+
+### G. Native `.blend` I/O & 3D Texture Painting
+- **Direct `.blend` Read/Write Interop:** Support importing and exporting native Blender `.blend` scenes (meshes, materials, lights, cameras, armatures, and keyframe animations) alongside `.glb`, `.obj`, `.ply`, `.stl`, and `.json`.
+- **3D Viewport Texture Painting:** Add brush-based albedo, roughness, metallic, and mask painting directly onto UV-unwrapped meshes via MCP tools and interactive canvas strokes in the web viewport.
+
+### H. Live Browser & Viewport QA
+- **End-to-End WebGL Verification:** Add automated headless-browser (Playwright/WebGL) test suites that render and inspect live Three.js viewport output against the CPU renderer.
+- **Interactive Tool Parity Checks:** Continuously verify interactive `Sculpt` strokes (`sculpt_stroke`), `TransformControls` gizmos (`object_transform`, `transform_selection`), `Edit`-mode click/box picking (`closest_to`, `box`), camera switching, and animation timeline scrubbing in a real browser environment.

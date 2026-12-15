@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { SSAOPass } from 'three/addons/postprocessing/SSAOPass.js';
@@ -10,9 +11,12 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 THREE.Object3D.DEFAULT_UP.set(0, 0, 1);
 
 const host = document.getElementById('viewport-canvas-host');
+const theme = getComputedStyle(document.documentElement);
+const colorToken = (name) => theme.getPropertyValue(name).trim();
+const stageColor = new THREE.Color(colorToken('--canvas'));
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x0f1013);
-scene.fog = new THREE.Fog(0x0f1013, 22, 65);
+scene.background = stageColor;
+scene.fog = new THREE.Fog(stageColor, 22, 65);
 
 const initAspect = host.clientWidth / Math.max(host.clientHeight, 1);
 const perspCamera = new THREE.PerspectiveCamera(45, initAspect, 0.05, 500);
@@ -28,10 +32,11 @@ let activeOrthoHeight = null;
 
 const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-renderer.setSize(host.clientWidth, host.clientHeight);
+renderer.setSize(host.clientWidth, host.clientHeight, false);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.08;
 renderer.shadowMap.enabled = true;
+renderer.shadowMap.autoUpdate = false;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 host.appendChild(renderer.domElement);
 
@@ -39,6 +44,22 @@ const controls = new OrbitControls(activeCamera, renderer.domElement);
 controls.enableDamping = true;
 controls.dampingFactor = 0.07;
 controls.target.set(0, 0, 0.5);
+
+const gizmoTarget = new THREE.Object3D();
+scene.add(gizmoTarget);
+const transformControls = new TransformControls(activeCamera, renderer.domElement);
+transformControls.setSize(0.75);
+const gizmoHelper = typeof transformControls.getHelper === 'function' ? transformControls.getHelper() : transformControls;
+scene.add(gizmoHelper);
+let gizmoMode = 'translate';
+let gizmoDragging = false;
+let gizmoStartPos = new THREE.Vector3();
+let editSelectionCenter = null;
+
+let interactionMode = 'object'; // 'object' | 'edit' | 'sculpt'
+let editSelectMode = 'vertex';  // 'vertex' | 'edge' | 'face'
+let boxSelectMode = false;
+const raycaster = new THREE.Raycaster();
 
 const initW = Math.max(host.clientWidth, 1);
 const initH = Math.max(host.clientHeight, 1);
@@ -99,8 +120,10 @@ function updateCameraProjection(aspect) {
 }
 
 function setActiveViewportCamera(cam) {
+  cameraFlight = null;
   activeCamera = cam;
   controls.object = cam;
+  transformControls.camera = cam;
   renderPass.camera = cam;
   syncSsaoCameraUniforms(cam);
 }
@@ -131,7 +154,7 @@ const fxState = {
 };
 
 // Subtle XY Grid + RGB Axes
-const grid = new THREE.GridHelper(24, 24, 0x2a2d36, 0x1b1d23);
+const grid = new THREE.GridHelper(24, 24, colorToken('--muted'), colorToken('--rule'));
 grid.rotation.x = Math.PI / 2;
 scene.add(grid);
 
@@ -149,7 +172,7 @@ const cursorRing = new THREE.Mesh(
 scene.add(cursorRing);
 
 let latestState = null;
-let currentShading = 'solid_wireframe';
+let currentShading = 'solid';
 let sceneFilterText = '';
 
 // ============================================================================
@@ -157,6 +180,12 @@ let sceneFilterText = '';
 // ============================================================================
 const gizmoCanvas = document.getElementById('axis-gizmo');
 const gctx = gizmoCanvas.getContext('2d');
+const gizmoAxes = [
+  { label: 'X', vec: new THREE.Vector3(1, 0, 0), color: colorToken('--signal') },
+  { label: 'Y', vec: new THREE.Vector3(0, 1, 0), color: colorToken('--axis-y') },
+  { label: 'Z', vec: new THREE.Vector3(0, 0, 1), color: colorToken('--axis-z') },
+];
+const gizmoEdgeColor = colorToken('--rule');
 
 function drawAxisGizmo() {
   const w = gizmoCanvas.width;
@@ -167,11 +196,6 @@ function drawAxisGizmo() {
 
   // View rotation matrix from camera quaternion (world -> camera)
   const invQuat = activeCamera.quaternion.clone().invert();
-  const axesDefs = [
-    { label: 'X', vec: new THREE.Vector3(1, 0, 0), color: '#ff5a5f' },
-    { label: 'Y', vec: new THREE.Vector3(0, 1, 0), color: '#34c759' },
-    { label: 'Z', vec: new THREE.Vector3(0, 0, 1), color: '#4da3ff' },
-  ];
 
   // Draw isometric subtle cube outline
   const r = 13;
@@ -189,7 +213,7 @@ function drawAxisGizmo() {
     [0, 2], [1, 3], [4, 6], [5, 7],
     [0, 4], [1, 5], [2, 6], [3, 7],
   ];
-  gctx.strokeStyle = 'rgba(160, 166, 180, 0.35)';
+  gctx.strokeStyle = gizmoEdgeColor;
   gctx.lineWidth = 1;
   gctx.beginPath();
   for (const [a, b] of edges) {
@@ -198,7 +222,7 @@ function drawAxisGizmo() {
   }
   gctx.stroke();
 
-  const projected = axesDefs.map((ax) => {
+  const projected = gizmoAxes.map((ax) => {
     const v = ax.vec.clone().applyQuaternion(invQuat);
     return { ...ax, px: cx + v.x * 26, py: cy - v.y * 26, pz: v.z };
   });
@@ -222,41 +246,78 @@ function drawAxisGizmo() {
   }
 }
 
-function animate() {
-  requestAnimationFrame(animate);
+const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+let viewportFrame = 0;
+let cameraFlight = null;
+
+function requestViewportRender() {
+  if (!viewportFrame) viewportFrame = requestAnimationFrame(drawViewport);
+}
+
+function drawViewport(now) {
+  viewportFrame = 0;
+  if (cameraFlight) {
+    const flight = cameraFlight;
+    const progress = reducedMotion.matches ? 1 : THREE.MathUtils.clamp((now - flight.start) / 240, 0, 1);
+    const eased = 1 - (1 - progress) ** 3;
+    activeCamera.position.lerpVectors(flight.fromPosition, flight.toPosition, eased);
+    controls.target.lerpVectors(flight.fromTarget, flight.toTarget, eased);
+    if (activeCamera.isOrthographicCamera) {
+      activeOrthoHeight = THREE.MathUtils.lerp(flight.fromHeight, flight.toHeight, eased);
+      orthoCamera.zoom = THREE.MathUtils.lerp(flight.fromZoom, 1, eased);
+      updateCameraProjection(host.clientWidth / Math.max(host.clientHeight, 1));
+    }
+    if (progress === 1) cameraFlight = null;
+    else requestViewportRender();
+  }
   controls.update();
-  renderer.toneMappingExposure = fxState.exposure;
-  composer.render();
+  if (ssaoPass.enabled) syncSsaoCameraUniforms(activeCamera);
+  if (ssaoPass.enabled || bloomPass.enabled) composer.render();
+  else renderer.render(scene, activeCamera);
   drawAxisGizmo();
 }
-animate();
+
+controls.addEventListener('change', requestViewportRender);
+controls.addEventListener('start', () => { cameraFlight = null; });
+transformControls.addEventListener('change', requestViewportRender);
+requestViewportRender();
+
+let viewportBufferSize = '';
+let viewportResizeTimer = 0;
+let currentPixelSize = -1;
+
+function resizeViewportBuffers() {
+  const pixelated = currentPixelSize > 1;
+  const scale = pixelated ? currentPixelSize : 1;
+  const width = Math.max(1, Math.floor(host.clientWidth / scale));
+  const height = Math.max(1, Math.floor(host.clientHeight / scale));
+  const dpr = pixelated ? 1 : Math.min(window.devicePixelRatio || 1, 2);
+  const key = `${width}:${height}:${dpr}`;
+  if (key !== viewportBufferSize) {
+    viewportBufferSize = key;
+    if (renderer.getPixelRatio() !== dpr) {
+      renderer.setPixelRatio(dpr);
+      composer.setPixelRatio(dpr);
+    }
+    renderer.setSize(width, height, false);
+    composer.setSize(width, height);
+  }
+  requestViewportRender();
+}
 
 function applyPostFxPreview() {
-  const w = Math.max(host.clientWidth, 1);
-  const h = Math.max(host.clientHeight, 1);
   renderer.toneMappingExposure = fxState.exposure;
-  renderer.shadowMap.enabled = Boolean(fxState.shadows);
-  renderer.domElement.style.filter = '';
-  const px = Math.max(0, Math.round(fxState.pixel_size || 0));
-  if (px > 1) {
-    const rw = Math.max(32, Math.floor(w / px));
-    const rh = Math.max(32, Math.floor(h / px));
-    renderer.setPixelRatio(1);
-    renderer.setSize(rw, rh, false);
-    composer.setPixelRatio(1);
-    composer.setSize(rw, rh);
-    renderer.domElement.style.width = '100%';
-    renderer.domElement.style.height = '100%';
-    renderer.domElement.style.imageRendering = 'pixelated';
-  } else {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    renderer.setPixelRatio(dpr);
-    renderer.setSize(w, h);
-    composer.setPixelRatio(dpr);
-    composer.setSize(w, h);
-    renderer.domElement.style.imageRendering = 'auto';
+  const shadows = Boolean(fxState.shadows);
+  if (renderer.shadowMap.enabled !== shadows) {
+    renderer.shadowMap.enabled = shadows;
+    renderer.shadowMap.needsUpdate = shadows;
   }
-  syncSsaoCameraUniforms(activeCamera);
+  const px = Math.max(0, Math.round(fxState.pixel_size || 0));
+  if (px !== currentPixelSize) {
+    currentPixelSize = px;
+    renderer.domElement.style.imageRendering = px > 1 ? 'pixelated' : 'auto';
+    resizeViewportBuffers();
+  }
   const aoVal = Math.max(0, fxState.ao || 0);
   ssaoPass.enabled = aoVal > 0.01;
   ssaoPass.kernelRadius = 0.16 + aoVal * 0.36;
@@ -267,21 +328,68 @@ function applyPostFxPreview() {
   bloomPass.strength = bloomVal * 0.65;
   bloomPass.radius = 0.45;
   bloomPass.threshold = 0.78;
+  requestViewportRender();
 }
 
-window.addEventListener('resize', () => {
-  const aspect = host.clientWidth / Math.max(host.clientHeight, 1);
-  updateCameraProjection(aspect);
-  applyPostFxPreview();
-});
+function onViewportResize() {
+  // Stretch the last frame during the panel transition. Reallocate the render
+  // targets and update the projection once the new viewport size settles.
+  clearTimeout(viewportResizeTimer);
+  viewportResizeTimer = setTimeout(() => {
+    updateCameraProjection(host.clientWidth / Math.max(host.clientHeight, 1));
+    resizeViewportBuffers();
+  }, 75);
+}
+
+const viewportResize = new ResizeObserver(onViewportResize);
+viewportResize.observe(host);
+window.addEventListener('resize', onViewportResize);
+applyPostFxPreview();
+
+const toolFeedback = document.getElementById('tool-feedback');
+let feedbackSequence = 0;
+let feedbackTimer = 0;
+
+function showToolFeedback(state, message) {
+  clearTimeout(feedbackTimer);
+  toolFeedback.dataset.state = state;
+  toolFeedback.title = message;
+  const text = document.createElement('span');
+  text.textContent = message;
+  toolFeedback.replaceChildren(text);
+  if (state !== 'busy') {
+    feedbackTimer = setTimeout(() => {
+      toolFeedback.replaceChildren();
+      toolFeedback.removeAttribute('title');
+    }, state === 'error' ? 7500 : 3000);
+  }
+}
 
 async function callTool(name, args = {}) {
-  const res = await fetch('/api/tool', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name, arguments: args }),
-  });
-  return res.json();
+  const isPlaybackFrame = name === 'animation_ops' && args.operation === 'set_frame';
+  const sequence = isPlaybackFrame ? null : ++feedbackSequence;
+  if (sequence !== null) {
+    showToolFeedback('busy', `Running ${name.replaceAll('_', ' ')}?`);
+  }
+  let result;
+  try {
+    const response = await fetch('/api/tool', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, arguments: args }),
+    });
+    result = await response.json();
+  } catch {
+    result = { ok: false, error: 'Could not reach Meteor. Check the connection and try again.' };
+  }
+  if (sequence !== null && sequence === feedbackSequence) {
+    showToolFeedback(result.ok ? 'success' : 'error', result.ok
+      ? result.text || 'Done'
+      : result.error || 'The tool could not finish.');
+  } else if (isPlaybackFrame && !result.ok && toolFeedback.dataset.state !== 'busy') {
+    showToolFeedback('error', result.error || 'Could not change the frame.');
+  }
+  return result;
 }
 
 function hash2D(ix, iy, seed) {
@@ -528,6 +636,7 @@ function buildSurfaceGeoAndMat(obj, rm) {
 }
 
 function rebuildThreeScene(payload) {
+  const hadGeometry = sceneGroup.children.length > 0;
   latestState = payload;
   disposeGroup(sceneGroup);
   cursorRing.position.set(...payload.cursor_location);
@@ -616,7 +725,25 @@ function rebuildThreeScene(payload) {
       const mesh = new THREE.Mesh(geo, mat);
       mesh.castShadow = true;
       mesh.receiveShadow = true;
+      mesh.userData.objectName = obj.name;
       objRoot.add(mesh);
+    }
+
+    if (obj.is_edit_target && payload.mode === 'edit' && rm.vert_positions.length > 0) {
+      const vPos = [];
+      const vCol = [];
+      for (let vi = 0; vi < rm.vert_positions.length; vi++) {
+        const vp = rm.vert_positions[vi];
+        vPos.push(vp[0], vp[1], vp[2]);
+        const sel = Boolean(rm.vert_selected && rm.vert_selected[vi]);
+        if (sel) vCol.push(1.0, 0.62, 0.04);
+        else vCol.push(0.42, 0.45, 0.52);
+      }
+      const ptsGeo = new THREE.BufferGeometry();
+      ptsGeo.setAttribute('position', new THREE.Float32BufferAttribute(vPos, 3));
+      ptsGeo.setAttribute('color', new THREE.Float32BufferAttribute(vCol, 3));
+      const ptsMat = new THREE.PointsMaterial({ size: 5.5, sizeAttenuation: false, vertexColors: true });
+      objRoot.add(new THREE.Points(ptsGeo, ptsMat));
     }
 
     if (currentShading !== 'solid' && rm.wire_edges.length > 0) {
@@ -654,18 +781,19 @@ function rebuildThreeScene(payload) {
     sceneGroup.add(instMesh);
   }
 
-  const isEdit = payload.mode === 'edit';
-  document.getElementById('mode-object').classList.toggle('active', !isEdit);
-  const btnEdit = document.getElementById('mode-edit');
-  btnEdit.classList.toggle('active', isEdit);
-  btnEdit.classList.toggle('edit-active', isEdit);
+  if (payload.mode === 'edit') {
+    interactionMode = 'edit';
+  } else if (interactionMode !== 'sculpt') {
+    interactionMode = 'object';
+  }
+  syncModeAndGizmoUI(payload);
 
-  const hudMode = document.getElementById('hud-mode');
-  hudMode.textContent = isEdit ? 'Edit' : 'Object';
-  hudMode.classList.toggle('is-edit', isEdit);
-
-  document.getElementById('hud-active').textContent = payload.active_object || 'No Selection';
-  document.getElementById('hud-stats').textContent = `${totalVerts.toLocaleString()} verts · ${totalTris.toLocaleString()} tris`;
+  document.getElementById('hud-active').textContent = payload.active_object || 'No selection';
+  document.getElementById('hud-stats').textContent = totalVerts.toLocaleString() + ' vertices / ' + totalTris.toLocaleString() + ' triangles';
+  document.getElementById('viewport-empty').hidden = payload.objects.length > 0;
+  const hasGeometry = sceneGroup.children.length > 0;
+  document.getElementById('btn-frame-scene').disabled = !hasGeometry;
+  if (hasGeometry && !hadGeometry) frameScene();
 
   syncSceneLightsAndEnv(payload);
   syncRenderPanel(payload);
@@ -776,6 +904,7 @@ function buildHdrEnvTexture(env) {
 }
 
 function syncSceneLightsAndEnv(payload) {
+  renderer.shadowMap.needsUpdate = true;
   while (sceneLightGroup.children.length > 0) {
     sceneLightGroup.remove(sceneLightGroup.children[0]);
   }
@@ -827,12 +956,10 @@ function syncSceneLightsAndEnv(payload) {
       cachedEnvKey = null;
     }
     scene.environment = null;
-    if (payload.render?.background && payload.render.background.length >= 2) {
-      const bg = payload.render.background[1];
-      const bgCol = new THREE.Color(bg[0], bg[1], bg[2]);
-      scene.background = bgCol;
-      scene.fog = new THREE.Fog(bgCol, 22, 65);
-    }
+    const rgb = payload.render?.background?.[1];
+    const bgCol = rgb ? new THREE.Color().fromArray(rgb) : stageColor;
+    scene.background = bgCol;
+    scene.fog = new THREE.Fog(bgCol, 22, 65);
   }
 }
 
@@ -861,7 +988,7 @@ function syncRenderPanel(payload) {
   const camSel = document.getElementById('render-camera-select');
   if (camSel) {
     const cams = (payload.objects || []).filter((o) => o.kind === 'camera');
-    camSel.innerHTML = '<option value="">Viewport Free</option>';
+    camSel.innerHTML = '<option value="">Free viewport</option>';
     for (const c of cams) {
       const opt = document.createElement('option');
       opt.value = c.name;
@@ -931,56 +1058,62 @@ const ICON_EYE_OFF = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none
 
 function renderOutliner(payload) {
   const list = document.getElementById('outliner-list');
-  list.innerHTML = '';
+  const focused = document.activeElement?.closest('.outliner-item');
+  const focusedName = focused?.dataset.object;
+  const focusSelector = document.activeElement?.classList.contains('vis-btn') ? '.vis-btn' : '.outliner-left';
+  list.replaceChildren();
+  document.getElementById('scene-object-count').textContent = payload.objects.length.toLocaleString();
 
-  const filtered = payload.objects.filter((o) =>
-    !sceneFilterText || o.name.toLowerCase().includes(sceneFilterText)
+  const filtered = payload.objects.filter((obj) =>
+    !sceneFilterText || obj.name.toLowerCase().includes(sceneFilterText)
   );
-
   if (filtered.length === 0) {
-    list.innerHTML = '<div class="muted-text" style="padding: 8px 10px;">No objects</div>';
+    const message = document.createElement('p');
+    message.className = 'list-empty';
+    message.textContent = sceneFilterText ? 'No matching objects.' : 'No objects yet.';
+    list.append(message);
     return;
   }
 
   for (const obj of filtered) {
     const item = document.createElement('div');
     item.className = 'outliner-item' + (obj.is_active ? ' active' : '');
-    const verts = obj.render_mesh ? obj.render_mesh.vert_positions.length : 0;
-    const tris = obj.render_mesh ? obj.render_mesh.indices.length / 3 : 0;
-    const kindLabel = obj.kind.charAt(0).toUpperCase() + obj.kind.slice(1);
+    item.dataset.object = obj.name;
     item.innerHTML = `
-      <div class="outliner-left">
+      <button type="button" class="outliner-left">
         ${ICON_CUBE}
-        <div style="min-width:0;">
-          <div class="outliner-name">${obj.name}</div>
-          <div class="outliner-meta">${kindLabel} · ${verts} verts, ${tris} tris</div>
-        </div>
-      </div>
+        <span class="outliner-text"><span class="outliner-name"></span><span class="outliner-meta"></span></span>
+      </button>
       <div class="outliner-actions">
-        <button class="vis-btn ${obj.visible ? '' : 'is-hidden'}" title="Toggle Visibility">
+        <button type="button" class="vis-btn ${obj.visible ? '' : 'is-hidden'}">
           ${obj.visible ? ICON_EYE_ON : ICON_EYE_OFF}
         </button>
       </div>
     `;
-    item.addEventListener('click', (e) => {
-      if (e.target.closest('.vis-btn')) return;
-      callTool('object_ops', { operation: 'select_active', object: obj.name });
-    });
-    item.querySelector('.vis-btn').addEventListener('click', () => {
-      callTool('object_transform', { object: obj.name, visible: !obj.visible });
-    });
-    list.appendChild(item);
+    item.querySelector('.outliner-name').textContent = obj.name;
+    item.querySelector('.outliner-meta').textContent = obj.kind.replaceAll('_', ' ');
+    const select = item.querySelector('.outliner-left');
+    select.setAttribute('aria-current', obj.is_active ? 'true' : 'false');
+    select.addEventListener('click', () => callTool('object_ops', { operation: 'select_active', object: obj.name }));
+    const visibility = item.querySelector('.vis-btn');
+    visibility.title = `${obj.visible ? 'Hide' : 'Show'} ${obj.name}`;
+    visibility.setAttribute('aria-label', visibility.title);
+    visibility.addEventListener('click', () =>
+      callTool('object_transform', { object: obj.name, visible: !obj.visible })
+    );
+    list.append(item);
+    if (obj.name === focusedName) item.querySelector(focusSelector)?.focus({ preventScroll: true });
   }
 }
 
-function xyzRow(objName, field, label, arr) {
+function xyzRow(field, label, arr) {
   const axes = ['x', 'y', 'z'];
   const inputs = axes
     .map(
       (ax, i) => `
       <div class="xyz-input-wrap">
         <span class="xyz-axis ${ax}">${ax.toUpperCase()}</span>
-        <input class="xyz-input" type="number" step="0.05" data-obj="${objName}" data-field="${field}" data-idx="${i}" value="${arr[i].toFixed(2)}" />
+        <input class="xyz-input" type="number" step="0.05" aria-label="${label} ${ax.toUpperCase()}" data-field="${field}" data-idx="${i}" value="${arr[i].toFixed(2)}" />
       </div>
     `
     )
@@ -998,6 +1131,9 @@ function renderProperties(payload) {
   const matsEl = document.getElementById('materials-body');
   const mods = document.getElementById('modifiers-body');
   const active = payload.objects.find((o) => o.name === payload.active_object);
+  document.getElementById('inspector-empty').hidden = Boolean(active);
+  document.getElementById('object-details').hidden = !active;
+  document.getElementById('add-modifier-select').disabled = !active || !['mesh', 'curve', 'text', 'instance'].includes(active.kind);
 
   if (!active) {
     props.className = 'insp-body muted-text';
@@ -1017,14 +1153,16 @@ function renderProperties(payload) {
   props.className = 'insp-body';
   props.innerHTML = `
     <div class="prop-obj-row">
-      <span class="prop-obj-name">${active.name}</span>
-      <span class="prop-obj-kind">${active.kind}</span>
+      <span class="prop-obj-name"></span>
+      <span class="prop-obj-kind"></span>
     </div>
-    ${xyzRow(active.name, 'location', 'Position', active.location)}
-    ${xyzRow(active.name, 'rotation_deg', 'Rotation', active.rotation_deg)}
-    ${xyzRow(active.name, 'scale', 'Scale', active.scale)}
+    ${xyzRow('location', 'Position', active.location)}
+    ${xyzRow('rotation_deg', 'Rotation', active.rotation_deg)}
+    ${xyzRow('scale', 'Scale', active.scale)}
   `;
 
+  props.querySelector('.prop-obj-name').textContent = active.name;
+  props.querySelector('.prop-obj-kind').textContent = active.kind;
   props.querySelectorAll('.xyz-input').forEach((inp) => {
     inp.addEventListener('change', () => {
       const field = inp.dataset.field;
@@ -1138,7 +1276,7 @@ function renderLog(entries) {
   const logEl = document.getElementById('tool-log');
   logEl.innerHTML = '';
   if (!entries || entries.length === 0) {
-    logEl.innerHTML = '<div class="muted-text" style="padding: 6px 0;">No actions yet</div>';
+    logEl.innerHTML = '<p class="list-empty">No actions yet.</p>';
     return;
   }
   for (const e of entries) {
@@ -1160,14 +1298,147 @@ function renderLog(entries) {
 }
 
 // ============================================================================
-// Structured AI Command Builder
+// Structured AI Command Builder (Full /api/tools Schema Parity)
 // ============================================================================
 const cmdToolSelect = document.getElementById('cmd-tool-select');
 const cmdFields = document.getElementById('cmd-fields');
 const consoleArgs = document.getElementById('console-args');
+const toolSchemas = new Map();
+
+function buildSchemaForm(schema) {
+  const props = schema?.inputSchema?.properties || {};
+  const required = new Set(schema?.inputSchema?.required || []);
+  const entries = Object.entries(props);
+  if (entries.length === 0) {
+    consoleArgs.value = '{}';
+    return;
+  }
+  const state = {};
+  for (const [key, prop] of entries) {
+    if (!required.has(key) && key !== 'object' && key !== 'brush' && key !== 'operation') continue;
+    if (prop.enum && prop.enum.length > 0) state[key] = prop.enum[0];
+    else if (prop.type === 'boolean') state[key] = false;
+    else if (prop.type === 'integer') state[key] = prop.minimum ?? 1;
+    else if (prop.type === 'number') state[key] = prop.minimum ?? 0.5;
+    else if (prop.type === 'array') state[key] = prop.minItems === 3 ? [0, 0, 0] : [];
+    else if (prop.type === 'object') state[key] = {};
+    else if (key === 'object' && latestState?.active_object) state[key] = latestState.active_object;
+    else state[key] = '';
+  }
+  const visibleEntries = entries.slice(0, 8);
+  for (const [key, prop] of visibleEntries) {
+    const row = document.createElement('div');
+    row.className = 'cmd-row';
+    const label = document.createElement('span');
+    label.className = 'cmd-label';
+    label.textContent = key + (required.has(key) ? '*' : '');
+    row.appendChild(label);
+
+    let input;
+    if (prop.enum && prop.enum.length > 0) {
+      input = document.createElement('select');
+      input.className = 'cmd-field';
+      if (!required.has(key)) {
+        const emptyOpt = document.createElement('option');
+        emptyOpt.value = '';
+        emptyOpt.textContent = '(unset)';
+        input.appendChild(emptyOpt);
+      }
+      for (const v of prop.enum) {
+        const opt = document.createElement('option');
+        opt.value = v;
+        opt.textContent = v;
+        input.appendChild(opt);
+      }
+      if (state[key] !== undefined) input.value = state[key];
+      input.addEventListener('change', () => {
+        if (input.value === '') delete state[key];
+        else state[key] = input.value;
+        consoleArgs.value = JSON.stringify(state);
+      });
+    } else if (prop.type === 'boolean') {
+      input = document.createElement('input');
+      input.type = 'checkbox';
+      input.checked = Boolean(state[key]);
+      input.addEventListener('change', () => {
+        state[key] = input.checked;
+        consoleArgs.value = JSON.stringify(state);
+      });
+    } else if (prop.type === 'number' || prop.type === 'integer') {
+      input = document.createElement('input');
+      input.className = 'cmd-field';
+      input.type = 'number';
+      input.step = prop.type === 'integer' ? '1' : '0.05';
+      if (state[key] !== undefined) input.value = String(state[key]);
+      input.addEventListener('input', () => {
+        if (input.value === '') delete state[key];
+        else state[key] = prop.type === 'integer' ? parseInt(input.value, 10) : parseFloat(input.value);
+        consoleArgs.value = JSON.stringify(state);
+      });
+    } else {
+      input = document.createElement('input');
+      input.className = 'cmd-field';
+      input.type = 'text';
+      const isJsonType = prop.type === 'array' || prop.type === 'object' || Array.isArray(prop.type);
+      input.placeholder = isJsonType ? 'JSON' : key;
+      if (state[key] !== undefined) {
+        input.value = typeof state[key] === 'string' ? state[key] : JSON.stringify(state[key]);
+      }
+      input.addEventListener('input', () => {
+        const raw = input.value.trim();
+        if (!raw) {
+          delete state[key];
+        } else if (isJsonType) {
+          try { state[key] = JSON.parse(raw); } catch { return; }
+        } else {
+          state[key] = raw;
+        }
+        consoleArgs.value = JSON.stringify(state);
+      });
+    }
+    row.appendChild(input);
+    cmdFields.appendChild(row);
+  }
+  consoleArgs.value = JSON.stringify(state);
+}
+
+async function loadAllToolSchemas() {
+  try {
+    const res = await fetch('/api/tools');
+    if (!res.ok) return;
+    const tools = await res.json();
+    if (!Array.isArray(tools) || tools.length === 0) return;
+    const prev = cmdToolSelect.value;
+    toolSchemas.clear();
+    cmdToolSelect.innerHTML = '';
+    for (const t of tools) {
+      toolSchemas.set(t.name, t);
+      const opt = document.createElement('option');
+      opt.value = t.name;
+      const words = t.name.replaceAll('_', ' ');
+      opt.textContent = words.charAt(0).toUpperCase() + words.slice(1);
+      if (t.description) opt.title = t.description;
+      cmdToolSelect.appendChild(opt);
+    }
+    const customOpt = document.createElement('option');
+    customOpt.value = 'custom_json';
+    customOpt.textContent = 'Custom JSON…';
+    cmdToolSelect.appendChild(customOpt);
+    if (prev && (toolSchemas.has(prev) || prev === 'custom_json')) {
+      cmdToolSelect.value = prev;
+    }
+    renderCommandForm();
+  } catch {
+    // Keep static fallback options when offline
+  }
+}
+loadAllToolSchemas();
 
 function renderCommandForm() {
   const tool = cmdToolSelect.value;
+  const description = document.getElementById('cmd-description');
+  description.textContent = toolSchemas.get(tool)?.description || '';
+  description.hidden = !description.textContent;
   cmdFields.innerHTML = '';
 
   if (tool === 'add_primitive') {
@@ -1287,6 +1558,8 @@ function renderCommandForm() {
     consoleArgs.value = JSON.stringify({ operation: 'add', object: 'Cube', name: 'Lift', offset: [0, 0, 0.3], value: 0.5 });
   } else if (tool === 'animation_ops') {
     consoleArgs.value = JSON.stringify({ operation: 'set_frame', frame: 12 });
+  } else if (toolSchemas.has(tool)) {
+    buildSchemaForm(toolSchemas.get(tool));
   }
 }
 cmdToolSelect.addEventListener('change', renderCommandForm);
@@ -1300,10 +1573,12 @@ function connectWS() {
   ws.onopen = () => {
     label.textContent = 'Live';
     badge.className = 'live-badge';
+    document.getElementById('btn-start-mesh').disabled = false;
   };
   ws.onclose = () => {
     label.textContent = 'Offline';
     badge.className = 'live-badge off';
+    document.getElementById('btn-start-mesh').disabled = true;
     setTimeout(connectWS, 1500);
   };
   ws.onmessage = (ev) => {
@@ -1316,12 +1591,395 @@ function connectWS() {
 }
 connectWS();
 
-// Event Wiring
+// Event Wiring: Modes (Object / Edit / Sculpt), Gizmos, Direct Picking, & Sculpt Strokes
+function syncModeAndGizmoUI(payload) {
+  requestViewportRender();
+  const isEdit = interactionMode === 'edit' && payload?.mode === 'edit';
+  const isSculpt = interactionMode === 'sculpt' && payload?.mode !== 'edit';
+  const isObj = !isEdit && !isSculpt;
+
+  document.getElementById('mode-object')?.classList.toggle('active', isObj);
+  const btnEdit = document.getElementById('mode-edit');
+  if (btnEdit) {
+    btnEdit.classList.toggle('active', isEdit);
+    btnEdit.classList.toggle('edit-active', isEdit);
+  }
+  const btnSculpt = document.getElementById('mode-sculpt');
+  if (btnSculpt) {
+    btnSculpt.classList.toggle('active', isSculpt);
+    btnSculpt.classList.toggle('sculpt-active', isSculpt);
+  }
+  const hudMode = document.getElementById('hud-mode');
+  if (hudMode) {
+    hudMode.textContent = isEdit ? 'Edit mode' : isSculpt ? 'Sculpt mode' : 'Object mode';
+    hudMode.classList.toggle('is-edit', isEdit);
+  }
+
+  document.getElementById('sculpt-toolbar')?.classList.toggle('hidden', !isSculpt);
+  document.getElementById('edit-select-divider')?.classList.toggle('hidden', !isEdit);
+  document.getElementById('edit-select-group')?.classList.toggle('hidden', !isEdit);
+  document.getElementById('btn-box-select')?.classList.toggle('hidden', !isEdit);
+
+  // Sync TransformControls gizmo attachment
+  if (!payload || isSculpt || gizmoMode === 'off') {
+    transformControls.detach();
+    return;
+  }
+  transformControls.setMode(gizmoMode);
+  if (isEdit) {
+    const active = payload.objects?.find((o) => o.is_edit_target && o.render_mesh);
+    if (!active) {
+      editSelectionCenter = null;
+      transformControls.detach();
+      return;
+    }
+    const rm = active.render_mesh;
+    const wm = new THREE.Matrix4().fromArray(active.world_matrix.flat());
+    const sum = new THREE.Vector3();
+    let cnt = 0;
+    for (let i = 0; i < rm.vert_positions.length; i++) {
+      if (rm.vert_selected && rm.vert_selected[i]) {
+        sum.add(new THREE.Vector3(...rm.vert_positions[i]).applyMatrix4(wm));
+        cnt++;
+      }
+    }
+    if (cnt === 0) {
+      editSelectionCenter = null;
+      transformControls.detach();
+      return;
+    }
+    editSelectionCenter = sum.multiplyScalar(1 / cnt);
+    gizmoTarget.position.copy(editSelectionCenter);
+    gizmoTarget.rotation.set(0, 0, 0);
+    gizmoTarget.scale.set(1, 1, 1);
+    transformControls.attach(gizmoTarget);
+  } else {
+    const active = payload.objects?.find((o) => o.name === payload.active_object);
+    if (!active) {
+      transformControls.detach();
+      return;
+    }
+    const loc = active.location || [0, 0, 0];
+    const rot = active.rotation_deg || [0, 0, 0];
+    const scl = active.scale || [1, 1, 1];
+    gizmoTarget.position.set(loc[0], loc[1], loc[2]);
+    gizmoTarget.rotation.set(
+      (rot[0] * Math.PI) / 180,
+      (rot[1] * Math.PI) / 180,
+      (rot[2] * Math.PI) / 180,
+      'XYZ'
+    );
+    gizmoTarget.scale.set(scl[0], scl[1], scl[2]);
+    transformControls.attach(gizmoTarget);
+  }
+}
+
+transformControls.addEventListener('dragging-changed', (ev) => {
+  gizmoDragging = Boolean(ev.value);
+  controls.enabled = !gizmoDragging;
+  if (gizmoDragging) {
+    gizmoStartPos.copy(gizmoTarget.position);
+    return;
+  }
+  if (!latestState) return;
+  if (interactionMode === 'edit' && latestState.mode === 'edit' && editSelectionCenter) {
+    const dx = gizmoTarget.position.x - gizmoStartPos.x;
+    const dy = gizmoTarget.position.y - gizmoStartPos.y;
+    const dz = gizmoTarget.position.z - gizmoStartPos.z;
+    const rx = (gizmoTarget.rotation.x * 180) / Math.PI;
+    const ry = (gizmoTarget.rotation.y * 180) / Math.PI;
+    const rz = (gizmoTarget.rotation.z * 180) / Math.PI;
+    const sx = gizmoTarget.scale.x;
+    const sy = gizmoTarget.scale.y;
+    const sz = gizmoTarget.scale.z;
+    if (
+      Math.hypot(dx, dy, dz) > 1e-4 ||
+      Math.hypot(rx, ry, rz) > 1e-3 ||
+      Math.hypot(sx - 1, sy - 1, sz - 1) > 1e-4
+    ) {
+      callTool('transform_selection', {
+        translate: [dx, dy, dz],
+        rotate_deg: [rx, ry, rz],
+        scale: [sx, sy, sz],
+      });
+    }
+  } else if (interactionMode === 'object' && latestState.active_object) {
+    callTool('object_transform', {
+      object: latestState.active_object,
+      location: [gizmoTarget.position.x, gizmoTarget.position.y, gizmoTarget.position.z],
+      rotation_deg: [
+        (gizmoTarget.rotation.x * 180) / Math.PI,
+        (gizmoTarget.rotation.y * 180) / Math.PI,
+        (gizmoTarget.rotation.z * 180) / Math.PI,
+      ],
+      scale: [gizmoTarget.scale.x, gizmoTarget.scale.y, gizmoTarget.scale.z],
+    });
+  }
+});
+
 document.getElementById('mode-object').addEventListener('click', () => {
-  callTool('set_mode', { mode: 'object' });
+  interactionMode = 'object';
+  if (latestState?.mode === 'edit') {
+    callTool('set_mode', { mode: 'object' });
+  } else {
+    syncModeAndGizmoUI(latestState);
+  }
 });
 document.getElementById('mode-edit').addEventListener('click', () => {
+  interactionMode = 'edit';
   callTool('set_mode', { mode: 'edit' });
+});
+document.getElementById('mode-sculpt')?.addEventListener('click', () => {
+  interactionMode = 'sculpt';
+  if (latestState?.mode === 'edit') {
+    callTool('set_mode', { mode: 'object' });
+  } else {
+    syncModeAndGizmoUI(latestState);
+  }
+});
+
+document.querySelectorAll('.gizmo-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    gizmoMode = btn.dataset.gizmo;
+    document.querySelectorAll('.gizmo-btn').forEach((b) => b.classList.toggle('active', b === btn));
+    syncModeAndGizmoUI(latestState);
+  });
+});
+
+document.querySelectorAll('.selmode-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    editSelectMode = btn.dataset.selmode;
+    document.querySelectorAll('.selmode-btn').forEach((b) => b.classList.toggle('active', b === btn));
+    callTool('select_elements', { select_mode: editSelectMode, query: 'none', action: 'set' });
+  });
+});
+
+const btnBoxSelect = document.getElementById('btn-box-select');
+if (btnBoxSelect) {
+  btnBoxSelect.addEventListener('click', () => {
+    boxSelectMode = !boxSelectMode;
+    btnBoxSelect.classList.toggle('active', boxSelectMode);
+  });
+}
+
+// Sculpt Toolbar Controls
+const sculptRadiusEl = document.getElementById('sculpt-radius');
+const sculptStrengthEl = document.getElementById('sculpt-strength');
+if (sculptRadiusEl) {
+  sculptRadiusEl.addEventListener('input', () => {
+    document.getElementById('sculpt-radius-val').textContent = parseFloat(sculptRadiusEl.value).toFixed(2);
+  });
+}
+if (sculptStrengthEl) {
+  sculptStrengthEl.addEventListener('input', () => {
+    document.getElementById('sculpt-strength-val').textContent = parseFloat(sculptStrengthEl.value).toFixed(2);
+  });
+}
+document.getElementById('btn-voxel-remesh')?.addEventListener('click', () => {
+  if (!latestState?.active_object) return;
+  callTool('voxel_remesh', { object: latestState.active_object, voxel_size: 0.06 });
+});
+
+// Keyboard shortcuts for Gizmo (G/R/S) and Box Select (B)
+window.addEventListener('keydown', (e) => {
+  if (e.defaultPrevented || ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
+  const k = e.key.toLowerCase();
+  if (k === 'g' || k === 'r' || k === 's') {
+    const mode = k === 'g' ? 'translate' : k === 'r' ? 'rotate' : 'scale';
+    gizmoMode = mode;
+    document.querySelectorAll('.gizmo-btn').forEach((b) => b.classList.toggle('active', b.dataset.gizmo === mode));
+    syncModeAndGizmoUI(latestState);
+  } else if (k === 'home' && !document.getElementById('btn-frame-scene').disabled) {
+    e.preventDefault();
+    frameScene(true);
+  } else if (k === 'b' && interactionMode === 'edit') {
+    boxSelectMode = !boxSelectMode;
+    btnBoxSelect?.classList.toggle('active', boxSelectMode);
+  }
+});
+
+// Direct Viewport Raycast Picking, Box Marquee Select, & Mouse Sculpt Strokes
+let pointerOp = null; // { kind: 'click'|'box'|'sculpt', startX, startY, points: [], shift }
+const marqueeEl = document.getElementById('marquee-box');
+
+function ndcFromEvent(ev) {
+  const rect = renderer.domElement.getBoundingClientRect();
+  return {
+    x: ((ev.clientX - rect.left) / Math.max(rect.width, 1)) * 2 - 1,
+    y: -((ev.clientY - rect.top) / Math.max(rect.height, 1)) * 2 + 1,
+    px: ev.clientX - rect.left,
+    py: ev.clientY - rect.top,
+    w: Math.max(rect.width, 1),
+    h: Math.max(rect.height, 1),
+  };
+}
+
+function collectPickableMeshes(onlyActive) {
+  const targets = [];
+  sceneGroup.traverse((child) => {
+    if (!child.isMesh) return;
+    if (onlyActive && latestState?.active_object && child.userData.objectName !== latestState.active_object) {
+      return;
+    }
+    if (child.userData.objectName || child.userData.instanceNames) {
+      targets.push(child);
+    }
+  });
+  return targets;
+}
+
+renderer.domElement.addEventListener('pointerdown', (ev) => {
+  if (ev.button !== 0 || gizmoDragging || ev.altKey) return;
+  const coords = ndcFromEvent(ev);
+  if (interactionMode === 'sculpt' && latestState?.active_object) {
+    raycaster.setFromCamera(new THREE.Vector2(coords.x, coords.y), activeCamera);
+    const hits = raycaster.intersectObjects(collectPickableMeshes(true), false);
+    if (hits.length > 0) {
+      controls.enabled = false;
+      const p = hits[0].point;
+      pointerOp = { kind: 'sculpt', startX: coords.px, startY: coords.py, points: [[p.x, p.y, p.z]], ctrl: ev.ctrlKey };
+    }
+    return;
+  }
+  if (interactionMode === 'edit' && (boxSelectMode || ev.shiftKey)) {
+    pointerOp = { kind: 'box', startX: coords.px, startY: coords.py, curX: coords.px, curY: coords.py, shift: ev.shiftKey };
+    if (boxSelectMode) controls.enabled = false;
+    return;
+  }
+  pointerOp = { kind: 'click', startX: coords.px, startY: coords.py, shift: ev.shiftKey };
+});
+
+renderer.domElement.addEventListener('pointermove', (ev) => {
+  if (!pointerOp) return;
+  const coords = ndcFromEvent(ev);
+  if (pointerOp.kind === 'sculpt') {
+    raycaster.setFromCamera(new THREE.Vector2(coords.x, coords.y), activeCamera);
+    const hits = raycaster.intersectObjects(collectPickableMeshes(true), false);
+    if (hits.length > 0) {
+      const p = hits[0].point;
+      const last = pointerOp.points[pointerOp.points.length - 1];
+      const rad = parseFloat(sculptRadiusEl?.value || '0.35') || 0.35;
+      if (Math.hypot(p.x - last[0], p.y - last[1], p.z - last[2]) >= rad * 0.15) {
+        pointerOp.points.push([p.x, p.y, p.z]);
+      }
+    }
+  } else if (pointerOp.kind === 'box') {
+    const dist = Math.hypot(coords.px - pointerOp.startX, coords.py - pointerOp.startY);
+    if (dist > 6 || boxSelectMode) {
+      controls.enabled = false;
+      pointerOp.dragging = true;
+      pointerOp.curX = coords.px;
+      pointerOp.curY = coords.py;
+      if (marqueeEl) {
+        const left = Math.min(pointerOp.startX, coords.px);
+        const top = Math.min(pointerOp.startY, coords.py);
+        marqueeEl.style.left = `${left}px`;
+        marqueeEl.style.top = `${top}px`;
+        marqueeEl.style.width = `${Math.abs(coords.px - pointerOp.startX)}px`;
+        marqueeEl.style.height = `${Math.abs(coords.py - pointerOp.startY)}px`;
+        marqueeEl.classList.remove('hidden');
+      }
+    }
+  }
+});
+
+renderer.domElement.addEventListener('pointerup', (ev) => {
+  if (!pointerOp) return;
+  const op = pointerOp;
+  pointerOp = null;
+  controls.enabled = true;
+  if (marqueeEl) marqueeEl.classList.add('hidden');
+  const coords = ndcFromEvent(ev);
+  const dragDist = Math.hypot(coords.px - op.startX, coords.py - op.startY);
+
+  if (op.kind === 'sculpt') {
+    if (op.points.length > 0 && latestState?.active_object) {
+      callTool('sculpt_stroke', {
+        object: latestState.active_object,
+        brush: document.getElementById('sculpt-brush-select')?.value || 'draw',
+        points: op.points,
+        radius: parseFloat(sculptRadiusEl?.value || '0.35') || 0.35,
+        strength: parseFloat(sculptStrengthEl?.value || '0.5') || 0.5,
+        invert: Boolean(document.getElementById('sculpt-invert')?.checked) || op.ctrl,
+        symmetry_x: Boolean(document.getElementById('sculpt-symx')?.checked),
+        dyntopo: Boolean(document.getElementById('sculpt-dyntopo')?.checked),
+        world_space: true,
+      });
+    }
+    return;
+  }
+
+  if (op.kind === 'box' && op.dragging && latestState?.mode === 'edit') {
+    const active = latestState.objects?.find((o) => o.is_edit_target && o.render_mesh);
+    if (!active) return;
+    const minX = Math.min(op.startX, coords.px);
+    const maxX = Math.max(op.startX, coords.px);
+    const minY = Math.min(op.startY, coords.py);
+    const maxY = Math.max(op.startY, coords.py);
+    const wm = new THREE.Matrix4().fromArray(active.world_matrix.flat());
+    const rm = active.render_mesh;
+    const bmin = [Infinity, Infinity, Infinity];
+    const bmax = [-Infinity, -Infinity, -Infinity];
+    let hitCount = 0;
+    for (const vp of rm.vert_positions) {
+      const worldP = new THREE.Vector3(...vp).applyMatrix4(wm);
+      const proj = worldP.clone().project(activeCamera);
+      const sx = (proj.x * 0.5 + 0.5) * coords.w;
+      const sy = (0.5 - proj.y * 0.5) * coords.h;
+      if (proj.z >= -1 && proj.z <= 1 && sx >= minX && sx <= maxX && sy >= minY && sy <= maxY) {
+        bmin[0] = Math.min(bmin[0], worldP.x);
+        bmin[1] = Math.min(bmin[1], worldP.y);
+        bmin[2] = Math.min(bmin[2], worldP.z);
+        bmax[0] = Math.max(bmax[0], worldP.x);
+        bmax[1] = Math.max(bmax[1], worldP.y);
+        bmax[2] = Math.max(bmax[2], worldP.z);
+        hitCount++;
+      }
+    }
+    if (hitCount > 0) {
+      const pad = 1e-3;
+      callTool('select_elements', {
+        select_mode: editSelectMode,
+        query: 'box',
+        min: [bmin[0] - pad, bmin[1] - pad, bmin[2] - pad],
+        max: [bmax[0] + pad, bmax[1] + pad, bmax[2] + pad],
+        world_space: true,
+        action: op.shift ? 'add' : 'set',
+      });
+    }
+    return;
+  }
+
+  if (dragDist < 6 && !gizmoDragging) {
+    raycaster.setFromCamera(new THREE.Vector2(coords.x, coords.y), activeCamera);
+    if (interactionMode === 'edit' && latestState?.mode === 'edit') {
+      const hits = raycaster.intersectObjects(collectPickableMeshes(true), false);
+      if (hits.length > 0) {
+        const p = hits[0].point;
+        callTool('select_elements', {
+          select_mode: editSelectMode,
+          query: 'closest_to',
+          point: [p.x, p.y, p.z],
+          count: 1,
+          world_space: true,
+          action: op.shift ? 'toggle' : 'set',
+        });
+      } else if (!op.shift) {
+        callTool('select_elements', { query: 'none', action: 'set' });
+      }
+    } else if (interactionMode === 'object') {
+      const hits = raycaster.intersectObjects(collectPickableMeshes(false), false);
+      if (hits.length > 0) {
+        const h = hits[0];
+        const objName = h.object.userData.instanceNames
+          ? h.object.userData.instanceNames[h.instanceId]
+          : h.object.userData.objectName;
+        if (objName && objName !== latestState?.active_object) {
+          callTool('object_ops', { operation: 'select_active', object: objName });
+        }
+      }
+    }
+  }
 });
 
 document.getElementById('add-primitive-select').addEventListener('change', (e) => {
@@ -1339,15 +1997,8 @@ document.getElementById('add-modifier-select').addEventListener('change', (e) =>
   e.target.value = '';
 });
 
-document.getElementById('btn-scene-search').addEventListener('click', () => {
-  const inp = document.getElementById('scene-filter');
-  inp.classList.toggle('hidden');
-  if (!inp.classList.contains('hidden')) inp.focus();
-  else {
-    inp.value = '';
-    sceneFilterText = '';
-    if (latestState) renderOutliner(latestState);
-  }
+document.getElementById('btn-start-mesh').addEventListener('click', () => {
+  callTool('add_primitive', { type: 'cube' });
 });
 
 document.getElementById('scene-filter').addEventListener('input', (e) => {
@@ -1363,6 +2014,50 @@ document.querySelectorAll('.shading-btn').forEach((btn) => {
     if (latestState) rebuildThreeScene(latestState);
   });
 });
+
+function frameScene(animate = false) {
+  const bounds = new THREE.Box3().setFromObject(sceneGroup);
+  if (bounds.isEmpty()) return;
+
+  const { center, radius } = bounds.getBoundingSphere(new THREE.Sphere());
+  const direction = activeCamera.position.clone().sub(controls.target).normalize();
+  const aspect = host.clientWidth / Math.max(host.clientHeight, 1);
+  const fitAxis = Math.min(aspect, 1);
+  const fitRadius = Math.max(radius, 0.05);
+  const halfFov = THREE.MathUtils.degToRad(perspCamera.fov * 0.5);
+  const halfAngle = Math.atan(Math.tan(halfFov) * Math.max(fitAxis, 0.05));
+  const distance = 1.1 * fitRadius / Math.sin(halfAngle);
+
+  const height = 2.2 * fitRadius / Math.max(fitAxis, 0.05);
+  activeCamera.near = Math.min(activeCamera.near, (distance - fitRadius) * 0.5);
+  activeCamera.far = Math.max(activeCamera.far, distance + fitRadius * 2);
+  const position = center.clone().addScaledVector(direction, distance);
+  if (animate && !reducedMotion.matches) {
+    cameraFlight = {
+      start: performance.now(),
+      fromPosition: activeCamera.position.clone(),
+      toPosition: position,
+      fromTarget: controls.target.clone(),
+      toTarget: center,
+      fromHeight: activeOrthoHeight ?? height,
+      toHeight: height,
+      fromZoom: orthoCamera.zoom,
+    };
+  } else {
+    cameraFlight = null;
+    if (activeCamera.isOrthographicCamera) {
+      activeOrthoHeight = height;
+      orthoCamera.zoom = 1;
+    }
+    controls.target.copy(center);
+    activeCamera.position.copy(position);
+    controls.update();
+  }
+  updateCameraProjection(aspect);
+  requestViewportRender();
+}
+
+document.getElementById('btn-frame-scene').addEventListener('click', () => frameScene(true));
 
 function setCameraView(viewName) {
   document.querySelectorAll('.cam-btn').forEach((b) => {
@@ -1406,19 +2101,27 @@ gizmoCanvas.addEventListener('click', () => {
 document.getElementById('btn-undo').addEventListener('click', () => callTool('undo'));
 document.getElementById('btn-redo').addEventListener('click', () => callTool('redo'));
 
-document.getElementById('btn-quad-snap').addEventListener('click', () => {
-  const modal = document.getElementById('quad-modal');
-  const img = document.getElementById('quad-img');
-  img.src = `/api/render.png?view=quad&shading=${currentShading}&t=${Date.now()}`;
-  modal.classList.remove('hidden');
-});
+const quadButton = document.getElementById('btn-quad-snap');
+const quadDialog = document.getElementById('quad-modal');
+const closeQuadButton = document.getElementById('btn-close-modal');
 
-document.getElementById('btn-close-modal').addEventListener('click', () => {
-  document.getElementById('quad-modal').classList.add('hidden');
-});
+function closeQuadView() {
+  quadDialog.classList.add('hidden');
+  quadButton.focus();
+}
 
-document.getElementById('quad-modal').addEventListener('click', (e) => {
-  if (e.target.id === 'quad-modal') e.target.classList.add('hidden');
+quadButton.addEventListener('click', () => {
+  document.getElementById('quad-img').src = `/api/render.png?view=quad&shading=${currentShading}&t=${Date.now()}`;
+  quadDialog.classList.remove('hidden');
+  closeQuadButton.focus();
+});
+closeQuadButton.addEventListener('click', closeQuadView);
+quadDialog.addEventListener('click', (event) => {
+  if (event.target === quadDialog) closeQuadView();
+});
+quadDialog.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') closeQuadView();
+  if (event.key === 'Tab') event.preventDefault();
 });
 
 document.getElementById('console-run').addEventListener('click', async () => {
@@ -1452,6 +2155,7 @@ if (fxLightingEl) {
     if (latestState) {
       latestState.render = { ...(latestState.render || {}), lighting: fxState.lighting };
       syncSceneLightsAndEnv(latestState);
+      requestViewportRender();
     }
   });
 }
@@ -1568,7 +2272,7 @@ function syncTimelineBar(payload) {
     slider.value = String(animState.current_frame);
   }
   if (readout) {
-    readout.textContent = `F ${Math.round(animState.current_frame)} / ${Math.round(animState.frame_end)}`;
+    readout.textContent = `Frame ${Math.round(animState.current_frame)} / ${Math.round(animState.frame_end)}`;
   }
   if (fpsBadge) {
     fpsBadge.textContent = `${Math.round(animState.fps)} fps`;
@@ -1586,6 +2290,7 @@ function stopPlayback() {
   }
   if (animPlayBtn) {
     animPlayBtn.textContent = '▶';
+    animPlayBtn.setAttribute('aria-label', 'Pause animation');
     animPlayBtn.classList.remove('playing');
   }
 }
@@ -1598,6 +2303,7 @@ if (animPlayBtn) {
     }
     animState.playing = true;
     animPlayBtn.textContent = '❚❚';
+    animPlayBtn.setAttribute('aria-label', 'Pause animation');
     animPlayBtn.classList.add('playing');
     const stepMs = Math.max(40, Math.round(1000 / Math.max(1, animState.fps || 24)));
     animState.timer = setInterval(async () => {
@@ -1619,7 +2325,7 @@ if (animSlider) {
   animSlider.addEventListener('input', () => {
     const f = parseFloat(animSlider.value) || 0;
     const readout = document.getElementById('anim-frame-readout');
-    if (readout) readout.textContent = `F ${Math.round(f)} / ${Math.round(animState.frame_end)}`;
+    if (readout) readout.textContent = `Frame ${Math.round(f)} / ${Math.round(animState.frame_end)}`;
   });
   animSlider.addEventListener('change', () => {
     stopPlayback();
