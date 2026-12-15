@@ -2,6 +2,25 @@ use super::*;
 use blend_core::studio::Camera;
 use blend_core::{placement, text};
 
+// Each changed link either starts or ends at label, so any new cycle includes it.
+fn validate_collection_ancestry(
+    parents: &std::collections::HashMap<String, String>,
+    label: &str,
+) -> Result<(), String> {
+    let mut visited = std::collections::HashSet::new();
+    let mut current = label;
+    while let Some(parent) = parents.get(current) {
+        if !visited.insert(current) {
+            return Err(format!(
+                "Collection '{}' would have a cyclic ancestry",
+                label
+            ));
+        }
+        current = parent;
+    }
+    Ok(())
+}
+
 pub(super) fn batch(scene: &mut Scene, args: &Value) -> Result<ToolOutput, String> {
     let steps = args["steps"].as_array().ok_or("Expected steps array")?;
     let mut pending = Scene::new();
@@ -156,7 +175,7 @@ pub(super) fn dispatch(scene: &mut Scene, name: &str, args: Value) -> Result<Too
             json!({"object":target,"mode":mode})
         }
         "create_collection" => {
-            let members: Vec<String> = parse_field(&args, "objects")?;
+            let members: Vec<String> = parse_field_or(&args, "objects", Vec::new())?;
             if members
                 .iter()
                 .collect::<std::collections::HashSet<_>>()
@@ -169,6 +188,33 @@ pub(super) fn dispatch(scene: &mut Scene, name: &str, args: Value) -> Result<Too
                 return Err("Unknown collection member".into());
             }
             let visible: Option<bool> = parse_field_or(&args, "visible", None)?;
+            let parent: Option<String> = parse_field_or(&args, "parent", None)?;
+            let children: Vec<String> = parse_field_or(&args, "children", Vec::new())?;
+            if let Some(ref p) = parent {
+                if p == label {
+                    return Err(format!("Collection '{}' cannot be its own parent", label));
+                }
+                if !scene.data.collections.contains_key(p) {
+                    return Err(format!("Parent collection '{}' not found", p));
+                }
+            }
+            for ch in &children {
+                if ch == label {
+                    return Err(format!("Collection '{}' cannot be its own child", label));
+                }
+                if !scene.data.collections.contains_key(ch) {
+                    return Err(format!("Child collection '{}' not found", ch));
+                }
+            }
+            let mut parents = scene.data.collection_parents.clone();
+            if let Some(parent) = parent {
+                parents.insert(label.into(), parent);
+            }
+            for child in children {
+                parents.insert(child, label.into());
+            }
+            validate_collection_ancestry(&parents, label)?;
+
             scene.push_undo(name);
             if let Some(show) = visible {
                 for member in &members {
@@ -176,18 +222,65 @@ pub(super) fn dispatch(scene: &mut Scene, name: &str, args: Value) -> Result<Too
                 }
             }
             scene.data.collections.insert(label.into(), members.clone());
-            json!({"name":label,"objects":members})
+            scene.data.collection_parents = parents;
+            let descendants = scene.collection_descendants(label);
+            json!({
+                "name": label,
+                "objects": members,
+                "parent": scene.data.collection_parents.get(label),
+                "descendants": descendants
+            })
         }
         "collection_ops" => {
-            let members = scene
-                .data
-                .collections
-                .get(label)
-                .ok_or("Unknown collection")?
-                .clone();
+            if !scene.data.collections.contains_key(label) {
+                return Err("Unknown collection".into());
+            }
             let offset: [f32; 3] = parse_field_or(&args, "offset", [0.; 3])?;
             let visibility: Option<bool> = parse_field_or(&args, "visible", None)?;
+            let recursive: bool = parse_field_or(&args, "recursive", true)?;
+            let parent_opt: Option<String> = parse_field_or(&args, "parent", None)?;
+            let clear_parent: bool = parse_field_or(&args, "clear_parent", false)?;
+            let add_objects: Vec<String> = parse_field_or(&args, "add_objects", Vec::new())?;
+            let remove_objects: Vec<String> = parse_field_or(&args, "remove_objects", Vec::new())?;
+
+            if add_objects.iter().any(|n| scene.find_object(n).is_none()) {
+                return Err("Unknown object in add_objects".into());
+            }
+
+            let mut parents = scene.data.collection_parents.clone();
+            if clear_parent {
+                parents.remove(label);
+            } else if let Some(parent) = parent_opt {
+                if !scene.data.collections.contains_key(&parent) {
+                    return Err(format!("Parent collection '{}' not found", parent));
+                }
+                parents.insert(label.into(), parent);
+                validate_collection_ancestry(&parents, label)?;
+            }
+
             scene.push_undo(name);
+            scene.data.collection_parents = parents;
+            if let Some(list) = scene.data.collections.get_mut(label) {
+                for obj_name in &add_objects {
+                    if !list.contains(obj_name) {
+                        list.push(obj_name.clone());
+                    }
+                }
+                if !remove_objects.is_empty() {
+                    list.retain(|m| !remove_objects.contains(m));
+                }
+            }
+
+            let members = if recursive {
+                scene.collection_members_recursive(label)
+            } else {
+                scene
+                    .data
+                    .collections
+                    .get(label)
+                    .cloned()
+                    .unwrap_or_default()
+            };
             for member in &members {
                 if let Some(obj) = scene.find_object_mut(member) {
                     if let Some(show) = visibility {
@@ -198,7 +291,12 @@ pub(super) fn dispatch(scene: &mut Scene, name: &str, args: Value) -> Result<Too
                     }
                 }
             }
-            json!({"objects":members})
+            let descendants = scene.collection_descendants(label);
+            json!({
+                "objects": members,
+                "parent": scene.data.collection_parents.get(label),
+                "descendants": descendants
+            })
         }
         "add_instance" => {
             let source: String = parse_field(&args, "source")?;
@@ -242,17 +340,88 @@ pub(super) fn dispatch(scene: &mut Scene, name: &str, args: Value) -> Result<Too
         "add_text" => {
             let location = parse_vec3_opt(&args, "location", [0.; 3])?;
             let rotation = parse_vec3_opt(&args, "rotation_deg", [0.; 3])?;
-            let mesh = text::text_mesh(
-                args["text"].as_str().ok_or("Missing text")?,
-                parse_field_or(&args, "size", 1.)?,
-                parse_field_or(&args, "depth", 0.1)?,
-            )?;
-            let object = scene.add_empty(Some(label), location);
-            let obj = scene.find_object_mut(&object).unwrap();
-            obj.data = ObjectData::Mesh { mesh };
-            obj.rotation_deg = rotation;
-            obj.materials.push("DefaultMat".into());
-            json!({"name":object})
+            let scale = parse_vec3_opt(&args, "scale", [1., 1., 1.])?;
+            let text_str = args["text"].as_str().ok_or("Missing text")?.to_string();
+            let size: f32 = parse_field_or(&args, "size", 1.)?;
+            let depth: f32 = parse_field_or(&args, "depth", 0.1)?;
+            let font_mode: text::FontMode = parse_field_or(&args, "font_mode", text::FontMode::Bitmap)?;
+            let kerning: bool = parse_field_or(&args, "kerning", true)?;
+            let letter_spacing: f32 = parse_field_or(&args, "letter_spacing", 0.0)?;
+            let stroke_width: f32 = parse_field_or(&args, "stroke_width", 0.12)?;
+            let align: text::TextAlign = parse_field_or(&args, "align", text::TextAlign::Left)?;
+            let editable: bool = parse_field_or(&args, "editable", false)?;
+
+            let text_obj = text::TextObject {
+                text: text_str,
+                size,
+                depth,
+                font_mode,
+                kerning,
+                letter_spacing,
+                stroke_width,
+                align,
+            };
+
+            if editable {
+                let object = scene.add_text_object(Some(label), text_obj, location, rotation, scale)?;
+                let stats = scene.evaluated_mesh(&object).map(|m| m.stats());
+                json!({"name": object, "kind": "text", "editable": true, "stats": stats})
+            } else {
+                let mesh = text_obj.to_bmesh()?;
+                let stats = mesh.stats();
+                let object = scene.add_empty(Some(label), location);
+                let obj = scene.find_object_mut(&object).unwrap();
+                obj.data = ObjectData::Mesh { mesh };
+                obj.rotation_deg = rotation;
+                obj.scale = scale;
+                obj.materials.push("DefaultMat".into());
+                json!({"name": object, "kind": "mesh", "editable": false, "stats": stats})
+            }
+        }
+        "edit_text" => {
+            let target = resolve_object_name(scene, &args)?;
+            let existing = match scene.find_object(&target) {
+                None => return Err(format!("Object '{}' not found", target)),
+                Some(o) => match &o.data {
+                    ObjectData::Text { text } => text.clone(),
+                    _ => return Err(format!("Object '{}' is not an editable text object", target)),
+                },
+            };
+            let mut updated = existing;
+            if let Some(t) = args.get("text").and_then(|v| v.as_str()) {
+                updated.text = t.to_string();
+            }
+            if args.get("size").is_some() {
+                updated.size = parse_field(&args, "size")?;
+            }
+            if args.get("depth").is_some() {
+                updated.depth = parse_field(&args, "depth")?;
+            }
+            if args.get("font_mode").is_some() {
+                updated.font_mode = parse_field(&args, "font_mode")?;
+            }
+            if args.get("kerning").is_some() {
+                updated.kerning = parse_field(&args, "kerning")?;
+            }
+            if args.get("letter_spacing").is_some() {
+                updated.letter_spacing = parse_field(&args, "letter_spacing")?;
+            }
+            if args.get("stroke_width").is_some() {
+                updated.stroke_width = parse_field(&args, "stroke_width")?;
+            }
+            if args.get("align").is_some() {
+                updated.align = parse_field(&args, "align")?;
+            }
+            let eval = updated.to_bmesh()?;
+            let stats = eval.stats();
+            scene.push_undo(format!("edit_text:{}", target));
+            scene.find_object_mut(&target).unwrap().data = ObjectData::Text { text: updated.clone() };
+            json!({"name": target, "text": updated, "stats": stats})
+        }
+        "convert_text_to_mesh" => {
+            let target = resolve_object_name(scene, &args)?;
+            let stats = scene.convert_text_to_mesh(&target)?;
+            json!({"name": target, "stats": stats})
         }
         _ => return Err(format!("Unknown tool '{name}'")),
     };
@@ -306,20 +475,32 @@ pub(super) fn register(definitions: &mut Vec<Value>) {
     );
     tool(
         "add_text",
-        "Extrude bitmap lettering facing -Y. Size is glyph height.",
-        json!({"name":string,"text":string,"size":number,"depth":number,"location":triple,"rotation_deg":triple}),
+        "Create 3D lettering facing -Y using bitmap or proportional outline font with kerning and alignment. Set editable=true for a live editable Text object.",
+        json!({"name":string,"text":string,"size":number,"depth":number,"font_mode":{"enum":["bitmap","outline"]},"kerning":boolean,"letter_spacing":number,"stroke_width":number,"align":{"enum":["left","center","right"]},"editable":boolean,"location":triple,"rotation_deg":triple,"scale":triple}),
         &["text"],
     );
     tool(
+        "edit_text",
+        "Update text string, font mode (bitmap/outline), size, depth, kerning, letter spacing, stroke width, or alignment on a live editable Text object.",
+        json!({"object":string,"text":string,"size":number,"depth":number,"font_mode":{"enum":["bitmap","outline"]},"kerning":boolean,"letter_spacing":number,"stroke_width":number,"align":{"enum":["left","center","right"]}}),
+        &[],
+    );
+    tool(
+        "convert_text_to_mesh",
+        "Bake a live editable Text object into a permanent editable BMesh.",
+        json!({"object":string}),
+        &[],
+    );
+    tool(
         "create_collection",
-        "Create or replace named membership and optionally set visibility.",
-        json!({"name":string,"objects":{"type":"array","items":string,"uniqueItems":true},"visible":boolean}),
-        &["name", "objects"],
+        "Create or replace a named collection with optional object membership, parent collection, child collections, and visibility.",
+        json!({"name":string,"objects":{"type":"array","items":string,"uniqueItems":true},"visible":boolean,"parent":string,"children":{"type":"array","items":string,"uniqueItems":true}}),
+        &["name"],
     );
     tool(
         "collection_ops",
-        "Move or hide/show collection members.",
-        json!({"name":string,"offset":triple,"visible":boolean}),
+        "Move, hide/show, reparent, or edit membership of a collection (recursively across nested child collections by default).",
+        json!({"name":string,"offset":triple,"visible":boolean,"recursive":boolean,"parent":string,"clear_parent":boolean,"add_objects":{"type":"array","items":string},"remove_objects":{"type":"array","items":string}}),
         &["name"],
     );
     tool(

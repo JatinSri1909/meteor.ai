@@ -6,7 +6,8 @@ use blend_core::bmesh::SelectMode;
 use blend_core::curves::{BevelProfile, BezierPoint, CurveObject, CurveSweepSpec};
 use blend_core::edit_ops::{
     self, assign_face_group, assign_material_to_selected, bisect_mesh, box_project_uvs,
-    edge_slide, grid_fill, knife_cut, mark_seam, set_edge_crease, set_shade_smooth, unwrap_uvs,
+    diagnose_uv_overlaps, edge_slide, grid_fill, knife_cut_with_options, mark_seam,
+    set_edge_crease, set_shade_smooth, unwrap_uvs_with_options, KnifeCutOptions, UvUnwrapMethod,
     vert_slide, DeleteTarget, MergeMode, PivotMode, ProportionalEdit,
 };
 use blend_core::export::{export_glb_bytes, export_obj_string, import_obj_into_scene};
@@ -151,6 +152,7 @@ fn dispatch_tool(scene: &mut Scene, name: &str, args: Value) -> Result<ToolOutpu
             let summary = scene.summary();
             let mut info = serde_json::to_value(&summary).unwrap();
             info["collections"] = json!(scene.data.collections);
+            info["collection_parents"] = json!(scene.data.collection_parents);
             info["render"] = json!(scene.data.render);
             Ok(ToolOutput::ok(
                 format!(
@@ -552,11 +554,34 @@ fn dispatch_tool(scene: &mut Scene, name: &str, args: Value) -> Result<ToolOutpu
         }
 
         "mesh_ops" => {
-            ensure_edit_mode(scene, &args)?;
             let op = args
                 .get("operation")
                 .and_then(|v| v.as_str())
                 .ok_or("Missing 'operation'")?;
+            if op == "uv_overlap_check" {
+                let target = resolve_object_name(scene, &args)?;
+                let object = scene.find_object(&target)
+                    .ok_or_else(|| format!("Object '{}' not found", target))?;
+                let ObjectData::Mesh { mesh } = &object.data else {
+                    return Err(format!("Object '{}' is not a mesh", target));
+                };
+                let only_selected = parse_field_or(&args, "only_selected", false)?;
+                let diag = diagnose_uv_overlaps(mesh, only_selected);
+                return Ok(ToolOutput::ok(
+                    format!(
+                        "UV check: {} tris, {} overlapping pairs, {} flipped, {} degenerate, {} out-of-bounds",
+                        diag.total_tris, diag.overlapping_pairs, diag.flipped_tris,
+                        diag.degenerate_tris, diag.out_of_bounds_tris
+                    ),
+                    json!({
+                        "selection": summarize_selection(mesh),
+                        "stats": mesh.stats(),
+                        "uv_diagnostics": diag
+                    }),
+                    false,
+                ));
+            }
+            ensure_edit_mode(scene, &args)?;
             let cursor_world = Vec3::from_array(scene.data.cursor_location);
             scene.push_undo(format!("mesh_ops:{}", op));
             let (_, bm, world_mat) = scene.active_mesh_mut()?;
@@ -678,8 +703,29 @@ fn dispatch_tool(scene: &mut Scene, name: &str, args: Value) -> Result<ToolOutpu
                 "unwrap_uvs" => {
                     let margin = args.get("margin").and_then(|v| v.as_f64()).unwrap_or(0.02) as f32;
                     let only_sel = args.get("only_selected").and_then(|v| v.as_bool()).unwrap_or(false);
-                    unwrap_uvs(bm, margin, only_sel)?;
-                    summarize_selection(bm)
+                    let method = match args.get("method").and_then(|v| v.as_str()).unwrap_or("lscm") {
+                        "lscm" => UvUnwrapMethod::Lscm,
+                        "abf" => UvUnwrapMethod::Abf,
+                        other => return Err(format!("Unknown unwrap_uvs method '{}' (use 'lscm' or 'abf')", other)),
+                    };
+                    let islands = unwrap_uvs_with_options(bm, margin, method, only_sel)?;
+                    let diag = diagnose_uv_overlaps(bm, only_sel);
+                    let summary = summarize_selection(bm);
+                    let stats = bm.stats();
+                    return Ok(ToolOutput::ok(
+                        format!(
+                            "Unwrapped UVs ({:?}, {} islands, {} overlapping pairs)",
+                            method, islands, diag.overlapping_pairs
+                        ),
+                        json!({
+                            "selection": summary,
+                            "stats": stats,
+                            "method": method,
+                            "islands": islands,
+                            "uv_diagnostics": diag
+                        }),
+                        true,
+                    ));
                 }
                 _ => return Err(format!("Unknown mesh_ops operation '{}'", op)),
             };
@@ -733,9 +779,28 @@ fn dispatch_tool(scene: &mut Scene, name: &str, args: Value) -> Result<ToolOutpu
             let points: Vec<[f32; 3]> = parse_field(&args, "points")?;
             let world_space = args.get("world_space").and_then(|v| v.as_bool()).unwrap_or(true);
             let only_selected = args.get("only_selected").and_then(|v| v.as_bool()).unwrap_or(false);
+            let view_dir: Option<[f32; 3]> = if args.get("view_dir").is_some() && !args["view_dir"].is_null() {
+                Some(parse_field(&args, "view_dir")?)
+            } else {
+                None
+            };
+            let occlude_geometry = args
+                .get("occlude_geometry")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
             scene.push_undo("knife_cut");
             let (_, bm, world_mat) = scene.active_mesh_mut()?;
-            let summary = knife_cut(bm, &points, &world_mat, world_space, only_selected)?;
+            let summary = knife_cut_with_options(
+                bm,
+                &points,
+                &world_mat,
+                KnifeCutOptions {
+                    world_space,
+                    only_selected,
+                    view_dir,
+                    occlude_geometry,
+                },
+            )?;
             let stats = bm.stats();
             Ok(ToolOutput::ok(
                 format!("Knife cut created {} edges", summary.selected_edges),
@@ -1584,7 +1649,8 @@ pub fn mcp_tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "object": { "type": "string" },
-                    "operation": { "type": "string", "enum": ["make_face", "merge_vertices", "delete", "smooth_vertices", "to_sphere", "flatten", "poke_faces", "triangulate", "recalculate_normals", "flip_normals", "spin", "box_project_uvs", "shade_smooth", "assign_face_group", "set_edge_crease", "symmetrize_x", "edge_slide", "vert_slide", "grid_fill", "mark_seam", "unwrap_uvs"] },
+                    "operation": { "type": "string", "enum": ["make_face", "merge_vertices", "delete", "smooth_vertices", "to_sphere", "flatten", "poke_faces", "triangulate", "recalculate_normals", "flip_normals", "spin", "box_project_uvs", "shade_smooth", "assign_face_group", "set_edge_crease", "symmetrize_x", "edge_slide", "vert_slide", "grid_fill", "mark_seam", "unwrap_uvs", "uv_overlap_check"] },
+                    "method": { "type": "string", "enum": ["lscm", "abf"] },
                     "clamp": { "type": "boolean" },
                     "direction": { "type": "array", "items": { "type": "number" } },
                     "span": { "type": "integer" },
@@ -1868,14 +1934,16 @@ pub fn mcp_tool_definitions() -> Value {
         }),
         json!({
             "name": "knife_cut",
-            "description": "Freeform knife cut along a 3D polyline, splitting intersected edges and faces locally.",
+            "description": "Freeform or view-projected knife cut along a 3D polyline with occlusion/cut-through control and arbitrary interior face endpoints.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "object": { "type": "string" },
                     "points": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } },
                     "world_space": { "type": "boolean" },
-                    "only_selected": { "type": "boolean" }
+                    "only_selected": { "type": "boolean" },
+                    "view_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "occlude_geometry": { "type": "boolean" }
                 },
                 "required": ["points"]
             }

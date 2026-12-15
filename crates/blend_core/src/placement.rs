@@ -13,7 +13,7 @@ pub fn instance(scene: &Scene, source: &str) -> Result<SceneObject, String> {
     let original = scene.find_object(source).ok_or("Missing instance source")?;
     if !matches!(
         original.data,
-        ObjectData::Mesh { .. } | ObjectData::Curve { .. }
+        ObjectData::Mesh { .. } | ObjectData::Curve { .. } | ObjectData::Text { .. }
     ) {
         return Err("Use a mesh or curve as source".into());
     }

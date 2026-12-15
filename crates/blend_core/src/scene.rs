@@ -4,6 +4,7 @@ use crate::material::{Material, ProceduralTexture};
 use crate::math::{Aabb, Mat4, Vec3};
 use crate::modifiers::{evaluate_modifiers, Modifier};
 use crate::primitives::{create_primitive, PrimitiveSpec};
+use crate::text::TextObject;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -31,6 +32,9 @@ pub enum ObjectData {
     },
     Curve {
         curve: CurveObject,
+    },
+    Text {
+        text: TextObject,
     },
     Light {
         light_kind: LightKind,
@@ -73,6 +77,8 @@ pub struct SceneData {
     pub render: crate::studio::Studio,
     #[serde(default)]
     pub collections: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    pub collection_parents: HashMap<String, String>,
     pub objects: Vec<SceneObject>,
     pub materials: HashMap<String, Material>,
     pub mode: InteractionMode,
@@ -89,6 +95,7 @@ impl Default for SceneData {
             objects: Vec::new(),
             render: Default::default(),
             collections: HashMap::new(),
+            collection_parents: HashMap::new(),
             materials,
             mode: InteractionMode::Object,
             active_object: None,
@@ -379,6 +386,133 @@ impl Scene {
         Ok(stats)
     }
 
+    pub fn add_text_object(
+        &mut self,
+        name: Option<&str>,
+        text: TextObject,
+        location: [f32; 3],
+        rotation_deg: [f32; 3],
+        scale: [f32; 3],
+    ) -> Result<String, String> {
+        let _ = text.to_bmesh()?;
+        let obj_name = self.unique_name(name.unwrap_or("Text"));
+        self.push_undo(format!("add_text_object:{}", obj_name));
+        self.data.objects.push(SceneObject {
+            name: obj_name.clone(),
+            data: ObjectData::Text { text },
+            parent: None,
+            location,
+            rotation_deg,
+            scale,
+            visible: true,
+            modifiers: Vec::new(),
+            materials: vec!["DefaultMat".to_string()],
+        });
+        self.data.active_object = Some(obj_name.clone());
+        self.data.selected_objects = vec![obj_name.clone()];
+        Ok(obj_name)
+    }
+
+    pub fn convert_text_to_mesh(&mut self, name: &str) -> Result<MeshStats, String> {
+        let eval = {
+            let obj = self
+                .find_object(name)
+                .ok_or_else(|| format!("Object '{}' not found", name))?;
+            let ObjectData::Text { text } = &obj.data else {
+                return Err(format!("Object '{}' is not an editable text object", name));
+            };
+            text.to_bmesh()?
+        };
+        self.push_undo(format!("convert_text_to_mesh:{}", name));
+        let stats = eval.stats();
+        let obj_mut = self.find_object_mut(name).unwrap();
+        obj_mut.data = ObjectData::Mesh { mesh: eval };
+        Ok(stats)
+    }
+
+    pub fn set_collection_parent(
+        &mut self,
+        child: &str,
+        parent: Option<&str>,
+    ) -> Result<(), String> {
+        if !self.data.collections.contains_key(child) {
+            return Err(format!("Collection '{}' not found", child));
+        }
+        if let Some(p) = parent {
+            if p == child {
+                return Err(format!("Collection '{}' cannot be its own parent", child));
+            }
+            if !self.data.collections.contains_key(p) {
+                return Err(format!("Parent collection '{}' not found", p));
+            }
+            // Cycle detection: walk ancestors of `p`
+            let mut curr = Some(p);
+            let mut guard = 0usize;
+            while let Some(anc) = curr {
+                if anc == child {
+                    return Err(format!(
+                        "Setting parent '{}' on '{}' would create a collection cycle",
+                        p, child
+                    ));
+                }
+                guard += 1;
+                if guard > self.data.collections.len() + 1 {
+                    break;
+                }
+                curr = self.data.collection_parents.get(anc).map(|s| s.as_str());
+            }
+        }
+        self.push_undo(format!("set_collection_parent:{}", child));
+        if let Some(p) = parent {
+            self.data
+                .collection_parents
+                .insert(child.to_string(), p.to_string());
+        } else {
+            self.data.collection_parents.remove(child);
+        }
+        Ok(())
+    }
+
+    pub fn collection_descendants(&self, root: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut queue = vec![root.to_string()];
+        visited.insert(root.to_string());
+        while let Some(curr) = queue.pop() {
+            let mut children: Vec<String> = self
+                .data
+                .collection_parents
+                .iter()
+                .filter_map(|(ch, par)| if par == &curr { Some(ch.clone()) } else { None })
+                .collect();
+            children.sort();
+            for ch in children {
+                if visited.insert(ch.clone()) {
+                    out.push(ch.clone());
+                    queue.push(ch);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn collection_members_recursive(&self, root: &str) -> Vec<String> {
+        let mut cols = vec![root.to_string()];
+        cols.extend(self.collection_descendants(root));
+        let mut seen = HashSet::new();
+        let mut members = Vec::new();
+        for c in cols {
+            if let Some(objs) = self.data.collections.get(&c) {
+                for name in objs {
+                    if seen.insert(name.clone()) {
+                        members.push(name.clone());
+                    }
+                }
+            }
+        }
+        members
+    }
+
     pub fn add_empty(&mut self, name: Option<&str>, location: [f32; 3]) -> String {
         let obj_name = self.unique_name(name.unwrap_or("Empty"));
         self.push_undo(format!("add_empty:{}", obj_name));
@@ -476,8 +610,14 @@ impl Scene {
                 m
             }
             ObjectData::Curve { curve } => curve.to_bmesh().ok()?,
+            ObjectData::Text { text } => text.to_bmesh().ok()?,
             ObjectData::Instance { source } => {
-                if !matches!(self.find_object(source)?.data, ObjectData::Mesh {..} | ObjectData::Curve {..}) {return None;}
+                if !matches!(
+                    self.find_object(source)?.data,
+                    ObjectData::Mesh { .. } | ObjectData::Curve { .. } | ObjectData::Text { .. }
+                ) {
+                    return None;
+                }
                 self.evaluated_mesh(source)?
             },
             _ => return None,
@@ -494,6 +634,7 @@ impl Scene {
             let t_base: BMesh = match &target_obj.data {
                 ObjectData::Mesh { mesh: t_mesh } => t_mesh.clone(),
                 ObjectData::Curve { curve } => curve.to_bmesh().ok()?,
+                ObjectData::Text { text } => text.to_bmesh().ok()?,
                 _ => return None,
             };
             let mut eval_t = evaluate_modifiers(&t_base, &target_obj.modifiers, |_| None);
@@ -842,7 +983,7 @@ impl Scene {
                     });
                     ("mesh".to_string(), Some(mesh.stats()), world_aabb)
                 }
-                ObjectData::Curve { .. } | ObjectData::Instance { .. } => {
+                ObjectData::Curve { .. } | ObjectData::Text { .. } | ObjectData::Instance { .. } => {
                     let wm = self.object_world_matrix(&obj.name);
                     let eval = self.evaluated_mesh(&obj.name);
                     let base_stats = eval.as_ref().map(|em| em.stats());
@@ -853,7 +994,12 @@ impl Scene {
                         }
                         b
                     });
-                    (if matches!(obj.data, ObjectData::Instance{..}) { "instance" } else { "curve" }.to_string(), base_stats, world_aabb)
+                    let kind_str = match obj.data {
+                        ObjectData::Instance { .. } => "instance",
+                        ObjectData::Text { .. } => "text",
+                        _ => "curve",
+                    };
+                    (kind_str.to_string(), base_stats, world_aabb)
                 }
                 ObjectData::Light { .. } => ("light".to_string(), None, None),
                 ObjectData::Camera { .. } => ("camera".to_string(), None, None),
@@ -902,9 +1048,14 @@ impl Scene {
                     let rm = self.evaluated_mesh(&obj.name).map(|m| m.to_render_mesh());
                     ("mesh".to_string(), rm)
                 }
-                ObjectData::Curve { .. } | ObjectData::Instance { .. } => {
+                ObjectData::Curve { .. } | ObjectData::Text { .. } | ObjectData::Instance { .. } => {
                     let rm = self.evaluated_mesh(&obj.name).map(|m| m.to_render_mesh());
-                    (if matches!(obj.data, ObjectData::Instance{..}) { "instance" } else { "curve" }.to_string(), rm)
+                    let kind_str = match obj.data {
+                        ObjectData::Instance { .. } => "instance",
+                        ObjectData::Text { .. } => "text",
+                        _ => "curve",
+                    };
+                    (kind_str.to_string(), rm)
                 }
                 ObjectData::Light { .. } => ("light".to_string(), None),
                 ObjectData::Camera { .. } => ("camera".to_string(), None),

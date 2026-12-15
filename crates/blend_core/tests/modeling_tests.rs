@@ -1030,3 +1030,307 @@ fn test_edit_mode_bisect_knife_slide_grid_fill_seam_uv_and_live_curves() {
     assert!(stats.faces > 10);
     assert!(matches!(scene.find_object(&cname).unwrap().data, ObjectData::Mesh { .. }));
 }
+
+#[test]
+fn test_view_projected_knife_cut_occlusion_and_interior_endpoints() {
+    use blend_core::edit_ops::{knife_cut_with_options, KnifeCutOptions};
+    use blend_core::math::Mat4;
+    use blend_core::primitives::{create_primitive, PrimitiveSpec};
+
+    // 1. Occluded view-projected cut on a Cube looking along +Y (hits front -Y face only)
+    let mut cube_occ = create_primitive(&PrimitiveSpec::Cube { size: 2.0 });
+    let occ_res = knife_cut_with_options(
+        &mut cube_occ,
+        &[[-1.2, -2.0, 0.0], [1.2, -2.0, 0.0]],
+        &Mat4::IDENTITY,
+        KnifeCutOptions {
+            world_space: false,
+            only_selected: false,
+            view_dir: Some([0.0, 1.0, 0.0]),
+            occlude_geometry: true,
+        },
+    )
+    .unwrap();
+    assert!(occ_res.selected_edges >= 1, "Occluded view-projected cut should create cut edge");
+    assert_eq!(
+        cube_occ.face_ids().len(),
+        7,
+        "Occluded view-projected cut should split only the front face (6 -> 7)"
+    );
+
+    // 2. Cut-through (occlude_geometry = false) splits both front and back faces
+    let mut cube_thru = create_primitive(&PrimitiveSpec::Cube { size: 2.0 });
+    let thru_res = knife_cut_with_options(
+        &mut cube_thru,
+        &[[-1.2, -2.0, 0.0], [1.2, -2.0, 0.0]],
+        &Mat4::IDENTITY,
+        KnifeCutOptions {
+            world_space: false,
+            only_selected: false,
+            view_dir: Some([0.0, 1.0, 0.0]),
+            occlude_geometry: false,
+        },
+    )
+    .unwrap();
+    assert!(thru_res.selected_edges >= 2);
+    assert!(
+        cube_thru.face_ids().len() > cube_occ.face_ids().len(),
+        "Cut-through should split both front and back faces ({} vs {})",
+        cube_thru.face_ids().len(),
+        cube_occ.face_ids().len()
+    );
+
+    // 3. Arbitrary interior endpoints on a single Plane face
+    let mut plane = create_primitive(&PrimitiveSpec::Plane { size: 2.0 });
+    let before_verts = plane.vert_ids().len();
+    let int_res = knife_cut_with_options(
+        &mut plane,
+        &[[-0.4, -0.25, 1.0], [0.4, 0.25, 1.0]],
+        &Mat4::IDENTITY,
+        KnifeCutOptions {
+            world_space: false,
+            only_selected: false,
+            view_dir: Some([0.0, 0.0, -1.0]),
+            occlude_geometry: true,
+        },
+    )
+    .unwrap();
+    assert!(
+        plane.vert_ids().len() >= before_verts + 2,
+        "Both interior endpoints should be inserted as vertices"
+    );
+    assert!(
+        int_res.selected_edges >= 1,
+        "Interior endpoints should be connected by a cut edge"
+    );
+    assert!(plane.face_ids().len() >= 5, "Plane should be cleanly subdivided around interior endpoints");
+}
+
+#[test]
+fn knife_cut_preserves_concave_face_and_clips_at_occlusion() {
+    use blend_core::bmesh::BMesh;
+    use blend_core::edit_ops::{knife_cut_with_options, KnifeCutOptions};
+
+    let options = KnifeCutOptions {
+        view_dir: Some([0.0, 0.0, -1.0]),
+        ..KnifeCutOptions::default()
+    };
+    let mut mesh = BMesh::new();
+    let vertices = [
+        [0., 0., 0.],
+        [3., 0., 0.],
+        [3., 1., 0.],
+        [1., 1., 0.],
+        [1., 3., 0.],
+        [0., 3., 0.],
+    ]
+    .map(|p| mesh.add_vert(Vec3::from_array(p)));
+    mesh.add_face(&vertices).unwrap();
+    let cut = knife_cut_with_options(
+        &mut mesh,
+        &[[2.5, 0.5, 2.], [2.8, 0.7, 2.]],
+        &Mat4::IDENTITY,
+        options,
+    )
+    .unwrap();
+    assert!(cut.selected_edges > 0);
+    mesh.validate().unwrap();
+    let area: f32 = mesh
+        .face_ids()
+        .iter()
+        .map(|&fid| {
+            let points: Vec<_> = mesh
+                .face_verts(fid)
+                .iter()
+                .map(|&v| mesh.vert(v).unwrap().pos)
+                .collect();
+            let area = 0.5
+                * points
+                    .iter()
+                    .zip(points.iter().cycle().skip(1))
+                    .map(|(a, b)| a.cross(*b).z)
+                    .sum::<f32>();
+            assert!(area > 0.0, "All new faces must retain the original winding");
+            area
+        })
+        .sum();
+    assert!((area - 5.0).abs() < 1e-5);
+
+    let mut layers = BMesh::new();
+    for (extent, depth) in [(2., 0.), (1., 1.)] {
+        let vertices = [
+            [-extent, -extent, depth],
+            [extent, -extent, depth],
+            [extent, extent, depth],
+            [-extent, extent, depth],
+        ]
+        .map(|p| layers.add_vert(Vec3::from_array(p)));
+        layers.add_face(&vertices).unwrap();
+    }
+    let mut exposed = layers.clone();
+    let cut = knife_cut_with_options(
+        &mut exposed,
+        &[[-3., 1.5, 2.], [3., 1.5, 2.]],
+        &Mat4::IDENTITY,
+        options,
+    )
+    .unwrap();
+    assert_eq!(
+        cut.selected_edges, 1,
+        "The rear face is visible along the entire stroke"
+    );
+    let cut = knife_cut_with_options(
+        &mut layers,
+        &[[-3., 0.2, 2.], [3., 0.2, 2.]],
+        &Mat4::IDENTITY,
+        options,
+    )
+    .unwrap();
+    assert!(
+        cut.selected_edges >= 3,
+        "Both exposed ends and the foreground should be cut"
+    );
+    let mut lengths = [0.0, 0.0];
+    for eid in layers.edge_ids() {
+        let edge = layers.edge(eid).unwrap();
+        if edge.select {
+            let [a, b] = [edge.v1, edge.v2].map(|v| layers.vert(v).unwrap().pos);
+            if a.z == 0.0 {
+                assert!(a.x.max(b.x) <= -1. + 1e-5 || a.x.min(b.x) >= 1. - 1e-5);
+            }
+            lengths[a.z as usize] += a.distance(b);
+        }
+    }
+    assert!((lengths[0] - 2.).abs() < 1e-5 && (lengths[1] - 2.).abs() < 1e-5);
+    layers.validate().unwrap();
+}
+
+#[test]
+fn test_abf_uv_unwrap_and_overlap_diagnostics() {
+    use blend_core::edit_ops::{diagnose_uv_overlaps, mark_seam, unwrap_uvs_with_options, UvUnwrapMethod};
+    use blend_core::math::Vec2;
+    use blend_core::primitives::{create_primitive, PrimitiveSpec};
+
+    let mut cyl = create_primitive(&PrimitiveSpec::Cylinder {
+        vertices: 12,
+        radius: 1.0,
+        depth: 2.0,
+        cap_ends: true,
+    });
+    // Mark a vertical seam on the side wall
+    for eid in cyl.edge_ids() {
+        if let Some(e) = cyl.edge(eid) {
+            let p1 = cyl.vert(e.v1).unwrap().pos;
+            let p2 = cyl.vert(e.v2).unwrap().pos;
+            if p1.x > 0.9 && p2.x > 0.9 && (p1.z - p2.z).abs() > 1.0 {
+                cyl.edge_mut(eid).unwrap().select = true;
+            }
+        }
+    }
+    mark_seam(&mut cyl, false);
+
+    let islands = unwrap_uvs_with_options(&mut cyl, 0.02, UvUnwrapMethod::Abf, false).unwrap();
+    assert!(islands >= 1);
+    let clean_report = diagnose_uv_overlaps(&cyl, false);
+    assert!(clean_report.total_tris > 0);
+    assert_eq!(clean_report.out_of_bounds_tris, 0);
+    assert_eq!(clean_report.degenerate_tris, 0);
+
+    // Deliberately create overlapping UVs on two faces of a cube and verify diagnostics catch it
+    let mut cube = create_primitive(&PrimitiveSpec::Cube { size: 2.0 });
+    let fids = cube.face_ids();
+    for &fid in &fids[0..2] {
+        let loops = cube.face(fid).unwrap().loops.clone();
+        let quad = [
+            Vec2::new(0.1, 0.1),
+            Vec2::new(0.6, 0.1),
+            Vec2::new(0.6, 0.6),
+            Vec2::new(0.1, 0.6),
+        ];
+        for (lid, uv) in loops.into_iter().zip(quad) {
+            cube.loop_mut(lid).unwrap().uv = uv;
+        }
+    }
+    let dirty_report = diagnose_uv_overlaps(&cube, false);
+    assert!(
+        dirty_report.overlapping_pairs > 0,
+        "diagnose_uv_overlaps must detect overlapping UV faces"
+    );
+    assert!(dirty_report.overlapping_faces.len() >= 2);
+}
+
+#[test]
+fn test_outline_text_kerning_editable_text_and_hierarchical_collections() {
+    use blend_core::primitives::PrimitiveSpec;
+    use blend_core::scene::{ObjectData, Scene};
+    use blend_core::text::{FontMode, TextAlign, TextObject};
+
+    // 1. Outline font + kerning check on "AV"
+    let av_kerned = TextObject {
+        text: "AV".into(),
+        size: 1.0,
+        depth: 0.1,
+        font_mode: FontMode::Outline,
+        kerning: true,
+        letter_spacing: 0.0,
+        stroke_width: 0.12,
+        align: TextAlign::Center,
+    };
+    let av_unkerned = TextObject {
+        kerning: false,
+        ..av_kerned.clone()
+    };
+    let bm_kerned = av_kerned.to_bmesh().unwrap();
+    let bm_unkerned = av_unkerned.to_bmesh().unwrap();
+    let w_kerned = bm_kerned.aabb().size().x;
+    let w_unkerned = bm_unkerned.aabb().size().x;
+    assert!(
+        w_kerned < w_unkerned,
+        "Kerning on 'AV' should tighten advance width ({} < {})",
+        w_kerned,
+        w_unkerned
+    );
+    let center_x = bm_kerned.aabb().center().x;
+    assert!(
+        center_x.abs() < 0.05,
+        "Center-aligned text should be centered near X=0 (got {})",
+        center_x
+    );
+
+    // 2. Live editable ObjectData::Text + convert_text_to_mesh
+    let mut scene = Scene::new();
+    let tname = scene
+        .add_text_object(
+            Some("Title"),
+            av_kerned,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+        )
+        .unwrap();
+    assert!(matches!(
+        scene.find_object(&tname).unwrap().data,
+        ObjectData::Text { .. }
+    ));
+    assert!(scene.evaluated_mesh(&tname).is_some());
+    let stats = scene.convert_text_to_mesh(&tname).unwrap();
+    assert!(stats.faces > 0);
+    assert!(matches!(
+        scene.find_object(&tname).unwrap().data,
+        ObjectData::Mesh { .. }
+    ));
+
+    // 3. Hierarchical collections + cycle detection
+    let c1 = scene.add_primitive(Some("BoxA"), &PrimitiveSpec::Cube { size: 1.0 }, [0.0; 3], [0.0; 3], [1.0; 3]);
+    let c2 = scene.add_primitive(Some("BoxB"), &PrimitiveSpec::Cube { size: 1.0 }, [2.0, 0.0, 0.0], [0.0; 3], [1.0; 3]);
+    scene.data.collections.insert("Root".into(), vec![c1.clone()]);
+    scene.data.collections.insert("Child".into(), vec![c2.clone()]);
+    scene.set_collection_parent("Child", Some("Root")).unwrap();
+    assert!(
+        scene.set_collection_parent("Root", Some("Child")).is_err(),
+        "Cycle Root -> Child -> Root must be rejected"
+    );
+    assert_eq!(scene.collection_descendants("Root"), vec!["Child".to_string()]);
+    let members = scene.collection_members_recursive("Root");
+    assert!(members.contains(&c1) && members.contains(&c2));
+}

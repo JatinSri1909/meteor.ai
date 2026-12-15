@@ -216,14 +216,89 @@ function getProceduralTexture(matDef) {
 }
 
 function disposeGroup(group) {
-  while (group.children.length > 0) {
-    const child = group.children.pop();
-    if (child.geometry) child.geometry.dispose();
+  const disposedGeo = new Set();
+  const disposedMat = new Set();
+  group.traverse((child) => {
+    if (child === group) return;
+    if (child.isInstancedMesh && typeof child.dispose === 'function') {
+      child.dispose();
+    }
+    if (child.geometry && !disposedGeo.has(child.geometry)) {
+      child.geometry.dispose();
+      disposedGeo.add(child.geometry);
+    }
     if (child.material) {
-      if (Array.isArray(child.material)) child.material.forEach((m) => m.dispose());
-      else child.material.dispose();
+      const mats = Array.isArray(child.material) ? child.material : [child.material];
+      for (const m of mats) {
+        if (m && !disposedMat.has(m)) {
+          m.dispose();
+          disposedMat.add(m);
+        }
+      }
+    }
+  });
+  while (group.children.length > 0) {
+    group.children.pop();
+  }
+}
+
+function buildSurfaceGeoAndMat(obj, rm) {
+  const geo = new THREE.BufferGeometry();
+  const pos = new Float32Array(rm.positions.flat());
+  const norm = new Float32Array(rm.normals.flat());
+  const uvs = new Float32Array((rm.uvs || []).flat());
+  const colors = new Float32Array(rm.positions.length * 3);
+
+  const texturedMat = (obj.materials || []).find((m) => m && m.texture);
+  const texMap = texturedMat ? getProceduralTexture(texturedMat) : null;
+
+  const triCount = rm.indices.length / 3;
+  const vertColorSet = new Uint8Array(rm.positions.length);
+  for (let t = 0; t < triCount; t++) {
+    const mi = rm.material_indices[t] ?? 0;
+    const m = obj.materials[mi] || { base_color: [0.76, 0.78, 0.82, 1.0] };
+    const sel = obj.is_edit_target && rm.face_selected[t];
+    const useTex = Boolean(m.texture && texMap);
+    const baseR = useTex ? 1.0 : m.base_color[0];
+    const baseG = useTex ? 1.0 : m.base_color[1];
+    const baseB = useTex ? 1.0 : m.base_color[2];
+    const r = sel ? baseR * 0.4 + 0.6 : baseR;
+    const g = sel ? baseG * 0.4 + 0.36 : baseG;
+    const b = sel ? baseB * 0.4 + 0.04 : baseB;
+    for (let k = 0; k < 3; k++) {
+      const vi = rm.indices[t * 3 + k];
+      if (!vertColorSet[vi]) {
+        const mask = rm.masks ? (rm.masks[vi] || 0) : 0;
+        const mt = Math.min(1, Math.max(0, mask)) * 0.65;
+        colors[vi * 3] = r * (1 - mt) + 0.14 * mt;
+        colors[vi * 3 + 1] = g * (1 - mt) + 0.11 * mt;
+        colors[vi * 3 + 2] = b * (1 - mt) + 0.18 * mt;
+        vertColorSet[vi] = 1;
+      }
     }
   }
+
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute('normal', new THREE.BufferAttribute(norm, 3));
+  if (uvs.length === rm.positions.length * 2) {
+    geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  }
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  geo.setIndex(rm.indices);
+
+  const firstMat = texturedMat || obj.materials[rm.material_indices[0]] || obj.materials[0] || { metallic: 0.0, roughness: 0.5 };
+  const mat = new THREE.MeshStandardMaterial({
+    vertexColors: true,
+    map: texMap,
+    emissive: new THREE.Color().fromArray(firstMat.emissive || [0, 0, 0]),
+    metalness: firstMat.metallic ?? 0.0,
+    roughness: firstMat.roughness ?? 0.5,
+    side: THREE.DoubleSide,
+    polygonOffset: true,
+    polygonOffsetFactor: 1,
+    polygonOffsetUnits: 1,
+  });
+  return { geo, mat };
 }
 
 function rebuildThreeScene(payload) {
@@ -235,7 +310,7 @@ function rebuildThreeScene(payload) {
   let totalTris = 0;
 
   const sources = new Map(payload.objects.map(obj => [obj.name, obj]));
-  const geometryCache = new Map();
+  const instancedBatches = new Map();
   for (const obj of payload.objects) {
     if (obj.instance_source) obj.render_mesh = sources.get(obj.instance_source)?.render_mesh;
     if (!obj.visible || !obj.render_mesh) continue;
@@ -244,7 +319,6 @@ function rebuildThreeScene(payload) {
     totalVerts += rm.vert_positions.length;
     totalTris += rm.indices.length / 3;
 
-    const objRoot = new THREE.Group();
     const mat4 = new THREE.Matrix4();
     const c = obj.world_matrix;
     mat4.set(
@@ -253,70 +327,28 @@ function rebuildThreeScene(payload) {
       c[0][2], c[1][2], c[2][2], c[3][2],
       c[0][3], c[1][3], c[2][3], c[3][3]
     );
+
+    const sharedKey = obj.instance_source && !obj.is_edit_target
+      ? JSON.stringify([obj.instance_source, obj.materials.map(m => m.name)])
+      : null;
+
+    if (sharedKey && currentShading !== 'wireframe' && rm.indices.length > 0) {
+      let batch = instancedBatches.get(sharedKey);
+      if (!batch) {
+        batch = { sampleObj: obj, rm, matrices: [], names: [] };
+        instancedBatches.set(sharedKey, batch);
+      }
+      batch.matrices.push(mat4);
+      batch.names.push(obj.name);
+      if (currentShading === 'solid') continue;
+    }
+
+    const objRoot = new THREE.Group();
     objRoot.applyMatrix4(mat4);
 
-    const sharedKey = obj.instance_source && JSON.stringify([obj.instance_source, obj.materials.map(m => m.name)]);
-    if (sharedKey && geometryCache.has(sharedKey)) {
-      objRoot.add(geometryCache.get(sharedKey).clone());
-    } else if (currentShading !== 'wireframe' && rm.indices.length > 0) {
-      const geo = new THREE.BufferGeometry();
-      const pos = new Float32Array(rm.positions.flat());
-      const norm = new Float32Array(rm.normals.flat());
-      const uvs = new Float32Array((rm.uvs || []).flat());
-      const colors = new Float32Array(rm.positions.length * 3);
-
-      const texturedMat = (obj.materials || []).find((m) => m && m.texture);
-      const texMap = texturedMat ? getProceduralTexture(texturedMat) : null;
-
-      const triCount = rm.indices.length / 3;
-      const vertColorSet = new Uint8Array(rm.positions.length);
-      for (let t = 0; t < triCount; t++) {
-        const mi = rm.material_indices[t] ?? 0;
-        const m = obj.materials[mi] || { base_color: [0.76, 0.78, 0.82, 1.0] };
-        const sel = obj.is_edit_target && rm.face_selected[t];
-        const useTex = Boolean(m.texture && texMap);
-        const baseR = useTex ? 1.0 : m.base_color[0];
-        const baseG = useTex ? 1.0 : m.base_color[1];
-        const baseB = useTex ? 1.0 : m.base_color[2];
-        const r = sel ? baseR * 0.4 + 0.6 : baseR;
-        const g = sel ? baseG * 0.4 + 0.36 : baseG;
-        const b = sel ? baseB * 0.4 + 0.04 : baseB;
-        for (let k = 0; k < 3; k++) {
-          const vi = rm.indices[t * 3 + k];
-          if (!vertColorSet[vi]) {
-            const mask = rm.masks ? (rm.masks[vi] || 0) : 0;
-            const mt = Math.min(1, Math.max(0, mask)) * 0.65;
-            colors[vi * 3] = r * (1 - mt) + 0.14 * mt;
-            colors[vi * 3 + 1] = g * (1 - mt) + 0.11 * mt;
-            colors[vi * 3 + 2] = b * (1 - mt) + 0.18 * mt;
-            vertColorSet[vi] = 1;
-          }
-        }
-      }
-
-      geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-      geo.setAttribute('normal', new THREE.BufferAttribute(norm, 3));
-      if (uvs.length === rm.positions.length * 2) {
-        geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
-      }
-      geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-      geo.setIndex(rm.indices);
-
-      const firstMat = texturedMat || obj.materials[rm.material_indices[0]] || obj.materials[0] || { metallic: 0.0, roughness: 0.5 };
-      const mat = new THREE.MeshStandardMaterial({
-        vertexColors: true,
-        map: texMap,
-        emissive: new THREE.Color().fromArray(firstMat.emissive || [0, 0, 0]),
-        metalness: firstMat.metallic ?? 0.0,
-        roughness: firstMat.roughness ?? 0.5,
-        side: THREE.DoubleSide,
-        polygonOffset: true,
-        polygonOffsetFactor: 1,
-        polygonOffsetUnits: 1,
-      });
-      const surface = new THREE.Mesh(geo, mat);
-      if (sharedKey) geometryCache.set(sharedKey, surface);
-      objRoot.add(surface);
+    if (!sharedKey && currentShading !== 'wireframe' && rm.indices.length > 0) {
+      const { geo, mat } = buildSurfaceGeoAndMat(obj, rm);
+      objRoot.add(new THREE.Mesh(geo, mat));
     }
 
     if (currentShading !== 'solid' && rm.wire_edges.length > 0) {
@@ -339,6 +371,19 @@ function rebuildThreeScene(payload) {
     }
 
     sceneGroup.add(objRoot);
+  }
+
+  for (const batch of instancedBatches.values()) {
+    const { geo, mat } = buildSurfaceGeoAndMat(batch.sampleObj, batch.rm);
+    const instMesh = new THREE.InstancedMesh(geo, mat, batch.matrices.length);
+    for (let i = 0; i < batch.matrices.length; i++) {
+      instMesh.setMatrixAt(i, batch.matrices[i]);
+    }
+    instMesh.instanceMatrix.needsUpdate = true;
+    instMesh.userData.instanceSource = batch.sampleObj.instance_source;
+    instMesh.userData.instanceNames = batch.names;
+    instMesh.computeBoundingSphere();
+    sceneGroup.add(instMesh);
   }
 
   const isEdit = payload.mode === 'edit';

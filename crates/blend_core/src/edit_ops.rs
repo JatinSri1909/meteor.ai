@@ -2815,6 +2815,275 @@ pub fn bisect_mesh(
     Ok(summarize_selection(bm))
 }
 
+/// Options controlling freeform and view-projected knife cuts.
+#[derive(Debug, Clone, Copy)]
+pub struct KnifeCutOptions {
+    pub world_space: bool,
+    pub only_selected: bool,
+    /// Optional view direction (ray from camera toward the scene). When `Some`,
+    /// the cut plane is formed by `segment_dir x view_dir` and endpoints are ray-projected.
+    pub view_dir: Option<[f32; 3]>,
+    /// When `true` (default) and `view_dir` is provided, only front-facing, unoccluded faces
+    /// visible from the camera are cut. When `false`, cuts through the entire mesh.
+    pub occlude_geometry: bool,
+}
+
+impl Default for KnifeCutOptions {
+    fn default() -> Self {
+        Self {
+            world_space: true,
+            only_selected: false,
+            view_dir: None,
+            occlude_geometry: true,
+        }
+    }
+}
+
+/// Möller-Trumbore ray-triangle intersection returning signed ray parameter `t`.
+fn ray_tri_intersect_signed(orig: Vec3, dir: Vec3, v0: Vec3, v1: Vec3, v2: Vec3) -> Option<f32> {
+    let e1 = v1 - v0;
+    let e2 = v2 - v0;
+    let h = dir.cross(e2);
+    let a = e1.dot(h);
+    if a.abs() < 1e-7 {
+        return None;
+    }
+    let f = 1.0 / a;
+    let s = orig - v0;
+    let u = f * s.dot(h);
+    if !(-1e-4..=1.0 + 1e-4).contains(&u) {
+        return None;
+    }
+    let q = s.cross(e1);
+    let v = f * dir.dot(q);
+    if v < -1e-4 || u + v > 1.0 + 1e-4 {
+        return None;
+    }
+    Some(f * e2.dot(q))
+}
+
+fn point_to_segment_dist(p: Vec3, a: Vec3, b: Vec3) -> f32 {
+    let ab = b - a;
+    let len_sq = ab.length_sq();
+    if len_sq < 1e-12 {
+        return p.distance(a);
+    }
+    let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+    p.distance(a + ab * t)
+}
+
+fn point_in_face_strict(bm: &BMesh, fid: FaceId, pos: Vec3, border_tol: f32) -> bool {
+    let fverts = bm.face_verts(fid);
+    if fverts.len() < 3 {
+        return false;
+    }
+    let pts: Vec<Vec3> = fverts
+        .iter()
+        .filter_map(|&v| bm.vert(v).map(|bv| bv.pos))
+        .collect();
+    if pts.len() < 3 {
+        return false;
+    }
+    for i in 0..pts.len() {
+        if pos.distance(pts[i]) <= border_tol {
+            return false;
+        }
+        if point_to_segment_dist(pos, pts[i], pts[(i + 1) % pts.len()]) <= border_tol {
+            return false;
+        }
+    }
+    let fn_vec = polygon_normal_newell(&pts);
+    if fn_vec.length_sq() < 1e-10 {
+        return false;
+    }
+    let n = fn_vec.normalized();
+    // Ensure point lies near the face plane
+    if (pos - pts[0]).dot(n).abs() > 0.05 {
+        return false;
+    }
+    // Check inside any ear-clipped triangle of the face
+    for tri in ear_clip_triangulate(&pts, n) {
+        let a = pts[tri[0]];
+        let b = pts[tri[1]];
+        let c = pts[tri[2]];
+        let c0 = (b - a).cross(pos - a).dot(n);
+        let c1 = (c - b).cross(pos - b).dot(n);
+        let c2 = (a - c).cross(pos - c).dot(n);
+        if c0 >= -1e-4 && c1 >= -1e-4 && c2 >= -1e-4 {
+            return true;
+        }
+    }
+    false
+}
+
+// Subdivide the containing ear(s), including both sides if the point lies on
+// an ear diagonal. Fanning from the point to the whole face can cross a concave boundary.
+fn insert_interior_face_vertex(
+    bm: &mut BMesh,
+    fid: FaceId,
+    pos: Vec3,
+) -> Option<(VertId, Vec<FaceId>)> {
+    let face = bm.face(fid)?.clone();
+    let verts = bm.face_verts(fid);
+    let uvs = bm.face_uvs(fid);
+    let points: Vec<_> = verts.iter().map(|&v| bm.vert(v).unwrap().pos).collect();
+    let normal = polygon_normal_newell(&points).normalized();
+    let mut patches = Vec::new();
+    for [a, b, c] in ear_clip_triangulate(&points, normal) {
+        let [p, q, r] = [points[a], points[b], points[c]];
+        let area = (q - p).cross(r - p).dot(normal);
+        if area <= 0.0 {
+            return None;
+        }
+        let w = [
+            (q - pos).cross(r - pos).dot(normal) / area,
+            (r - pos).cross(p - pos).dot(normal) / area,
+            (p - pos).cross(q - pos).dot(normal) / area,
+        ];
+        if w.iter().all(|&weight| weight >= -1e-6) {
+            let uv = uvs[a] * w[0] + uvs[b] * w[1] + uvs[c] * w[2];
+            for (a, b, opposite) in [(a, b, w[2]), (b, c, w[0]), (c, a, w[1])] {
+                if opposite > 1e-6 {
+                    patches.push(([a, b, verts.len()], [uvs[a], uvs[b], uv]));
+                }
+            }
+        } else {
+            patches.push(([a, b, c], [uvs[a], uvs[b], uvs[c]]));
+        }
+    }
+    if !patches.iter().any(|(indices, _)| indices[2] == verts.len()) {
+        return None;
+    }
+
+    bm.remove_face(fid, false);
+    let interior = bm.add_vert(pos);
+    let mut new_faces = Vec::with_capacity(patches.len());
+    for (indices, uvs) in patches {
+        let triangle = indices.map(|i| verts.get(i).copied().unwrap_or(interior));
+        let fid = bm
+            .add_face_with_uvs(&triangle, &uvs, face.material_index, face.smooth)
+            .expect("Ear subdivision uses distinct, existing vertices");
+        let new_face = bm.face_mut(fid).unwrap();
+        new_face.select = face.select;
+        new_face.face_group.clone_from(&face.face_group);
+        new_faces.push(fid);
+    }
+    Some((interior, new_faces))
+}
+
+struct KnifeDepthSpan {
+    face: FaceId,
+    along: [f32; 2],
+    depth: [f32; 2],
+}
+
+impl KnifeDepthSpan {
+    fn depth_at(&self, along: f32) -> f32 {
+        let t = (along - self.along[0]) / (self.along[1] - self.along[0]);
+        self.depth[0] + (self.depth[1] - self.depth[0]) * t
+    }
+}
+
+// Intersect triangles with the cut plane. In that plane, each span has linear
+// depth along the stroke. Visibility can only change at a span end or a depth crossing.
+fn visible_knife_ranges(
+    bm: &BMesh,
+    origin: Vec3,
+    axis: Vec3,
+    view: Vec3,
+    length: f32,
+    eps: f32,
+) -> HashMap<FaceId, Vec<[f32; 2]>> {
+    let plane_normal = axis.cross(view);
+    let mut spans = Vec::new();
+    for face in bm.face_ids() {
+        let points: Vec<_> = bm
+            .face_verts(face)
+            .iter()
+            .map(|&v| bm.vert(v).unwrap().pos - origin)
+            .collect();
+        let normal = polygon_normal_newell(&points);
+        for indices in ear_clip_triangulate(&points, normal) {
+            let tri = indices.map(|i| points[i]);
+            let distance = tri.map(|p| p.dot(plane_normal));
+            if distance.iter().all(|d| d.abs() <= eps) {
+                continue;
+            }
+            let mut hits = Vec::with_capacity(3);
+            for i in 0..3 {
+                let j = (i + 1) % 3;
+                if distance[i].abs() <= eps {
+                    hits.push(tri[i]);
+                } else if (distance[i] < -eps && distance[j] > eps)
+                    || (distance[i] > eps && distance[j] < -eps)
+                {
+                    hits.push(tri[i].lerp(tri[j], distance[i] / (distance[i] - distance[j])));
+                }
+            }
+            hits.sort_unstable_by(|a, b| a.dot(axis).total_cmp(&b.dot(axis)));
+            if let (Some(first), Some(last)) = (hits.first(), hits.last()) {
+                let along = [first.dot(axis), last.dot(axis)];
+                if along[1] - along[0] > eps && along[1] > 0.0 && along[0] < length {
+                    spans.push(KnifeDepthSpan {
+                        face,
+                        along,
+                        depth: [first.dot(view), last.dot(view)],
+                    });
+                }
+            }
+        }
+    }
+
+    spans.sort_unstable_by(|a, b| a.along[0].total_cmp(&b.along[0]));
+    let mut breaks = vec![0.0, length];
+    for (i, a) in spans.iter().enumerate() {
+        breaks.extend(a.along.map(|x| x.clamp(0.0, length)));
+        for b in &spans[i + 1..] {
+            if b.along[0] >= a.along[1] {
+                break;
+            }
+            let left = b.along[0].max(0.0);
+            let right = a.along[1].min(b.along[1]).min(length);
+            if right - left <= eps {
+                continue;
+            }
+            let d0 = a.depth_at(left) - b.depth_at(left);
+            let d1 = a.depth_at(right) - b.depth_at(right);
+            if (d0 < 0.0 && d1 > 0.0) || (d0 > 0.0 && d1 < 0.0) {
+                breaks.push(left + (right - left) * (d0 / (d0 - d1)));
+            }
+        }
+    }
+    breaks.sort_unstable_by(f32::total_cmp);
+    breaks.dedup_by(|a, b| (*a - *b).abs() <= eps);
+
+    let mut ranges: HashMap<FaceId, Vec<[f32; 2]>> = HashMap::new();
+    let mut active = Vec::<&KnifeDepthSpan>::new();
+    let mut next = 0;
+    for interval in breaks.windows(2) {
+        let mid = (interval[0] + interval[1]) * 0.5;
+        active.retain(|span| span.along[1] >= mid);
+        while next < spans.len() && spans[next].along[0] <= mid {
+            if spans[next].along[1] >= mid {
+                active.push(&spans[next]);
+            }
+            next += 1;
+        }
+        if let Some(front) = active.iter().min_by(|a, b| {
+            a.depth_at(mid)
+                .total_cmp(&b.depth_at(mid))
+                .then(a.face.0.cmp(&b.face.0))
+        }) {
+            let ranges = ranges.entry(front.face).or_default();
+            match ranges.last_mut() {
+                Some(last) if (last[1] - interval[0]).abs() <= eps => last[1] = interval[1],
+                _ => ranges.push([interval[0], interval[1]]),
+            }
+        }
+    }
+    ranges
+}
+
 /// Freeform knife cut along a 3D polyline, splitting intersected edges and faces locally.
 pub fn knife_cut(
     bm: &mut BMesh,
@@ -2822,6 +3091,27 @@ pub fn knife_cut(
     world_mat: &Mat4,
     world_space: bool,
     only_selected: bool,
+) -> Result<SelectionSummary, String> {
+    knife_cut_with_options(
+        bm,
+        points,
+        world_mat,
+        KnifeCutOptions {
+            world_space,
+            only_selected,
+            view_dir: None,
+            occlude_geometry: true,
+        },
+    )
+}
+
+/// Robust knife cut supporting view-projected cuts (`view_dir`), occlusion / cut-through control
+/// (`occlude_geometry`), and arbitrary interior endpoints on faces.
+pub fn knife_cut_with_options(
+    bm: &mut BMesh,
+    points: &[[f32; 3]],
+    world_mat: &Mat4,
+    options: KnifeCutOptions,
 ) -> Result<SelectionSummary, String> {
     if points.len() < 2 {
         return Err("Knife cut requires at least 2 points".into());
@@ -2831,13 +3121,23 @@ pub fn knife_cut(
         .iter()
         .map(|&p| {
             let v = Vec3::from_array(p);
-            if world_space {
+            if options.world_space {
                 inv_world.transform_point(v)
             } else {
                 v
             }
         })
         .collect();
+
+    let local_view_dir: Option<Vec3> = options.view_dir.map(|vd| {
+        let v = Vec3::from_array(vd);
+        let mapped = if options.world_space {
+            inv_world.transform_vector(v)
+        } else {
+            v
+        };
+        mapped.normalized_or(Vec3::new(0.0, -1.0, 0.0))
+    });
 
     bm.recompute_normals();
     let eps = 1e-5f32;
@@ -2855,116 +3155,235 @@ pub fn knife_cut(
         let seg_mid = a.lerp(b, 0.5);
         let search_r = (seg_len * 0.65).max(0.15);
 
-        // Estimate local surface normal from faces near the segment
-        let mut avg_norm = Vec3::ZERO;
-        let mut scoped_faces = HashSet::new();
-        for fid in bm.face_ids() {
-            let Some(f) = bm.face(fid) else { continue };
-            if only_selected && !f.select {
+        let mut scoped_faces: HashMap<FaceId, FaceId> = HashMap::new();
+        let mut visible_ranges = None;
+        let (cut_n, seg_axis, seg_span) = if let Some(vdir) = local_view_dir {
+            let seg_perp = seg_vec - vdir * seg_vec.dot(vdir);
+            let span = seg_perp.length();
+            if span < 1e-6 {
                 continue;
             }
-            let c = bm.face_centroid(fid);
-            if c.distance(seg_mid) <= search_r + seg_len {
-                scoped_faces.insert(fid);
-                let w = 1.0 / (c.distance(seg_mid) + 0.05);
-                avg_norm += f.normal * w;
+            let axis = seg_perp / span;
+            let cn = axis.cross(vdir).normalized_or(Vec3::Z);
+            if options.occlude_geometry {
+                visible_ranges = Some(visible_knife_ranges(bm, a, axis, vdir, span, eps));
             }
-        }
+
+            for fid in bm.face_ids() {
+                let Some(f) = bm.face(fid) else { continue };
+                if options.only_selected && !f.select {
+                    continue;
+                }
+                if let Some(ranges) = &visible_ranges {
+                    if f.normal.dot(vdir) >= -1e-4 || !ranges.contains_key(&fid) {
+                        continue;
+                    }
+                }
+                scoped_faces.insert(fid, fid);
+            }
+            (cn, axis, span)
+        } else {
+            // Legacy local surface-normal heuristic
+            let mut avg_norm = Vec3::ZERO;
+            for fid in bm.face_ids() {
+                let Some(f) = bm.face(fid) else { continue };
+                if options.only_selected && !f.select {
+                    continue;
+                }
+                let c = bm.face_centroid(fid);
+                if c.distance(seg_mid) <= search_r + seg_len {
+                    scoped_faces.insert(fid, fid);
+                    let w = 1.0 / (c.distance(seg_mid) + 0.05);
+                    avg_norm += f.normal * w;
+                }
+            }
+            let surf_n = avg_norm.normalized_or(Vec3::Z);
+            let mut cn = seg_dir.cross(surf_n);
+            if cn.length_sq() < 1e-6 {
+                cn = seg_dir.cross(Vec3::Z);
+                if cn.length_sq() < 1e-6 {
+                    cn = seg_dir.cross(Vec3::X);
+                }
+            }
+            (cn.normalized(), seg_dir, seg_len)
+        };
+
         if scoped_faces.is_empty() {
             continue;
         }
-        let surf_n = avg_norm.normalized_or(Vec3::Z);
-        let mut cut_n = seg_dir.cross(surf_n);
-        if cut_n.length_sq() < 1e-6 {
-            cut_n = seg_dir.cross(Vec3::Z);
-            if cut_n.length_sq() < 1e-6 {
-                cut_n = seg_dir.cross(Vec3::X);
-            }
-        }
-        let cut_n = cut_n.normalized();
 
-        // Collect edges of scoped faces and split those crossing the segment's cutting plane within the segment span
-        let mut scoped_edges = HashSet::new();
-        for &fid in &scoped_faces {
-            for eid in bm.face_edges(fid) {
-                scoped_edges.insert(eid);
+        let visible = |root: FaceId, min: f32, max: f32| {
+            if let Some(ranges) = &visible_ranges {
+                return ranges[&root]
+                    .iter()
+                    .any(|r| min >= r[0] - eps && max <= r[1] + eps);
             }
-        }
-
-        let mut seg_cut_verts: HashSet<VertId> = HashSet::new();
-        for eid in scoped_edges {
-            let Some(e) = bm.edge(eid) else { continue };
-            let (Some(v1), Some(v2)) = (bm.vert(e.v1), bm.vert(e.v2)) else {
-                continue;
+            let tolerance = if local_view_dir.is_some() {
+                eps
+            } else {
+                0.05 * seg_span
             };
-            let d1 = (v1.pos - a).dot(cut_n);
-            let d2 = (v2.pos - a).dot(cut_n);
-            if d1.abs() <= eps {
-                let along = (v1.pos - a).dot(seg_dir);
-                if along >= -0.05 * seg_len && along <= 1.05 * seg_len {
-                    seg_cut_verts.insert(e.v1);
+            min >= -tolerance && max <= seg_span + tolerance
+        };
+
+        // Insert stroke and visibility endpoints, then intersect the new internal
+        // edges as well as the original boundary with the cut plane.
+        let mut endpoints = vec![(0.0, a), (seg_span, b)];
+        if let Some(ranges) = &visible_ranges {
+            endpoints = scoped_faces
+                .keys()
+                .flat_map(|fid| ranges[fid].iter().flatten().copied())
+                .map(|x| (x, a + seg_axis * x))
+                .collect();
+            endpoints.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            endpoints.dedup_by(|a, b| (a.0 - b.0).abs() <= eps);
+        }
+
+        let mut seg_cut_verts = HashSet::new();
+        for (along, endpoint) in endpoints {
+            let mut candidates: Vec<_> = scoped_faces
+                .iter()
+                .map(|(&fid, &root)| (fid, root))
+                .collect();
+            candidates.sort_unstable_by_key(|(fid, _)| fid.0);
+            for (fid, root) in candidates {
+                if !visible(root, along, along) {
+                    continue;
                 }
-            }
-            if d2.abs() <= eps {
-                let along = (v2.pos - a).dot(seg_dir);
-                if along >= -0.05 * seg_len && along <= 1.05 * seg_len {
-                    seg_cut_verts.insert(e.v2);
-                }
-            }
-            if (d1 < -eps && d2 > eps) || (d1 > eps && d2 < -eps) {
-                let t = (d1 / (d1 - d2)).clamp(1e-4, 1.0 - 1e-4);
-                let hit_pt = v1.pos.lerp(v2.pos, t);
-                let along = (hit_pt - a).dot(seg_dir);
-                let perp_surf = (hit_pt - a - seg_dir * along).length();
-                if along >= -0.05 * seg_len
-                    && along <= 1.05 * seg_len
-                    && perp_surf <= search_r * 2.5
-                {
-                    if let Ok((mid_v, _, _)) = bm.split_edge(eid, t) {
-                        seg_cut_verts.insert(mid_v);
+                let points: Vec<_> = bm
+                    .face_verts(fid)
+                    .iter()
+                    .map(|&v| bm.vert(v).unwrap().pos)
+                    .collect();
+                let normal = polygon_normal_newell(&points).normalized_or(Vec3::Z);
+                let hit = if let Some(view) = local_view_dir {
+                    ear_clip_triangulate(&points, normal)
+                        .into_iter()
+                        .filter_map(|[a, b, c]| {
+                            ray_tri_intersect_signed(
+                                endpoint, view, points[a], points[b], points[c],
+                            )
+                        })
+                        .min_by(f32::total_cmp)
+                        .map(|t| endpoint + view * t)
+                } else {
+                    let distance = (endpoint - points[0]).dot(normal);
+                    (distance.abs() <= search_r * 0.5).then_some(endpoint - normal * distance)
+                };
+                let Some(hit) = hit else { continue };
+                if point_in_face_strict(bm, fid, hit, eps * 2.0) {
+                    if let Some((vertex, new_faces)) = insert_interior_face_vertex(bm, fid, hit) {
+                        scoped_faces.remove(&fid);
+                        seg_cut_verts.insert(vertex);
+                        for face in new_faces {
+                            scoped_faces.insert(face, root);
+                        }
                     }
                 }
             }
         }
 
-        // Split faces containing 2+ cut vertices from this segment
-        let mut fqueue: Vec<FaceId> = scoped_faces.into_iter().collect();
-        let mut guard = 0usize;
-        while let Some(fid) = fqueue.pop() {
-            if guard > 10_000 {
-                break;
+        let mut scoped_edges: HashMap<EdgeId, Vec<FaceId>> = HashMap::new();
+        for (&fid, &root) in &scoped_faces {
+            for edge in bm.face_edges(fid) {
+                scoped_edges.entry(edge).or_default().push(root);
             }
-            let fverts = bm.face_verts(fid);
-            let n = fverts.len();
-            if n < 4 {
-                continue;
+        }
+        let mut scoped_edges: Vec<_> = scoped_edges.into_iter().collect();
+        scoped_edges.sort_unstable_by_key(|(edge, _)| edge.0);
+        for (eid, roots) in scoped_edges {
+            let edge = bm.edge(eid).unwrap();
+            let [p1, p2] = [edge.v1, edge.v2].map(|v| bm.vert(v).unwrap().pos);
+            let d1 = (p1 - a).dot(cut_n);
+            let d2 = (p2 - a).dot(cut_n);
+            let x1 = (p1 - a).dot(seg_axis);
+            let x2 = (p2 - a).dot(seg_axis);
+            let edge_visible = |x| roots.iter().any(|&root| visible(root, x, x));
+            if d1.abs() <= eps && edge_visible(x1) {
+                seg_cut_verts.insert(edge.v1);
             }
-            let on_cut: Vec<(usize, VertId)> = fverts
-                .iter()
-                .enumerate()
-                .filter(|&(_, v)| seg_cut_verts.contains(v))
-                .map(|(i, &v)| (i, v))
-                .collect();
-            if on_cut.len() < 2 {
-                continue;
+            if d2.abs() <= eps && edge_visible(x2) {
+                seg_cut_verts.insert(edge.v2);
             }
-            let mut split_pair = None;
-            'pair: for i in 0..on_cut.len() {
-                for j in (i + 1)..on_cut.len() {
-                    let (ia, va) = on_cut[i];
-                    let (ib, vb) = on_cut[j];
-                    if (ia + 1) % n != ib && (ib + 1) % n != ia {
-                        split_pair = Some((va, vb));
-                        break 'pair;
+            if d1.abs() <= eps && d2.abs() <= eps && (x2 - x1).abs() > eps {
+                let boundaries = if let Some(ranges) = &visible_ranges {
+                    roots
+                        .iter()
+                        .flat_map(|root| ranges[root].iter().flatten().copied())
+                        .collect()
+                } else {
+                    vec![0.0, seg_span]
+                };
+                let mut cuts: Vec<_> = boundaries
+                    .into_iter()
+                    .map(|x| (x - x1) / (x2 - x1))
+                    .filter(|t| *t > eps && *t < 1.0 - eps)
+                    .collect();
+                cuts.sort_unstable_by(f32::total_cmp);
+                cuts.dedup_by(|a, b| (*a - *b).abs() <= eps);
+                let mut remaining = eid;
+                let mut previous = 0.0;
+                let end = edge.v2;
+                for t in cuts {
+                    let edge = bm.edge(remaining).unwrap();
+                    let fraction = (t - previous) / (1.0 - previous);
+                    let fraction = if edge.v2 == end {
+                        fraction
+                    } else {
+                        1.0 - fraction
+                    };
+                    let (v, first, second) = bm.split_edge(remaining, fraction)?;
+                    if all_cut_edges.remove(&remaining) {
+                        all_cut_edges.extend([first, second]);
                     }
+                    remaining = bm.find_edge(v, end).unwrap();
+                    previous = t;
+                    seg_cut_verts.insert(v);
+                }
+            } else if (d1 < -eps && d2 > eps) || (d1 > eps && d2 < -eps) {
+                let t = d1 / (d1 - d2);
+                let hit = p1.lerp(p2, t);
+                let along = (hit - a).dot(seg_axis);
+                let depth_ok = local_view_dir.is_some()
+                    || (hit - a - seg_axis * along).length() <= search_r * 2.5;
+                if edge_visible(along) && depth_ok {
+                    let (vertex, first, second) = bm.split_edge(eid, t)?;
+                    if all_cut_edges.remove(&eid) {
+                        all_cut_edges.extend([first, second]);
+                    }
+                    seg_cut_verts.insert(vertex);
                 }
             }
-            if let Some((va, vb)) = split_pair {
-                if let Ok((f1, f2, new_e)) = bm.split_face(fid, va, vb) {
-                    all_cut_edges.insert(new_e);
-                    guard += 1;
-                    fqueue.push(f1);
-                    fqueue.push(f2);
+        }
+
+        let mut queue: Vec<_> = scoped_faces.into_iter().collect();
+        queue.sort_unstable_by_key(|(fid, _)| fid.0);
+        while let Some((fid, root)) = queue.pop() {
+            let vertices = bm.face_verts(fid);
+            let mut on_cut: Vec<_> = vertices
+                .iter()
+                .copied()
+                .filter(|v| seg_cut_verts.contains(v))
+                .map(|v| (v, bm.vert(v).unwrap().pos))
+                .collect();
+            on_cut.sort_unstable_by(|(_, a_pos), (_, b_pos)| {
+                a_pos.dot(seg_axis).total_cmp(&b_pos.dot(seg_axis))
+            });
+            for pair in on_cut.windows(2) {
+                let [(va, pa), (vb, pb)] = [pair[0], pair[1]];
+                if !visible(root, (pa - a).dot(seg_axis), (pb - a).dot(seg_axis)) {
+                    continue;
+                }
+                if let Some(edge) = bm
+                    .find_edge(va, vb)
+                    .filter(|eid| bm.face_edges(fid).contains(eid))
+                {
+                    all_cut_edges.insert(edge);
+                } else if point_in_face_strict(bm, fid, pa.lerp(pb, 0.5), eps * 2.0) {
+                    let (first, second, edge) = bm.split_face(fid, va, vb)?;
+                    all_cut_edges.insert(edge);
+                    queue.extend([(first, root), (second, root)]);
+                    break;
                 }
             }
         }
@@ -2975,8 +3394,12 @@ pub fn knife_cut(
         if let Some(e) = bm.edge_mut(eid) {
             e.select = true;
             let (v1, v2) = (e.v1, e.v2);
-            if let Some(bv1) = bm.vert_mut(v1) { bv1.select = true; }
-            if let Some(bv2) = bm.vert_mut(v2) { bv2.select = true; }
+            if let Some(bv1) = bm.vert_mut(v1) {
+                bv1.select = true;
+            }
+            if let Some(bv2) = bm.vert_mut(v2) {
+                bv2.select = true;
+            }
         }
     }
     bm.select_mode = SelectMode::Edge;
@@ -3355,9 +3778,185 @@ pub fn mark_seam(bm: &mut BMesh, clear: bool) -> usize {
     count
 }
 
+/// UV parameterization solver method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UvUnwrapMethod {
+    /// Least Squares Conformal Maps (default).
+    Lscm,
+    /// Angle-Based Flattening (ABF++) with flat-angle optimization before conformal reconstruction.
+    Abf,
+}
+
+/// Diagnostics report for UV layout quality and overlaps.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UvOverlapReport {
+    pub total_tris: usize,
+    pub flipped_tris: usize,
+    pub degenerate_tris: usize,
+    pub out_of_bounds_tris: usize,
+    pub overlapping_pairs: usize,
+    pub overlapping_faces: Vec<usize>,
+}
+
+/// Optimize 3D triangle corner angles into flat 2D angles via iterative Angle-Based Flattening
+/// (triangle sum = pi, interior vertex sum = 2*pi, wheel log-sine balance) and rebuild canonical
+/// per-triangle 2D local frames preserving each triangle's 3D area.
+fn solve_abf_local_triangles(
+    nv: usize,
+    tris_local: &[([usize; 3], [Vec2; 3], f32)],
+) -> Vec<([usize; 3], [Vec2; 3], f32)> {
+    let nt = tris_local.len();
+    if nt == 0 || nv < 3 {
+        return tris_local.to_vec();
+    }
+    let pi = std::f32::consts::PI;
+    let two_pi = 2.0 * pi;
+    let min_ang = 0.03f32;
+    let max_ang = pi - 2.0 * min_ang;
+
+    // 1. Initial 3D corner angles per triangle
+    let mut beta: Vec<[f32; 3]> = Vec::with_capacity(nt);
+    for (_, q, _) in tris_local {
+        let mut a = [pi / 3.0; 3];
+        for k in 0..3 {
+            let p_curr = q[k];
+            let p_next = q[(k + 1) % 3];
+            let p_prev = q[(k + 2) % 3];
+            let du = p_next - p_curr;
+            let dv = p_prev - p_curr;
+            let lu = (du.x * du.x + du.y * du.y).sqrt().max(1e-8);
+            let lv = (dv.x * dv.x + dv.y * dv.y).sqrt().max(1e-8);
+            let cos_t = ((du.x * dv.x + du.y * dv.y) / (lu * lv)).clamp(-1.0, 1.0);
+            a[k] = cos_t.acos().clamp(min_ang, max_ang);
+        }
+        let s = a[0] + a[1] + a[2];
+        if s > 1e-6 {
+            let scale = pi / s;
+            for v in &mut a {
+                *v = (*v * scale).clamp(min_ang, max_ang);
+            }
+        }
+        beta.push(a);
+    }
+    let mut alpha = beta.clone();
+
+    // 2. Identify interior vertices (every incident edge shared by 2 triangles)
+    let mut edge_count: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut vert_corners: Vec<Vec<(usize, usize)>> = vec![Vec::new(); nv];
+    for (ti, (idx, _, _)) in tris_local.iter().enumerate() {
+        for k in 0..3 {
+            vert_corners[idx[k]].push((ti, k));
+            let u = idx[k];
+            let v = idx[(k + 1) % 3];
+            let key = if u < v { (u, v) } else { (v, u) };
+            *edge_count.entry(key).or_insert(0) += 1;
+        }
+    }
+    let mut is_interior = vec![true; nv];
+    for (&(u, v), &cnt) in &edge_count {
+        if cnt != 2 {
+            is_interior[u] = false;
+            is_interior[v] = false;
+        }
+    }
+    let interior_verts: Vec<usize> = (0..nv)
+        .filter(|&v| is_interior[v] && vert_corners[v].len() >= 3)
+        .collect();
+
+    // 3. Alternating projection for ABF constraints
+    for _ in 0..32 {
+        // (a) Interior vertex angle-sum = 2*pi
+        for &v in &interior_verts {
+            let corners = &vert_corners[v];
+            let sum_a: f32 = corners.iter().map(|&(ti, k)| alpha[ti][k]).sum();
+            let sum_w: f32 = corners
+                .iter()
+                .map(|&(ti, k)| (beta[ti][k] * beta[ti][k]).max(1e-4))
+                .sum();
+            let err = two_pi - sum_a;
+            if sum_w > 1e-6 && err.abs() > 1e-5 {
+                for &(ti, k) in corners {
+                    let w = (beta[ti][k] * beta[ti][k]).max(1e-4);
+                    alpha[ti][k] = (alpha[ti][k] + err * (w / sum_w)).clamp(min_ang, max_ang);
+                }
+            }
+        }
+
+        // (b) Wheel log-sine compatibility at interior vertices
+        for &v in &interior_verts {
+            let corners = &vert_corners[v];
+            let mut log_sum = 0.0f32;
+            let mut grad_sq = 0.0f32;
+            for &(ti, k) in corners {
+                let left = alpha[ti][(k + 1) % 3].clamp(min_ang, max_ang);
+                let right = alpha[ti][(k + 2) % 3].clamp(min_ang, max_ang);
+                log_sum += left.sin().max(1e-4).ln() - right.sin().max(1e-4).ln();
+                let cot_l = left.cos() / left.sin().max(1e-4);
+                let cot_r = right.cos() / right.sin().max(1e-4);
+                grad_sq += cot_l * cot_l + cot_r * cot_r;
+            }
+            if grad_sq > 1e-6 && log_sum.abs() > 1e-5 {
+                let step = 0.35 * log_sum / grad_sq;
+                for &(ti, k) in corners {
+                    let li = (k + 1) % 3;
+                    let ri = (k + 2) % 3;
+                    let left = alpha[ti][li].clamp(min_ang, max_ang);
+                    let right = alpha[ti][ri].clamp(min_ang, max_ang);
+                    let cot_l = left.cos() / left.sin().max(1e-4);
+                    let cot_r = right.cos() / right.sin().max(1e-4);
+                    alpha[ti][li] = (alpha[ti][li] - step * cot_l).clamp(min_ang, max_ang);
+                    alpha[ti][ri] = (alpha[ti][ri] + step * cot_r).clamp(min_ang, max_ang);
+                }
+            }
+        }
+
+        // (c) Triangle angle-sum = pi
+        for ti in 0..nt {
+            let sum_a = alpha[ti][0] + alpha[ti][1] + alpha[ti][2];
+            let err = pi - sum_a;
+            if err.abs() > 1e-5 {
+                let w0 = (beta[ti][0] * beta[ti][0]).max(1e-4);
+                let w1 = (beta[ti][1] * beta[ti][1]).max(1e-4);
+                let w2 = (beta[ti][2] * beta[ti][2]).max(1e-4);
+                let sw = w0 + w1 + w2;
+                alpha[ti][0] = (alpha[ti][0] + err * (w0 / sw)).clamp(min_ang, max_ang);
+                alpha[ti][1] = (alpha[ti][1] + err * (w1 / sw)).clamp(min_ang, max_ang);
+                alpha[ti][2] = (alpha[ti][2] + err * (w2 / sw)).clamp(min_ang, max_ang);
+            }
+        }
+    }
+
+    // 4. Reconstruct canonical 2D local triangles from optimized ABF angles, scaled to 3D area
+    let mut out = Vec::with_capacity(nt);
+    for (ti, &(idx, _, area_3d)) in tris_local.iter().enumerate() {
+        let a0 = alpha[ti][0];
+        let a1 = alpha[ti][1];
+        let a2 = (pi - a0 - a1).clamp(min_ang, max_ang);
+        let sin_a2 = a2.sin().max(1e-4);
+        let len_02 = a1.sin().max(1e-4) / sin_a2;
+        let q0 = Vec2::ZERO;
+        let q1 = Vec2::new(1.0, 0.0);
+        let q2 = Vec2::new(len_02 * a0.cos(), len_02 * a0.sin());
+        let unit_area = 0.5 * (q1.x * q2.y - q1.y * q2.x).abs().max(1e-6);
+        let scale = (area_3d.max(1e-6) / unit_area).sqrt();
+        out.push((idx, [q0, q1 * scale, q2 * scale], area_3d));
+    }
+    out
+}
+
 /// Unwraps mesh faces into UV islands split along `BMEdge.seam` using LSCM conformal flattening
 /// and packs all islands into `[margin, 1 - margin]^2`.
 pub fn unwrap_uvs(bm: &mut BMesh, margin: f32, only_selected: bool) -> Result<usize, String> {
+    unwrap_uvs_with_options(bm, margin, UvUnwrapMethod::Lscm, only_selected)
+}
+
+pub fn unwrap_uvs_with_options(
+    bm: &mut BMesh,
+    margin: f32,
+    method: UvUnwrapMethod,
+    only_selected: bool,
+) -> Result<usize, String> {
     let target_faces: Vec<FaceId> = bm
         .face_ids()
         .into_iter()
@@ -3519,7 +4118,14 @@ pub fn unwrap_uvs(bm: &mut BMesh, margin: f32, only_selected: bool) -> Result<us
         uv[pin_a] = Vec2::ZERO;
         uv[pin_b] = Vec2::new(span_dist, 0.0);
 
-        // Iterative LSCM Gauss-Seidel relaxation on conformal energy
+        // When ABF is selected, optimize flat 2D angles before conformal UV reconstruction
+        let solved_tris_local = match method {
+            UvUnwrapMethod::Lscm => tris_local,
+            UvUnwrapMethod::Abf => solve_abf_local_triangles(nv, &tris_local),
+        };
+        let tris_local = solved_tris_local;
+
+        // Iterative LSCM / ABF++ Gauss-Seidel relaxation on conformal energy
         if nv > 2 && !tris_local.is_empty() {
             // Precompute per-triangle complex gradient coefficients (dx, dy)
             struct TriCoeff {
@@ -3675,4 +4281,146 @@ pub fn unwrap_uvs(bm: &mut BMesh, margin: f32, only_selected: bool) -> Result<us
     }
 
     Ok(island_count)
+}
+
+/// Strict-interior 2D triangle-triangle overlap test via Separating Axis Theorem (SAT).
+/// Touching along a shared edge or vertex is not counted as an overlap.
+fn tris_overlap_2d_strict(a: [Vec2; 3], b: [Vec2; 3], eps: f32) -> bool {
+    let edges = [
+        a[1] - a[0],
+        a[2] - a[1],
+        a[0] - a[2],
+        b[1] - b[0],
+        b[2] - b[1],
+        b[0] - b[2],
+    ];
+    for e in edges {
+        let len = (e.x * e.x + e.y * e.y).sqrt();
+        if len < 1e-8 {
+            continue;
+        }
+        let axis = Vec2::new(-e.y / len, e.x / len);
+        let mut min_a = f32::INFINITY;
+        let mut max_a = f32::NEG_INFINITY;
+        for p in a {
+            let d = p.x * axis.x + p.y * axis.y;
+            min_a = min_a.min(d);
+            max_a = max_a.max(d);
+        }
+        let mut min_b = f32::INFINITY;
+        let mut max_b = f32::NEG_INFINITY;
+        for p in b {
+            let d = p.x * axis.x + p.y * axis.y;
+            min_b = min_b.min(d);
+            max_b = max_b.max(d);
+        }
+        if max_a <= min_b + eps || max_b <= min_a + eps {
+            return false;
+        }
+    }
+    true
+}
+
+/// Diagnoses UV layout issues: flipped triangles, degenerate UV triangles, out-of-bounds
+/// coordinates outside `[0, 1]^2`, and overlapping UV triangle pairs.
+pub fn diagnose_uv_overlaps(bm: &BMesh, only_selected: bool) -> UvOverlapReport {
+    struct UvTri {
+        fid: FaceId,
+        uvs: [Vec2; 3],
+        min: Vec2,
+        max: Vec2,
+    }
+
+    let mut tris: Vec<UvTri> = Vec::new();
+    let mut total_tris = 0usize;
+    let mut flipped_tris = 0usize;
+    let mut degenerate_tris = 0usize;
+    let mut out_of_bounds_tris = 0usize;
+
+    for fid in bm.face_ids() {
+        let Some(face) = bm.face(fid) else { continue };
+        if only_selected && !face.select {
+            continue;
+        }
+        let fverts = bm.face_verts(fid);
+        if fverts.len() < 3 || face.loops.len() != fverts.len() {
+            continue;
+        }
+        let pts: Vec<Vec3> = fverts
+            .iter()
+            .filter_map(|&v| bm.vert(v).map(|bv| bv.pos))
+            .collect();
+        if pts.len() != fverts.len() {
+            continue;
+        }
+        let uvs_poly: Vec<Vec2> = face
+            .loops
+            .iter()
+            .map(|&lid| bm.loop_data(lid).map(|l| l.uv).unwrap_or(Vec2::ZERO))
+            .collect();
+        let fn_vec = polygon_normal_newell(&pts);
+        for tri in ear_clip_triangulate(&pts, fn_vec) {
+            let u0 = uvs_poly[tri[0]];
+            let u1 = uvs_poly[tri[1]];
+            let u2 = uvs_poly[tri[2]];
+            total_tris += 1;
+
+            let oob = [u0, u1, u2]
+                .iter()
+                .any(|p| p.x < -1e-4 || p.x > 1.0 + 1e-4 || p.y < -1e-4 || p.y > 1.0 + 1e-4);
+            if oob {
+                out_of_bounds_tris += 1;
+            }
+
+            let signed_area: f32 = 0.5 * ((u1.x - u0.x) * (u2.y - u0.y) - (u1.y - u0.y) * (u2.x - u0.x));
+            if signed_area.abs() < 1e-8 {
+                degenerate_tris += 1;
+                continue;
+            }
+            if signed_area < 0.0 {
+                flipped_tris += 1;
+            }
+
+            let min = Vec2::new(u0.x.min(u1.x).min(u2.x), u0.y.min(u1.y).min(u2.y));
+            let max = Vec2::new(u0.x.max(u1.x).max(u2.x), u0.y.max(u1.y).max(u2.y));
+            tris.push(UvTri {
+                fid,
+                uvs: [u0, u1, u2],
+                min,
+                max,
+            });
+        }
+    }
+
+    let eps = 1e-5f32;
+    let mut overlapping_pairs = 0usize;
+    let mut overlapping_face_set: HashSet<usize> = HashSet::new();
+    tris.sort_unstable_by(|a, b| a.min.x.total_cmp(&b.min.x));
+    for i in 0..tris.len() {
+        let a = &tris[i];
+        for b in &tris[(i + 1)..] {
+            if a.max.x <= b.min.x + eps {
+                break;
+            }
+            if a.max.y <= b.min.y + eps || b.max.y <= a.min.y + eps {
+                continue;
+            }
+            if tris_overlap_2d_strict(a.uvs, b.uvs, eps) {
+                overlapping_pairs += 1;
+                overlapping_face_set.insert(a.fid.0 as usize);
+                overlapping_face_set.insert(b.fid.0 as usize);
+            }
+        }
+    }
+    let mut overlapping_faces: Vec<usize> = overlapping_face_set.into_iter().collect();
+    overlapping_faces.sort_unstable();
+
+    UvOverlapReport {
+        total_tris,
+        flipped_tris,
+        degenerate_tris,
+        out_of_bounds_tris,
+        overlapping_pairs,
+        overlapping_faces,
+    }
 }

@@ -119,3 +119,147 @@ fn studio_render_and_texture_round_trip() {
     assert_eq!(loaded.render.camera.unwrap().ortho_height, Some(5.));
     assert!(loaded.materials["Photo"].texture.is_some());
 }
+
+#[test]
+fn editing_and_geometry_mcp_tools_round_trip() {
+    let mut scene = Scene::new();
+
+    // 1. Live editable outline text -> edit_text -> convert_text_to_mesh
+    let add_out = dispatch_tool(
+        &mut scene,
+        "add_text",
+        json!({
+            "name": "HeroSign",
+            "text": "AV",
+            "font_mode": "outline",
+            "kerning": true,
+            "align": "center",
+            "editable": true
+        }),
+    )
+    .unwrap();
+    assert_eq!(add_out.data["kind"], "text");
+
+    let edit_out = dispatch_tool(
+        &mut scene,
+        "edit_text",
+        json!({ "object": "HeroSign", "text": "METEOR", "size": 1.5 }),
+    )
+    .unwrap();
+    assert_eq!(edit_out.data["text"]["text"], "METEOR");
+
+    let bake_out = dispatch_tool(
+        &mut scene,
+        "convert_text_to_mesh",
+        json!({ "object": "HeroSign" }),
+    )
+    .unwrap();
+    assert!(bake_out.data["stats"]["faces"].as_u64().unwrap() > 0);
+
+    // 2. Hierarchical collections + recursive collection_ops + get_scene_info
+    dispatch_tool(&mut scene, "add_primitive", json!({"type": "cube", "name": "PropA"})).unwrap();
+    dispatch_tool(&mut scene, "add_primitive", json!({"type": "cube", "name": "PropB", "location": [2.0, 0.0, 0.0]})).unwrap();
+    dispatch_tool(&mut scene, "create_collection", json!({"name": "Env", "objects": ["PropA"]})).unwrap();
+    dispatch_tool(&mut scene, "create_collection", json!({"name": "Props", "objects": ["PropB"], "parent": "Env"})).unwrap();
+
+    // Cycle should be rejected
+    assert!(
+        dispatch_tool(&mut scene, "collection_ops", json!({"name": "Env", "parent": "Props"})).is_err(),
+        "Cyclic collection reparenting must fail"
+    );
+
+    // Recursive offset moves both PropA and PropB
+    dispatch_tool(&mut scene, "collection_ops", json!({"name": "Env", "offset": [0.0, 0.0, 3.0], "recursive": true})).unwrap();
+    assert!((scene.find_object("PropA").unwrap().location[2] - 3.0).abs() < 1e-4);
+    assert!((scene.find_object("PropB").unwrap().location[2] - 3.0).abs() < 1e-4);
+
+    let info = dispatch_tool(&mut scene, "get_scene_info", json!({})).unwrap();
+    assert_eq!(info.data["collection_parents"]["Props"], "Env");
+
+    // 3. View-projected knife_cut + ABF unwrap_uvs + uv_overlap_check
+    let kc = dispatch_tool(
+        &mut scene,
+        "knife_cut",
+        json!({
+            "object": "PropA",
+            "points": [[-1.2, -2.0, 3.0], [1.2, -2.0, 3.0]],
+            "view_dir": [0.0, 1.0, 0.0],
+            "occlude_geometry": true
+        }),
+    )
+    .unwrap();
+    assert!(kc.data["selection"]["selected_edges"].as_u64().unwrap() >= 1);
+
+    let abf = dispatch_tool(
+        &mut scene,
+        "mesh_ops",
+        json!({ "object": "PropA", "operation": "unwrap_uvs", "method": "abf", "margin": 0.02 }),
+    )
+    .unwrap();
+    assert_eq!(abf.data["method"], "abf");
+    assert!(abf.data["uv_diagnostics"]["total_tris"].as_u64().unwrap() > 0);
+
+    let diag = dispatch_tool(
+        &mut scene,
+        "mesh_ops",
+        json!({ "object": "PropA", "operation": "uv_overlap_check" }),
+    )
+    .unwrap();
+    assert!(diag.data["uv_diagnostics"]["total_tris"].as_u64().unwrap() > 0);
+}
+
+
+#[test]
+fn uv_overlap_check_reports_folded_face_without_changing_scene_or_history() {
+    let mut scene = Scene::new();
+    import_obj_into_scene(&mut scene, "o Folded\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nvt 1 1\nf 1/1 2/2 3/3 4/4", "Folded").unwrap();
+    let before = serde_json::to_value(&scene.data).unwrap();
+    let result = dispatch_tool(
+        &mut scene,
+        "mesh_ops",
+        json!({"object": "Folded", "operation": "uv_overlap_check"}),
+    )
+    .unwrap();
+    assert_eq!(result.data["uv_diagnostics"]["overlapping_pairs"], 1);
+    assert!(!result.mutated);
+    assert_eq!(serde_json::to_value(&scene.data).unwrap(), before);
+    assert_eq!(scene.undo().unwrap(), "import_obj");
+}
+
+#[test]
+fn collection_changes_preserve_atomic_undo_and_redo() {
+    let mut scene = Scene::new();
+    for (tool, args) in [
+        ("add_primitive", json!({"type": "cube", "name": "Prop"})),
+        ("create_collection", json!({"name": "Parent"})),
+        (
+            "create_collection",
+            json!({"name": "Child", "objects": ["Prop"]}),
+        ),
+    ] {
+        dispatch_tool(&mut scene, tool, args).unwrap();
+    }
+    let before = serde_json::to_value(&scene.data).unwrap();
+    dispatch_tool(
+        &mut scene,
+        "collection_ops",
+        json!({"name": "Child", "parent": "Parent", "offset": [0, 0, 3]}),
+    )
+    .unwrap();
+    let after = serde_json::to_value(&scene.data).unwrap();
+    assert_eq!(scene.undo().unwrap(), "collection_ops");
+    assert_eq!(serde_json::to_value(&scene.data).unwrap(), before);
+
+    // The two requested links form a cycle even though the collections are
+    // unparented in the current scene.
+    let invalid = json!({"name": "Parent", "parent": "Child", "children": ["Child"],
+        "objects": ["Prop"], "visible": false});
+    assert!(dispatch_tool(&mut scene, "create_collection", invalid.clone()).is_err());
+    assert_eq!(serde_json::to_value(&scene.data).unwrap(), before);
+    assert_eq!(scene.redo().unwrap(), "collection_ops");
+    assert_eq!(serde_json::to_value(&scene.data).unwrap(), after);
+
+    scene.disable_history();
+    assert!(dispatch_tool(&mut scene, "create_collection", invalid).is_err());
+    assert_eq!(serde_json::to_value(&scene.data).unwrap(), after);
+}
