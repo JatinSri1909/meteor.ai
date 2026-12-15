@@ -527,3 +527,113 @@ fn voxel_remesh_preserves_multires_detail_and_multires_mask_protects_strokes() {
         "Baked Multires modifier should be removed after voxel_remesh"
     );
 }
+
+
+#[test]
+fn materials_lighting_hdr_cameras_and_export_mcp_round_trip() {
+    let mut scene = Scene::new();
+    dispatch_tool(
+        &mut scene,
+        "add_primitive",
+        json!({ "type": "uv_sphere", "name": "Orb", "radius": 1.0 }),
+    )
+    .unwrap();
+
+    let mat_res = dispatch_tool(
+        &mut scene,
+        "set_material",
+        json!({
+            "material_name": "JadeGlass",
+            "base_color": [0.3, 0.85, 0.65, 0.75],
+            "metallic": 0.05,
+            "roughness": 0.2,
+            "texture": { "kind": "noise", "secondary_color": [0.1, 0.45, 0.35], "scale": 5.0, "octaves": 4 },
+            "bump_map": { "kind": "voronoi", "scale": 7.0, "randomness": 0.85 },
+            "bump_strength": 0.8,
+            "alpha_mode": "blend",
+            "transmission": 0.6,
+            "ior": 1.54,
+            "subsurface": 0.45,
+            "subsurface_color": [0.4, 1.0, 0.6],
+            "assign_to_object": "Orb"
+        }),
+    )
+    .unwrap();
+    assert!((mat_res.data["material"]["ior"].as_f64().unwrap() - 1.54).abs() < 1e-4);
+
+    dispatch_tool(
+        &mut scene,
+        "add_light",
+        json!({ "name": "StudioArea", "light_kind": "area", "location": [2.0, -3.0, 4.0], "energy": 5.0, "size": 2.5, "size_y": 1.5 }),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "add_light",
+        json!({ "name": "RimBulb", "light_kind": "point", "location": [-2.5, 2.0, 2.5], "energy": 6.0 }),
+    )
+    .unwrap();
+
+    dispatch_tool(
+        &mut scene,
+        "add_camera",
+        json!({ "name": "MainCam", "location": [0.0, -4.5, 1.2], "target": [0.0, 0.0, 0.0], "fov_deg": 40.0, "set_active": true }),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "add_camera",
+        json!({ "name": "SideCam", "location": [4.5, 0.0, 1.0], "target": [0.0, 0.0, 0.0], "ortho_height": 3.5, "set_active": false }),
+    )
+    .unwrap();
+
+    dispatch_tool(
+        &mut scene,
+        "set_environment",
+        json!({
+            "hdr": {
+                "zenith_color": [0.2, 0.45, 0.9],
+                "horizon_color": [0.85, 0.88, 0.95],
+                "intensity": 1.2,
+                "exposure": 1.15
+            }
+        }),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "set_render_settings",
+        json!({ "lighting": true, "shadows": true, "ao": 0.25, "bloom": 0.4, "exposure": 1.2 }),
+    )
+    .unwrap();
+
+    let render_main = dispatch_tool(
+        &mut scene,
+        "render_viewport",
+        json!({ "view": "camera", "shading": "solid", "width": 128, "height": 128, "show_grid": false }),
+    )
+    .unwrap();
+    assert!(render_main.image_png.is_some());
+
+    dispatch_tool(&mut scene, "set_active_camera", json!({ "camera": "SideCam" })).unwrap();
+    assert_eq!(scene.data.active_camera.as_deref(), Some("SideCam"));
+
+    let render_explicit = dispatch_tool(
+        &mut scene,
+        "render_viewport",
+        json!({ "view": "camera", "camera_object": "MainCam", "shading": "solid", "width": 128, "height": 128 }),
+    )
+    .unwrap();
+    assert!(render_explicit.image_png.is_some());
+
+    // Verify GLB export includes cameras & lights via MCP tool
+    let out_path = std::env::temp_dir().join("meteor_render_mcp_test.glb");
+    let exp = dispatch_tool(
+        &mut scene,
+        "export_model",
+        json!({ "format": "glb", "path": out_path.to_str().unwrap() }),
+    )
+    .unwrap();
+    assert!(exp.data["bytes"].as_u64().unwrap() > 500);
+    let _ = std::fs::remove_file(&out_path);
+}

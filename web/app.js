@@ -1,5 +1,10 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { SSAOPass } from 'three/addons/postprocessing/SSAOPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 
 // Match Blender Z-up coordinate system!
 THREE.Object3D.DEFAULT_UP.set(0, 0, 1);
@@ -9,30 +14,121 @@ const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x0f1013);
 scene.fog = new THREE.Fog(0x0f1013, 22, 65);
 
-const camera = new THREE.PerspectiveCamera(45, host.clientWidth / Math.max(host.clientHeight, 1), 0.05, 500);
-camera.up.set(0, 0, 1);
-camera.position.set(2.4, -2.9, 2.0);
+const initAspect = host.clientWidth / Math.max(host.clientHeight, 1);
+const perspCamera = new THREE.PerspectiveCamera(45, initAspect, 0.05, 500);
+perspCamera.up.set(0, 0, 1);
+perspCamera.position.set(2.4, -2.9, 2.0);
+
+const orthoCamera = new THREE.OrthographicCamera(-2 * initAspect, 2 * initAspect, 2, -2, 0.05, 500);
+orthoCamera.up.set(0, 0, 1);
+orthoCamera.position.set(2.4, -2.9, 2.0);
+
+let activeCamera = perspCamera;
+let activeOrthoHeight = null;
 
 const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
 renderer.setSize(host.clientWidth, host.clientHeight);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.08;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 host.appendChild(renderer.domElement);
 
-const controls = new OrbitControls(camera, renderer.domElement);
+const controls = new OrbitControls(activeCamera, renderer.domElement);
 controls.enableDamping = true;
 controls.dampingFactor = 0.07;
 controls.target.set(0, 0, 0.5);
 
-// Studio lighting
-scene.add(new THREE.HemisphereLight(0xdce6f5, 0x22252b, 0.95));
+const initW = Math.max(host.clientWidth, 1);
+const initH = Math.max(host.clientHeight, 1);
+const composer = new EffectComposer(renderer);
+const renderPass = new RenderPass(scene, activeCamera);
+const ssaoPass = new SSAOPass(scene, activeCamera, initW, initH);
+ssaoPass.kernelRadius = 0.25;
+ssaoPass.minDistance = 0.002;
+ssaoPass.maxDistance = 0.12;
+ssaoPass.enabled = false;
+const bloomPass = new UnrealBloomPass(new THREE.Vector2(initW, initH), 0.0, 0.45, 0.78);
+bloomPass.enabled = false;
+const outputPass = new OutputPass();
+composer.addPass(renderPass);
+composer.addPass(ssaoPass);
+composer.addPass(bloomPass);
+composer.addPass(outputPass);
+
+const pmremGenerator = new THREE.PMREMGenerator(renderer);
+pmremGenerator.compileEquirectangularShader();
+let cachedEnvKey = null;
+let cachedEnvRT = null;
+
+function syncSsaoCameraUniforms(cam) {
+  if (!ssaoPass) return;
+  ssaoPass.camera = cam;
+  const perspFlag = cam.isOrthographicCamera ? 0 : 1;
+  for (const mat of [ssaoPass.ssaoMaterial, ssaoPass.depthRenderMaterial]) {
+    if (!mat) continue;
+    if (mat.uniforms?.cameraNear) mat.uniforms.cameraNear.value = cam.near;
+    if (mat.uniforms?.cameraFar) mat.uniforms.cameraFar.value = cam.far;
+    if (mat.uniforms?.cameraProjectionMatrix && cam.projectionMatrix) {
+      mat.uniforms.cameraProjectionMatrix.value.copy(cam.projectionMatrix);
+    }
+    if (mat.uniforms?.cameraInverseProjectionMatrix && cam.projectionMatrixInverse) {
+      mat.uniforms.cameraInverseProjectionMatrix.value.copy(cam.projectionMatrixInverse);
+    }
+    if (mat.defines && mat.defines.PERSPECTIVE_CAMERA !== perspFlag) {
+      mat.defines.PERSPECTIVE_CAMERA = perspFlag;
+      mat.needsUpdate = true;
+    }
+  }
+}
+
+function updateCameraProjection(aspect) {
+  perspCamera.aspect = aspect;
+  perspCamera.updateProjectionMatrix();
+  if (activeOrthoHeight != null && activeOrthoHeight > 0) {
+    const halfH = activeOrthoHeight * 0.5;
+    const halfW = halfH * aspect;
+    orthoCamera.left = -halfW;
+    orthoCamera.right = halfW;
+    orthoCamera.top = halfH;
+    orthoCamera.bottom = -halfH;
+    orthoCamera.updateProjectionMatrix();
+  }
+  syncSsaoCameraUniforms(activeCamera);
+}
+
+function setActiveViewportCamera(cam) {
+  activeCamera = cam;
+  controls.object = cam;
+  renderPass.camera = cam;
+  syncSsaoCameraUniforms(cam);
+}
+
+// Studio fallback lighting & dynamic scene lights
+const studioLightGroup = new THREE.Group();
+const hemiLight = new THREE.HemisphereLight(0xdce6f5, 0x22252b, 0.95);
+studioLightGroup.add(hemiLight);
 const keyLight = new THREE.DirectionalLight(0xffffff, 1.5);
 keyLight.position.set(5, -6, 8);
-scene.add(keyLight);
+keyLight.castShadow = true;
+studioLightGroup.add(keyLight);
 const fillLight = new THREE.DirectionalLight(0x8db4ff, 0.55);
 fillLight.position.set(-6, 4, 3);
-scene.add(fillLight);
+studioLightGroup.add(fillLight);
+scene.add(studioLightGroup);
+
+const sceneLightGroup = new THREE.Group();
+scene.add(sceneLightGroup);
+
+const fxState = {
+  lighting: false,
+  shadows: true,
+  ao: 0.0,
+  bloom: 0.0,
+  pixel_size: 0,
+  exposure: 1.08,
+};
 
 // Subtle XY Grid + RGB Axes
 const grid = new THREE.GridHelper(24, 24, 0x2a2d36, 0x1b1d23);
@@ -70,7 +166,7 @@ function drawAxisGizmo() {
   gctx.clearRect(0, 0, w, h);
 
   // View rotation matrix from camera quaternion (world -> camera)
-  const invQuat = camera.quaternion.clone().invert();
+  const invQuat = activeCamera.quaternion.clone().invert();
   const axesDefs = [
     { label: 'X', vec: new THREE.Vector3(1, 0, 0), color: '#ff5a5f' },
     { label: 'Y', vec: new THREE.Vector3(0, 1, 0), color: '#34c759' },
@@ -129,15 +225,54 @@ function drawAxisGizmo() {
 function animate() {
   requestAnimationFrame(animate);
   controls.update();
-  renderer.render(scene, camera);
+  renderer.toneMappingExposure = fxState.exposure;
+  composer.render();
   drawAxisGizmo();
 }
 animate();
 
+function applyPostFxPreview() {
+  const w = Math.max(host.clientWidth, 1);
+  const h = Math.max(host.clientHeight, 1);
+  renderer.toneMappingExposure = fxState.exposure;
+  renderer.shadowMap.enabled = Boolean(fxState.shadows);
+  renderer.domElement.style.filter = '';
+  const px = Math.max(0, Math.round(fxState.pixel_size || 0));
+  if (px > 1) {
+    const rw = Math.max(32, Math.floor(w / px));
+    const rh = Math.max(32, Math.floor(h / px));
+    renderer.setPixelRatio(1);
+    renderer.setSize(rw, rh, false);
+    composer.setPixelRatio(1);
+    composer.setSize(rw, rh);
+    renderer.domElement.style.width = '100%';
+    renderer.domElement.style.height = '100%';
+    renderer.domElement.style.imageRendering = 'pixelated';
+  } else {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    renderer.setPixelRatio(dpr);
+    renderer.setSize(w, h);
+    composer.setPixelRatio(dpr);
+    composer.setSize(w, h);
+    renderer.domElement.style.imageRendering = 'auto';
+  }
+  syncSsaoCameraUniforms(activeCamera);
+  const aoVal = Math.max(0, fxState.ao || 0);
+  ssaoPass.enabled = aoVal > 0.01;
+  ssaoPass.kernelRadius = 0.16 + aoVal * 0.36;
+  ssaoPass.maxDistance = 0.08 + aoVal * 0.12;
+
+  const bloomVal = Math.max(0, fxState.bloom || 0);
+  bloomPass.enabled = bloomVal > 0.01;
+  bloomPass.strength = bloomVal * 0.65;
+  bloomPass.radius = 0.45;
+  bloomPass.threshold = 0.78;
+}
+
 window.addEventListener('resize', () => {
-  camera.aspect = host.clientWidth / Math.max(host.clientHeight, 1);
-  camera.updateProjectionMatrix();
-  renderer.setSize(host.clientWidth, host.clientHeight);
+  const aspect = host.clientWidth / Math.max(host.clientHeight, 1);
+  updateCameraProjection(aspect);
+  applyPostFxPreview();
 });
 
 async function callTool(name, args = {}) {
@@ -147,6 +282,55 @@ async function callTool(name, args = {}) {
     body: JSON.stringify({ name, arguments: args }),
   });
   return res.json();
+}
+
+function hash2D(ix, iy, seed) {
+  let n = Math.imul(ix, 374761393) ^ Math.imul(iy, 668265263) ^ Math.imul(seed | 0, 1442695041);
+  n = Math.imul(n ^ (n >>> 13), 1274126177);
+  return ((n ^ (n >>> 16)) >>> 0) / 4294967295;
+}
+
+function valueNoise2D(x, y, seed) {
+  const ix = Math.floor(x);
+  const iy = Math.floor(y);
+  const fx = x - ix;
+  const fy = y - iy;
+  const ux = fx * fx * (3 - 2 * fx);
+  const uy = fy * fy * (3 - 2 * fy);
+  const a = hash2D(ix, iy, seed);
+  const b = hash2D(ix + 1, iy, seed);
+  const c = hash2D(ix, iy + 1, seed);
+  const d = hash2D(ix + 1, iy + 1, seed);
+  return (a + (b - a) * ux) + ((c + (d - c) * ux) - (a + (b - a) * ux)) * uy;
+}
+
+function fbmNoise2D(x, y, octaves, roughness, seed) {
+  let amp = 1.0, freq = 1.0, sum = 0.0, norm = 0.0;
+  for (let i = 0; i < octaves; i++) {
+    sum += valueNoise2D(x * freq, y * freq, seed + i * 31) * amp;
+    norm += amp;
+    amp *= roughness;
+    freq *= 2.0;
+  }
+  return norm > 0 ? Math.min(1, Math.max(0, sum / norm)) : 0.5;
+}
+
+function voronoiF12D(x, y, randomness, seed) {
+  const ix = Math.floor(x);
+  const iy = Math.floor(y);
+  let best = 999.0;
+  const jitter = Math.min(1, Math.max(0, randomness));
+  for (let dy = -1; dy <= 1; dy++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      const cx = ix + dx;
+      const cy = iy + dy;
+      const px = cx + 0.5 + (hash2D(cx, cy, seed) - 0.5) * jitter;
+      const py = cy + 0.5 + (hash2D(cx, cy, seed + 97) - 0.5) * jitter;
+      const d = Math.hypot(x - px, y - py);
+      if (d < best) best = d;
+    }
+  }
+  return Math.min(1, best / 1.4142135);
 }
 
 const texCache = new Map();
@@ -198,6 +382,25 @@ function getProceduralTexture(matDef) {
         if (((ix + iy) % 2 + 2) % 2 !== 0) {
           r = c1[0]; g = c1[1]; b = c1[2];
         }
+      } else if (tex.kind === 'noise') {
+        const c1 = tex.secondary_color || [0.22, 0.22, 0.24];
+        const sc = tex.scale ?? 6.0;
+        const oct = Math.max(1, Math.min(8, tex.octaves ?? 4));
+        const rough = tex.roughness ?? 0.5;
+        const seed = tex.seed ?? 0;
+        const t = fbmNoise2D(u * sc, v * sc, oct, rough, seed);
+        r = c0[0] + (c1[0] - c0[0]) * t;
+        g = c0[1] + (c1[1] - c0[1]) * t;
+        b = c0[2] + (c1[2] - c0[2]) * t;
+      } else if (tex.kind === 'voronoi') {
+        const c1 = tex.secondary_color || [0.16, 0.18, 0.22];
+        const sc = tex.scale ?? 6.0;
+        const rand = tex.randomness ?? 1.0;
+        const seed = tex.seed ?? 0;
+        const t = voronoiF12D(u * sc, v * sc, rand, seed);
+        r = c0[0] + (c1[0] - c0[0]) * t;
+        g = c0[1] + (c1[1] - c0[1]) * t;
+        b = c0[2] + (c1[2] - c0[2]) * t;
       }
       const idx = (y * size + x) * 4;
       img.data[idx] = Math.round(Math.min(1, Math.max(0, r)) * 255);
@@ -287,12 +490,35 @@ function buildSurfaceGeoAndMat(obj, rm) {
   geo.setIndex(rm.indices);
 
   const firstMat = texturedMat || obj.materials[rm.material_indices[0]] || obj.materials[0] || { metallic: 0.0, roughness: 0.5 };
-  const mat = new THREE.MeshStandardMaterial({
+  const normalTex = firstMat.normal_map
+    ? getProceduralTexture({ base_color: [0.5, 0.5, 1.0, 1.0], texture: firstMat.normal_map })
+    : null;
+  const bumpTex = firstMat.bump_map
+    ? getProceduralTexture({ base_color: [1.0, 1.0, 1.0, 1.0], texture: firstMat.bump_map })
+    : null;
+  const alphaMode = firstMat.alpha_mode || { kind: 'opaque' };
+  const baseAlpha = firstMat.base_color ? (firstMat.base_color[3] ?? 1.0) : 1.0;
+  const transmission = firstMat.transmission ?? 0.0;
+  const isBlend = alphaMode.kind === 'blend' || (alphaMode.kind === 'opaque' && baseAlpha < 0.999);
+  const isMask = alphaMode.kind === 'mask';
+  const mat = new THREE.MeshPhysicalMaterial({
     vertexColors: true,
     map: texMap,
+    normalMap: normalTex,
+    normalScale: new THREE.Vector2(firstMat.normal_strength ?? 1.0, firstMat.normal_strength ?? 1.0),
+    bumpMap: bumpTex,
+    bumpScale: (firstMat.bump_strength ?? 0.5) * 0.08,
     emissive: new THREE.Color().fromArray(firstMat.emissive || [0, 0, 0]),
     metalness: firstMat.metallic ?? 0.0,
     roughness: firstMat.roughness ?? 0.5,
+    transmission,
+    ior: firstMat.ior ?? 1.5,
+    thickness: transmission > 0 ? 0.5 : 0.0,
+    transparent: isBlend || transmission > 0,
+    opacity: isBlend ? baseAlpha : 1.0,
+    alphaTest: isMask ? (alphaMode.cutoff ?? 0.5) : 0.0,
+    sheen: firstMat.subsurface ?? 0.0,
+    sheenColor: new THREE.Color().fromArray(firstMat.subsurface_color || [1.0, 0.35, 0.2]),
     side: THREE.DoubleSide,
     polygonOffset: true,
     polygonOffsetFactor: 1,
@@ -348,7 +574,10 @@ function rebuildThreeScene(payload) {
 
     if (!sharedKey && currentShading !== 'wireframe' && rm.indices.length > 0) {
       const { geo, mat } = buildSurfaceGeoAndMat(obj, rm);
-      objRoot.add(new THREE.Mesh(geo, mat));
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      objRoot.add(mesh);
     }
 
     if (currentShading !== 'solid' && rm.wire_edges.length > 0) {
@@ -399,8 +628,261 @@ function rebuildThreeScene(payload) {
   document.getElementById('hud-active').textContent = payload.active_object || 'No Selection';
   document.getElementById('hud-stats').textContent = `${totalVerts.toLocaleString()} verts · ${totalTris.toLocaleString()} tris`;
 
+  syncSceneLightsAndEnv(payload);
+  syncRenderPanel(payload);
   renderOutliner(payload);
   renderProperties(payload);
+}
+
+function buildHdrEnvTexture(env) {
+  const img = env.equirectangular;
+  const hasImg = Boolean(
+    img &&
+    img.width > 0 &&
+    img.height > 0 &&
+    img.rgb &&
+    img.rgb.length === img.width * img.height * 3
+  );
+  const w = hasImg ? Math.min(256, img.width) : 128;
+  const h = hasImg ? Math.min(128, img.height) : 64;
+  const data = new Uint16Array(w * h * 4);
+  const zen = env.zenith_color || [0.28, 0.52, 0.95];
+  const hor = env.horizon_color || [0.82, 0.88, 0.96];
+  const gnd = env.ground_color || [0.24, 0.22, 0.2];
+  const sunRaw = env.sun_direction || [0.55, -0.45, 0.7];
+  const sunLen = Math.hypot(sunRaw[0], sunRaw[1], sunRaw[2]) || 1.0;
+  const sunDir = [sunRaw[0] / sunLen, sunRaw[1] / sunLen, sunRaw[2] / sunLen];
+  const sunCol = env.sun_color || [6.0, 5.2, 4.0];
+  const intensity = Math.max(0, env.intensity ?? 1.0);
+  const rad = ((env.rotation_deg || 0) * Math.PI) / 180;
+  const sinR = Math.sin(rad);
+  const cosR = Math.cos(rad);
+
+  for (let y = 0; y < h; y++) {
+    const v = (y + 0.5) / h;
+    const phiV = (v - 0.5) * Math.PI;
+    const cosPhiV = Math.cos(phiV);
+    const sinPhiV = Math.sin(phiV);
+    for (let x = 0; x < w; x++) {
+      const u = (x + 0.5) / w;
+      const theta = (u - 0.5) * Math.PI * 2;
+      // Three.js equirectangular direction in Y-up -> convert to Z-up (x, -z, y)
+      const dyY = sinPhiV;
+      const dxY = Math.cos(theta) * cosPhiV;
+      const dzY = Math.sin(theta) * cosPhiV;
+      const d0x = dxY;
+      const d0y = -dzY;
+      const d0z = dyY;
+      const dx = d0x * cosR - d0y * sinR;
+      const dy = d0x * sinR + d0y * cosR;
+      const dz = d0z;
+
+      let r, g, b;
+      if (hasImg) {
+        const uEnv = (((Math.atan2(dy, dx) / (Math.PI * 2)) + 0.5) % 1 + 1) % 1;
+        const vEnv = Math.min(1, Math.max(0, 0.5 - Math.asin(Math.max(-1, Math.min(1, dz))) / Math.PI));
+        const fx = uEnv * Math.max(0, img.width - 1);
+        const fy = vEnv * Math.max(0, img.height - 1);
+        const x0 = Math.min(img.width - 1, Math.floor(fx));
+        const y0 = Math.min(img.height - 1, Math.floor(fy));
+        const x1 = Math.min(img.width - 1, x0 + 1);
+        const y1 = Math.min(img.height - 1, y0 + 1);
+        const tx = fx - x0;
+        const ty = fy - y0;
+        const i00 = (y0 * img.width + x0) * 3;
+        const i10 = (y0 * img.width + x1) * 3;
+        const i01 = (y1 * img.width + x0) * 3;
+        const i11 = (y1 * img.width + x1) * 3;
+        const bilerp = (ch) => {
+          const top = img.rgb[i00 + ch] * (1 - tx) + img.rgb[i10 + ch] * tx;
+          const bot = img.rgb[i01 + ch] * (1 - tx) + img.rgb[i11 + ch] * tx;
+          return top * (1 - ty) + bot * ty;
+        };
+        r = bilerp(0);
+        g = bilerp(1);
+        b = bilerp(2);
+      } else {
+        if (dz >= 0) {
+          const t = Math.pow(dz, 0.55);
+          r = hor[0] + (zen[0] - hor[0]) * t;
+          g = hor[1] + (zen[1] - hor[1]) * t;
+          b = hor[2] + (zen[2] - hor[2]) * t;
+        } else {
+          const t = Math.pow(-dz, 0.45);
+          r = hor[0] + (gnd[0] - hor[0]) * t;
+          g = hor[1] + (gnd[1] - hor[1]) * t;
+          b = hor[2] + (gnd[2] - hor[2]) * t;
+        }
+        const sunDot = Math.max(0, dx * sunDir[0] + dy * sunDir[1] + dz * sunDir[2]);
+        const sunGlow = Math.pow(sunDot, 32.0) * 0.25 + Math.pow(sunDot, 512.0);
+        r += sunCol[0] * sunGlow;
+        g += sunCol[1] * sunGlow;
+        b += sunCol[2] * sunGlow;
+      }
+      const idx = (y * w + x) * 4;
+      data[idx] = THREE.DataUtils.toHalfFloat(r * intensity);
+      data[idx + 1] = THREE.DataUtils.toHalfFloat(g * intensity);
+      data[idx + 2] = THREE.DataUtils.toHalfFloat(b * intensity);
+      data[idx + 3] = THREE.DataUtils.toHalfFloat(1.0);
+    }
+  }
+  const tex = new THREE.DataTexture(data, w, h, THREE.RGBAFormat, THREE.HalfFloatType);
+  tex.mapping = THREE.EquirectangularReflectionMapping;
+  tex.colorSpace = THREE.LinearSRGBColorSpace;
+  tex.magFilter = THREE.LinearFilter;
+  tex.minFilter = THREE.LinearFilter;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function syncSceneLightsAndEnv(payload) {
+  while (sceneLightGroup.children.length > 0) {
+    sceneLightGroup.remove(sceneLightGroup.children[0]);
+  }
+  let lightCount = 0;
+  for (const obj of payload.objects || []) {
+    if (!obj.visible || !obj.light) continue;
+    const ld = obj.light;
+    const col = new THREE.Color().fromArray(ld.color || [1, 1, 1]);
+    const energy = ld.energy ?? 2.0;
+    const pos = obj.location || [0, 0, 4];
+    if (ld.light_kind === 'sun') {
+      const dl = new THREE.DirectionalLight(col, energy * 0.9);
+      dl.position.set(pos[0], pos[1], pos[2]);
+      dl.castShadow = true;
+      sceneLightGroup.add(dl);
+      lightCount++;
+    } else {
+      const pl = new THREE.PointLight(col, energy * 4.0, 40, 1.6);
+      pl.position.set(pos[0], pos[1], pos[2]);
+      pl.castShadow = true;
+      sceneLightGroup.add(pl);
+      lightCount++;
+    }
+  }
+  const useSceneLights = Boolean(payload.render?.lighting) && lightCount > 0;
+  sceneLightGroup.visible = useSceneLights;
+  studioLightGroup.visible = !useSceneLights;
+
+  if (payload.render?.hdr_environment) {
+    const env = payload.render.hdr_environment;
+    const envKey = JSON.stringify(env);
+    if (envKey !== cachedEnvKey) {
+      if (cachedEnvRT) {
+        cachedEnvRT.dispose();
+        cachedEnvRT = null;
+      }
+      const equirect = buildHdrEnvTexture(env);
+      cachedEnvRT = pmremGenerator.fromEquirectangular(equirect);
+      equirect.dispose();
+      cachedEnvKey = envKey;
+    }
+    scene.environment = cachedEnvRT.texture;
+    scene.background = cachedEnvRT.texture;
+    scene.fog = null;
+  } else {
+    if (cachedEnvRT) {
+      cachedEnvRT.dispose();
+      cachedEnvRT = null;
+      cachedEnvKey = null;
+    }
+    scene.environment = null;
+    if (payload.render?.background && payload.render.background.length >= 2) {
+      const bg = payload.render.background[1];
+      const bgCol = new THREE.Color(bg[0], bg[1], bg[2]);
+      scene.background = bgCol;
+      scene.fog = new THREE.Fog(bgCol, 22, 65);
+    }
+  }
+}
+
+function syncRenderPanel(payload) {
+  const r = payload.render || {};
+  fxState.lighting = Boolean(r.lighting);
+  fxState.shadows = r.shadows !== false;
+  fxState.ao = r.ao ?? 0.0;
+  fxState.bloom = r.bloom ?? 0.0;
+  fxState.pixel_size = r.pixel_size ?? 0;
+  fxState.exposure = r.hdr_environment?.exposure ?? 1.08;
+
+  const elLight = document.getElementById('fx-lighting');
+  const elShad = document.getElementById('fx-shadows');
+  const elAo = document.getElementById('fx-ao');
+  const elBloom = document.getElementById('fx-bloom');
+  const elPixel = document.getElementById('fx-pixel');
+  const elExp = document.getElementById('fx-exposure');
+  if (elLight) elLight.checked = fxState.lighting;
+  if (elShad) elShad.checked = fxState.shadows;
+  if (elAo) { elAo.value = fxState.ao; document.getElementById('fx-ao-val').textContent = Number(fxState.ao).toFixed(2); }
+  if (elBloom) { elBloom.value = fxState.bloom; document.getElementById('fx-bloom-val').textContent = Number(fxState.bloom).toFixed(2); }
+  if (elPixel) { elPixel.value = fxState.pixel_size; document.getElementById('fx-pixel-val').textContent = String(Math.round(fxState.pixel_size)); }
+  if (elExp) { elExp.value = fxState.exposure; document.getElementById('fx-exposure-val').textContent = Number(fxState.exposure).toFixed(2); }
+
+  const camSel = document.getElementById('render-camera-select');
+  if (camSel) {
+    const cams = (payload.objects || []).filter((o) => o.kind === 'camera');
+    camSel.innerHTML = '<option value="">Viewport Free</option>';
+    for (const c of cams) {
+      const opt = document.createElement('option');
+      opt.value = c.name;
+      opt.textContent = c.name + (payload.active_camera === c.name ? ' (Active)' : '');
+      camSel.appendChild(opt);
+    }
+    camSel.value = payload.active_camera || '';
+  }
+  applyPostFxPreview();
+}
+
+function snapViewportToCameraObject(camName) {
+  if (!latestState || !camName) return;
+  const obj = (latestState.objects || []).find((o) => o.name === camName && o.camera);
+  if (!obj) return;
+  const loc = obj.location || [4, -4, 3];
+  const aspect = host.clientWidth / Math.max(host.clientHeight, 1);
+  const near = Math.max(0.01, obj.camera.near || 0.05);
+  const far = Math.max(near + 1, obj.camera.far || 200);
+  const isOrtho = obj.camera.ortho_height != null && obj.camera.ortho_height > 0;
+
+  let targetPos = obj.camera.target;
+  let upVec = new THREE.Vector3(0, 0, 1);
+  if (!targetPos && obj.world_matrix) {
+    const wm = new THREE.Matrix4().fromArray(obj.world_matrix.flat());
+    const fwd = new THREE.Vector3(0, 0, -1).transformDirection(wm);
+    upVec = new THREE.Vector3(0, 1, 0).transformDirection(wm).normalize();
+    targetPos = [loc[0] + fwd.x * 4.0, loc[1] + fwd.y * 4.0, loc[2] + fwd.z * 4.0];
+  } else if (targetPos) {
+    const dx = targetPos[0] - loc[0];
+    const dy = targetPos[1] - loc[1];
+    const dz = targetPos[2] - loc[2];
+    const len = Math.hypot(dx, dy, dz) || 1.0;
+    if (Math.abs(dz / len) > 0.999) upVec.set(0, 1, 0);
+  }
+
+  if (isOrtho) {
+    activeOrthoHeight = obj.camera.ortho_height;
+    orthoCamera.position.set(loc[0], loc[1], loc[2]);
+    orthoCamera.up.copy(upVec);
+    orthoCamera.near = near;
+    orthoCamera.far = far;
+    orthoCamera.zoom = 1;
+    updateCameraProjection(aspect);
+    setActiveViewportCamera(orthoCamera);
+  } else {
+    activeOrthoHeight = null;
+    perspCamera.position.set(loc[0], loc[1], loc[2]);
+    perspCamera.up.copy(upVec);
+    perspCamera.fov = obj.camera.fov_deg || 45;
+    perspCamera.near = near;
+    perspCamera.far = far;
+    updateCameraProjection(aspect);
+    setActiveViewportCamera(perspCamera);
+  }
+  if (targetPos) {
+    controls.target.set(targetPos[0], targetPos[1], targetPos[2]);
+  }
+  document.getElementById('gizmo-label').textContent = camName + (isOrtho ? ' (Ortho)' : '');
+  controls.update();
+  applyPostFxPreview();
 }
 
 const ICON_CUBE = `<svg class="outliner-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>`;
@@ -795,14 +1277,28 @@ function setCameraView(viewName) {
   const labelMap = { persp: 'Perspective', front: 'Front Ortho', right: 'Right Ortho', top: 'Top Ortho' };
   document.getElementById('gizmo-label').textContent = labelMap[viewName] || 'Perspective';
   const t = controls.target.clone();
-  const d = camera.position.distanceTo(t) || 4.0;
-  switch (viewName) {
-    case 'front': camera.position.set(t.x, t.y - d, t.z); break;
-    case 'right': camera.position.set(t.x + d, t.y, t.z); break;
-    case 'top': camera.position.set(t.x, t.y - 0.001, t.z + d); break;
-    default: camera.position.set(t.x + d * 0.6, t.y - d * 0.72, t.z + d * 0.42); break;
+  const d = activeCamera.position.distanceTo(t) || 4.0;
+  const aspect = host.clientWidth / Math.max(host.clientHeight, 1);
+  if (viewName === 'front' || viewName === 'right' || viewName === 'top') {
+    activeOrthoHeight = 2 * d * Math.tan((perspCamera.fov * Math.PI) / 360);
+    orthoCamera.up.set(0, 0, 1);
+    orthoCamera.zoom = 1;
+    switch (viewName) {
+      case 'front': orthoCamera.position.set(t.x, t.y - d, t.z); break;
+      case 'right': orthoCamera.position.set(t.x + d, t.y, t.z); break;
+      case 'top': orthoCamera.position.set(t.x, t.y - 0.001, t.z + d); break;
+    }
+    updateCameraProjection(aspect);
+    setActiveViewportCamera(orthoCamera);
+  } else {
+    activeOrthoHeight = null;
+    perspCamera.up.set(0, 0, 1);
+    perspCamera.position.set(t.x + d * 0.6, t.y - d * 0.72, t.z + d * 0.42);
+    updateCameraProjection(aspect);
+    setActiveViewportCamera(perspCamera);
   }
   controls.update();
+  applyPostFxPreview();
 }
 
 document.querySelectorAll('.cam-btn').forEach((btn) => {
@@ -846,3 +1342,105 @@ document.getElementById('console-run').addEventListener('click', async () => {
     outEl.textContent = String(err);
   }
 });
+
+// Render & Post-FX Preview Controls
+const fxLightingEl = document.getElementById('fx-lighting');
+const fxShadowsEl = document.getElementById('fx-shadows');
+const fxAoEl = document.getElementById('fx-ao');
+const fxBloomEl = document.getElementById('fx-bloom');
+const fxPixelEl = document.getElementById('fx-pixel');
+const fxExposureEl = document.getElementById('fx-exposure');
+const camSelectEl = document.getElementById('render-camera-select');
+
+if (fxLightingEl) {
+  fxLightingEl.addEventListener('change', () => {
+    fxState.lighting = fxLightingEl.checked;
+    if (latestState) {
+      latestState.render = { ...(latestState.render || {}), lighting: fxState.lighting };
+      syncSceneLightsAndEnv(latestState);
+    }
+  });
+}
+if (fxShadowsEl) {
+  fxShadowsEl.addEventListener('change', () => {
+    fxState.shadows = fxShadowsEl.checked;
+    applyPostFxPreview();
+  });
+}
+if (fxAoEl) {
+  fxAoEl.addEventListener('input', () => {
+    fxState.ao = parseFloat(fxAoEl.value) || 0;
+    document.getElementById('fx-ao-val').textContent = fxState.ao.toFixed(2);
+    applyPostFxPreview();
+  });
+}
+if (fxBloomEl) {
+  fxBloomEl.addEventListener('input', () => {
+    fxState.bloom = parseFloat(fxBloomEl.value) || 0;
+    document.getElementById('fx-bloom-val').textContent = fxState.bloom.toFixed(2);
+    applyPostFxPreview();
+  });
+}
+if (fxPixelEl) {
+  fxPixelEl.addEventListener('input', () => {
+    fxState.pixel_size = parseInt(fxPixelEl.value, 10) || 0;
+    document.getElementById('fx-pixel-val').textContent = String(fxState.pixel_size);
+    applyPostFxPreview();
+  });
+}
+if (fxExposureEl) {
+  fxExposureEl.addEventListener('input', () => {
+    fxState.exposure = parseFloat(fxExposureEl.value) || 1.0;
+    document.getElementById('fx-exposure-val').textContent = fxState.exposure.toFixed(2);
+    applyPostFxPreview();
+  });
+}
+if (camSelectEl) {
+  camSelectEl.addEventListener('change', () => {
+    const val = camSelectEl.value || null;
+    callTool('set_active_camera', { camera: val });
+    if (val) {
+      snapViewportToCameraObject(val);
+    } else {
+      activeOrthoHeight = null;
+      setActiveViewportCamera(perspCamera);
+      updateCameraProjection(host.clientWidth / Math.max(host.clientHeight, 1));
+      applyPostFxPreview();
+    }
+  });
+}
+const btnSnapCam = document.getElementById('btn-snap-camera');
+if (btnSnapCam) {
+  btnSnapCam.addEventListener('click', () => {
+    const val = camSelectEl?.value || latestState?.active_camera;
+    if (val) snapViewportToCameraObject(val);
+  });
+}
+const btnAddCam = document.getElementById('btn-add-camera');
+if (btnAddCam) {
+  btnAddCam.addEventListener('click', () => {
+    const args = {
+      location: [activeCamera.position.x, activeCamera.position.y, activeCamera.position.z],
+      target: [controls.target.x, controls.target.y, controls.target.z],
+      fov_deg: perspCamera.fov,
+      set_active: true,
+    };
+    if (activeCamera.isOrthographicCamera && activeOrthoHeight) {
+      args.ortho_height = activeOrthoHeight / Math.max(activeCamera.zoom, 0.01);
+    }
+    callTool('add_camera', args);
+  });
+}
+const btnSyncRender = document.getElementById('btn-sync-render');
+if (btnSyncRender) {
+  btnSyncRender.addEventListener('click', () => {
+    callTool('set_render_settings', {
+      lighting: fxState.lighting,
+      shadows: fxState.shadows,
+      ao: fxState.ao,
+      bloom: fxState.bloom,
+      pixel_size: fxState.pixel_size,
+      exposure: fxState.exposure,
+    });
+  });
+}

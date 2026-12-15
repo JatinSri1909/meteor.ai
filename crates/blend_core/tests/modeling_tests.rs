@@ -1574,3 +1574,507 @@ fn test_voxel_remesh_low_max_resolution_preserves_closed_rod() {
         boundary_edges
     );
 }
+
+
+#[test]
+fn test_procedural_noise_voronoi_normal_bump_alpha_transmission_sss() {
+    use blend_core::material::{AlphaMode, Material, ProceduralTexture};
+    use blend_core::renderer::{render_scene_png, CameraView, RenderOptions, ShadingMode};
+    use blend_core::scene::LightKind;
+
+    // 1. Procedural Noise & Voronoi sampling + bump/normal map tangent normals
+    let mut mat = Material { name: "AdvancedMat".into(), base_color: [0.85, 0.35, 0.25, 0.6], metallic: 0.1, roughness: 0.25, ..Default::default() };
+    mat.texture = Some(ProceduralTexture::Noise {
+        secondary_color: [0.15, 0.25, 0.75],
+        scale: 6.0,
+        octaves: 4,
+        roughness: 0.55,
+        seed: 7,
+    });
+    mat.bump_map = Some(ProceduralTexture::Voronoi {
+        secondary_color: [0.1, 0.1, 0.1],
+        scale: 8.0,
+        randomness: 0.9,
+        seed: 3,
+    });
+    mat.bump_strength = 1.2;
+    mat.alpha_mode = AlphaMode::Blend;
+    mat.transmission = 0.65;
+    mat.ior = 1.48;
+    mat.subsurface = 0.5;
+    mat.subsurface_color = [1.0, 0.25, 0.15];
+
+    let c_a = mat.sample_rgba(0.12, 0.34);
+    let c_b = mat.sample_rgba(0.73, 0.81);
+    assert!(
+        (c_a[0] - c_b[0]).abs() + (c_a[1] - c_b[1]).abs() + (c_a[2] - c_b[2]).abs() > 0.01,
+        "Procedural Noise should vary across UV coordinates"
+    );
+    assert!((c_a[3] - 0.6).abs() < 1e-4);
+
+    let mut perturbed = false;
+    for i in 1..10 {
+        let u = i as f32 * 0.091;
+        let v = i as f32 * 0.073;
+        if let Some(tn) = mat.sample_normal_tangent(u, v) {
+            if tn.x.abs() > 0.01 || tn.y.abs() > 0.01 {
+                perturbed = true;
+                break;
+            }
+        }
+    }
+    assert!(perturbed, "Voronoi bump_map must perturb tangent-space normals");
+    let normal_png = mat.bake_normal_png(64).expect("bake_normal_png should produce PNG");
+    assert_eq!(&normal_png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+
+    // 2. Render opaque backdrop behind a transmissive/alpha-blended sphere + SSS sphere
+    let mut scene = Scene::new();
+    scene.add_primitive(Some("Backdrop"), &PrimitiveSpec::Cube { size: 2.0 }, [0.0, 1.5, 0.0], [0.0; 3], [1.0; 3]);
+    scene.add_primitive(
+        Some("GlassSphere"),
+        &PrimitiveSpec::UvSphere {
+            segments: 16,
+            rings: 10,
+            radius: 0.8,
+        },
+        [0.0, -0.5, 0.0],
+        [0.0; 3],
+        [1.0; 3],
+    );
+    scene.data.materials.insert("AdvancedMat".into(), mat);
+    let slot = scene.assign_material_slot("GlassSphere", "AdvancedMat").unwrap();
+    if let Some(ObjectData::Mesh { mesh }) = scene.find_object_mut("GlassSphere").map(|o| &mut o.data) {
+        for fid in mesh.face_ids() {
+            if let Some(f) = mesh.face_mut(fid) {
+                f.material_index = slot;
+            }
+        }
+    }
+    scene.add_light(
+        Some("Key"),
+        LightKind::Sun,
+        [3.0, -4.0, 5.0],
+        [45.0, 0.0, 30.0],
+        [1.0, 0.96, 0.92],
+        2.5,
+    );
+    scene.data.render.lighting = true;
+
+    let png = render_scene_png(
+        &scene,
+        &RenderOptions {
+            view: CameraView::Front,
+            shading: ShadingMode::Solid,
+            width: 160,
+            height: 160,
+            show_grid: false,
+            show_axes: false,
+            ..Default::default()
+        },
+    );
+    assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+    assert!(png.len() > 2000);
+}
+
+#[test]
+fn test_omnidirectional_point_shadows_area_lights_and_hdr_environment() {
+    use blend_core::math::Vec3;
+    use blend_core::renderer::{render_scene_png, CameraView, RenderOptions, ShadingMode};
+    use blend_core::scene::LightKind;
+    use blend_core::studio::{HdrEnvironment, Light};
+
+    // 1. Omnidirectional Point Cube Shadow: light at origin, occluders on both +X and -X
+    let mut scene = Scene::new();
+    scene.add_primitive(Some("OccluderPosX"), &PrimitiveSpec::Cube { size: 1.0 }, [1.5, 0.0, 0.0], [0.0; 3], [1.0; 3]);
+    scene.add_primitive(Some("OccluderNegX"), &PrimitiveSpec::Cube { size: 1.0 }, [-1.5, 0.0, 0.0], [0.0; 3], [1.0; 3]);
+    scene.add_light(
+        Some("CenterBulb"),
+        LightKind::Point,
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0],
+        12.0,
+    );
+
+    scene.data.render.lighting = true;
+    scene.data.render.shadows = true;
+    let mut lights = Light::collect(&scene);
+    assert_eq!(lights.len(), 1);
+    Light::build_shadows(&mut lights, &scene, Vec3::ZERO, 4.0);
+
+    // Points behind both +X and -X occluders should be shadowed; point at +Y should be lit!
+    let base = Vec3::new(0.8, 0.8, 0.8);
+    let lit_y = lights[0].shade(Vec3::new(0.0, 3.0, 0.0), Vec3::new(0.0, -1.0, 0.0), Vec3::new(0.0, -1.0, 0.0), base, 0.0, 0.6);
+    let shadow_pos_x = lights[0].shade(Vec3::new(3.0, 0.0, 0.0), Vec3::new(-1.0, 0.0, 0.0), Vec3::new(-1.0, 0.0, 0.0), base, 0.0, 0.6);
+    let shadow_neg_x = lights[0].shade(Vec3::new(-3.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), base, 0.0, 0.6);
+    assert!(lit_y.x > 0.05, "Unoccluded +Y receiver should be lit ({:?})", lit_y);
+    assert!(
+        shadow_pos_x.x < lit_y.x * 0.25 && shadow_neg_x.x < lit_y.x * 0.25,
+        "Omnidirectional cube shadow must occlude both +X ({:?}) and -X ({:?}) vs lit +Y ({:?})",
+        shadow_pos_x,
+        shadow_neg_x,
+        lit_y
+    );
+
+    // 2. Physically sampled rectangular Area light
+    let mut area_scene = Scene::new();
+    area_scene.add_primitive(Some("Floor"), &PrimitiveSpec::Plane { size: 4.0 }, [0.0, 0.0, 0.0], [0.0; 3], [1.0; 3]);
+    area_scene.add_light_with_size(
+        Some("Softbox"),
+        LightKind::Area,
+        [0.0, 0.0, 3.0],
+        [0.0, 0.0, 0.0],
+        [1.0, 0.95, 0.9],
+        6.0,
+        2.0,
+        Some(1.5),
+    );
+    area_scene.data.render.lighting = true;
+    let area_lights = Light::collect(&area_scene);
+    let area_shade = area_lights[0].shade_material(
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::Z,
+        Vec3::Z,
+        Vec3::new(0.8, 0.8, 0.8),
+        0.0,
+        0.4,
+        0.2,
+        Vec3::new(1.0, 0.3, 0.2),
+    );
+    assert!(area_shade.x > 0.1, "Area light 3x3 emitter sampling should illuminate floor ({:?})", area_shade);
+
+    // 3. Radiance .hdr RGBE parser + HDR IBL + ACES Filmic render
+    let mut hdr_bytes = b"#?RADIANCE
+FORMAT=32-bit_rle_rgbe
+
+-Y 2 +X 4
+".to_vec();
+    for _ in 0..8 {
+        // RGBE pixel: bright warm sky (exponent 130 => 2^(130-128) = 4.0)
+        hdr_bytes.extend_from_slice(&[200, 180, 140, 130]);
+    }
+    let img = HdrEnvironment::load_equirectangular(&hdr_bytes).expect("Valid Radiance HDR should parse");
+    assert_eq!((img.width, img.height), (4, 2));
+    assert!(img.rgb[0] > 2.5, "RGBE decoded radiance should preserve HDR > 1.0 ({})", img.rgb[0]);
+
+    area_scene.data.render.hdr_environment = Some(HdrEnvironment {
+        equirectangular: Some(img),
+        exposure: 1.1,
+        ..Default::default()
+    });
+    let payload = area_scene.to_viewport_payload();
+    let payload_env_img = payload
+        .render
+        .hdr_environment
+        .as_ref()
+        .and_then(|e| e.equirectangular.as_ref())
+        .expect("Viewport payload must include equirectangular HDR preview");
+    assert_eq!((payload_env_img.width, payload_env_img.height), (4, 2));
+    assert!(payload_env_img.rgb[0] > 2.5);
+    area_scene.data.render.lighting = true;
+    let png = render_scene_png(
+        &area_scene,
+        &RenderOptions {
+            view: CameraView::Perspective,
+            shading: ShadingMode::Solid,
+            width: 128,
+            height: 128,
+            show_grid: false,
+            show_axes: false,
+            ..Default::default()
+        },
+    );
+    assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+}
+
+#[test]
+fn test_multiple_cameras_and_glb_camera_light_material_export() {
+    use blend_core::export::export_glb_bytes;
+    use blend_core::material::{AlphaMode, Material, ProceduralTexture};
+    use blend_core::renderer::{render_scene_png, CameraView, RenderOptions, ShadingMode};
+    use blend_core::scene::LightKind;
+
+    let mut scene = Scene::new();
+    scene.add_primitive(Some("Hero"), &PrimitiveSpec::Cube { size: 1.5 }, [0.0, 0.0, 0.75], [0.0; 3], [1.0; 3]);
+
+    let mut glass = Material { name: "Crystal".into(), base_color: [0.7, 0.9, 1.0, 0.55], metallic: 0.05, roughness: 0.15, ..Default::default() };
+    glass.alpha_mode = AlphaMode::Blend;
+    glass.transmission = 0.8;
+    glass.ior = 1.52;
+    glass.bump_map = Some(ProceduralTexture::Noise {
+        secondary_color: [0.2, 0.2, 0.2],
+        scale: 5.0,
+        octaves: 3,
+        roughness: 0.5,
+        seed: 1,
+    });
+    scene.data.materials.insert("Crystal".into(), glass);
+    let slot = scene.assign_material_slot("Hero", "Crystal").unwrap();
+    if let Some(ObjectData::Mesh { mesh }) = scene.find_object_mut("Hero").map(|o| &mut o.data) {
+        for fid in mesh.face_ids() {
+            if let Some(f) = mesh.face_mut(fid) {
+                f.material_index = slot;
+            }
+        }
+    }
+
+    let cam_a = scene
+        .add_camera(Some("CamFront"), [0.0, -5.0, 1.0], [0.0, 0.0, 0.0], Some([0.0, 0.0, 0.75]), 45.0, None, 0.05, 100.0, true)
+        .unwrap();
+    let cam_b = scene
+        .add_camera(Some("CamTopOrtho"), [0.0, 0.0, 6.0], [0.0, 0.0, 0.0], Some([0.0, 0.0, 0.75]), 45.0, Some(4.0), 0.05, 100.0, false)
+        .unwrap();
+    assert_eq!(scene.data.active_camera.as_deref(), Some(cam_a.as_str()));
+
+    scene.add_light(Some("SunKey"), LightKind::Sun, [3.0, -3.0, 6.0], [40.0, 0.0, 20.0], [1.0, 0.98, 0.9], 3.0);
+    scene.add_light_with_size(Some("AreaFill"), LightKind::Area, [-3.0, -2.0, 3.0], [0.0, 0.0, 0.0], [0.7, 0.85, 1.0], 2.0, 1.8, Some(1.2));
+
+    let img_a = render_scene_png(
+        &scene,
+        &RenderOptions {
+            view: CameraView::Camera,
+            shading: ShadingMode::Solid,
+            width: 128,
+            height: 128,
+            show_grid: false,
+            show_axes: false,
+            ..Default::default()
+        },
+    );
+    scene.set_active_camera(Some(&cam_b)).unwrap();
+    let img_b = render_scene_png(
+        &scene,
+        &RenderOptions {
+            view: CameraView::Camera,
+            shading: ShadingMode::Solid,
+            width: 128,
+            height: 128,
+            show_grid: false,
+            show_axes: false,
+            ..Default::default()
+        },
+    );
+    assert_ne!(img_a, img_b, "Switching active camera must change rendered image");
+
+    // Export GLB and verify JSON chunk contains cameras, KHR_lights_punctual, normalTexture, transmission & IOR
+    let glb = export_glb_bytes(&scene).expect("GLB export should succeed");
+    assert_eq!(&glb[0..4], b"glTF");
+    let json_len = u32::from_le_bytes([glb[12], glb[13], glb[14], glb[15]]) as usize;
+    let gltf: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
+
+    let cams = gltf["cameras"].as_array().expect("cameras array in GLB");
+    assert_eq!(cams.len(), 2);
+    assert_eq!(cams[0]["type"], "perspective");
+    assert_eq!(cams[1]["type"], "orthographic");
+
+    let lights = gltf["extensions"]["KHR_lights_punctual"]["lights"]
+        .as_array()
+        .expect("KHR_lights_punctual lights in GLB");
+    assert_eq!(lights.len(), 2);
+    assert_eq!(lights[0]["type"], "directional");
+    assert_eq!(lights[1]["extras"]["meteor_light_kind"], "area");
+
+    let exts: Vec<&str> = gltf["extensionsUsed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(exts.contains(&"KHR_lights_punctual"));
+    assert!(exts.contains(&"KHR_materials_transmission"));
+    assert!(exts.contains(&"KHR_materials_ior"));
+
+    let crystal = gltf["materials"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == "Crystal")
+        .expect("Crystal material in GLB");
+    assert_eq!(crystal["alphaMode"], "BLEND");
+    assert!(crystal["normalTexture"]["index"].is_u64());
+    assert!(crystal["extensions"]["KHR_materials_transmission"]["transmissionFactor"].as_f64().unwrap() > 0.7);
+    assert!((crystal["extensions"]["KHR_materials_ior"]["ior"].as_f64().unwrap() - 1.52).abs() < 1e-3);
+}
+
+#[test]
+fn test_glb_camera_light_orientation_procedural_alpha_and_shadow_fixes() {
+    use blend_core::export::export_glb_bytes;
+    use blend_core::material::{AlphaMode, Material, ProceduralTexture};
+    use blend_core::math::Vec3;
+    use blend_core::scene::LightKind;
+    use blend_core::studio::Light;
+
+    // 1. Camera aimed at origin and unrotated Sun must use Y-up camera/light node orientation
+    let mut scene = Scene::new();
+    scene
+        .add_camera(
+            Some("AimedCam"),
+            [0.0, -5.0, 0.0],
+            [0.0, 0.0, 0.0],
+            Some([0.0, 0.0, 0.0]),
+            45.0,
+            None,
+            0.05,
+            100.0,
+            true,
+        )
+        .unwrap();
+    scene.add_light(
+        Some("SunDown"),
+        LightKind::Sun,
+        [0.0, 0.0, 5.0],
+        [0.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0],
+        3.0,
+    );
+
+    // 2. Procedural Noise material with alpha=0.5 must not double-apply alpha in baked PNG + GLB factor
+    let mut noise_mat = Material {
+        name: "HalfAlphaNoise".into(),
+        base_color: [0.8, 0.4, 0.2, 0.5],
+        alpha_mode: AlphaMode::Blend,
+        ..Default::default()
+    };
+    noise_mat.texture = Some(ProceduralTexture::Noise {
+        secondary_color: [0.2, 0.6, 0.9],
+        scale: 4.0,
+        octaves: 3,
+        roughness: 0.5,
+        seed: 9,
+    });
+    let baked_png = noise_mat.bake_texture_png(16).unwrap();
+    let img_dec = image::load_from_memory(&baked_png).unwrap().to_rgba8();
+    assert_eq!(
+        img_dec.get_pixel(0, 0)[3],
+        255,
+        "Baked procedural PNG must keep alpha=255 so baseColorFactor applies base_color[3] once"
+    );
+    scene.data.materials.insert("HalfAlphaNoise".into(), noise_mat);
+
+    let glb = export_glb_bytes(&scene).unwrap();
+    let json_len = u32::from_le_bytes([glb[12], glb[13], glb[14], glb[15]]) as usize;
+    let gltf: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
+
+    let cam_node = gltf["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["name"] == "AimedCam")
+        .unwrap();
+    let cm: Vec<f32> = cam_node["matrix"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_f64().unwrap() as f32)
+        .collect();
+    // Column 3 = translation (0, 0, +5); -Column 2 = forward (0, 0, -1); Column 1 = up (0, 1, 0)
+    assert!((cm[12] - 0.0).abs() < 1e-4 && (cm[13] - 0.0).abs() < 1e-4 && (cm[14] - 5.0).abs() < 1e-4, "cam pos={:?}", &cm[12..15]);
+    assert!(cm[8].abs() < 1e-4 && cm[9].abs() < 1e-4 && (-cm[10] - (-1.0)).abs() < 1e-4, "cam fwd={:?}", [-cm[8], -cm[9], -cm[10]]);
+    assert!(cm[4].abs() < 1e-4 && (cm[5] - 1.0).abs() < 1e-4 && cm[6].abs() < 1e-4, "cam up={:?}", &cm[4..7]);
+
+    let sun_node = gltf["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["name"] == "SunDown")
+        .unwrap();
+    let sm: Vec<f32> = sun_node["matrix"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_f64().unwrap() as f32)
+        .collect();
+    // Unrotated Sun emits along -Z_local => in glTF Y-up must point straight down (0, -1, 0)
+    assert!(
+        sm[8].abs() < 1e-4 && (-sm[9] - (-1.0)).abs() < 1e-4 && sm[10].abs() < 1e-4,
+        "Unrotated Sun forward in glTF Y-up should be (0, -1, 0), got {:?}",
+        [-sm[8], -sm[9], -sm[10]]
+    );
+
+    let exported_noise = gltf["materials"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == "HalfAlphaNoise")
+        .unwrap();
+    let factor_a = exported_noise["pbrMetallicRoughness"]["baseColorFactor"][3]
+        .as_f64()
+        .unwrap();
+    assert!((factor_a - 0.5).abs() < 1e-4);
+
+    // 3. Fully alpha-masked cutout plane must NOT cast a shadow
+    let mut cutout_scene = Scene::new();
+    cutout_scene.add_primitive(Some("Receiver"), &PrimitiveSpec::Plane { size: 4.0 }, [0.0, 0.0, 0.0], [0.0; 3], [1.0; 3]);
+    cutout_scene.add_primitive(Some("Cutout"), &PrimitiveSpec::Plane { size: 2.0 }, [0.0, 0.0, 1.5], [0.0; 3], [1.0; 3]);
+    let cutout_mat = Material {
+        name: "InvisibleCutout".into(),
+        base_color: [1.0, 1.0, 1.0, 0.0],
+        alpha_mode: AlphaMode::Mask { cutoff: 0.5 },
+        ..Default::default()
+    };
+    cutout_scene.data.materials.insert("InvisibleCutout".into(), cutout_mat);
+    let slot = cutout_scene.assign_material_slot("Cutout", "InvisibleCutout").unwrap();
+    if let Some(ObjectData::Mesh { mesh }) = cutout_scene.find_object_mut("Cutout").map(|o| &mut o.data) {
+        for fid in mesh.face_ids() {
+            if let Some(f) = mesh.face_mut(fid) {
+                f.material_index = slot;
+            }
+        }
+    }
+    cutout_scene.add_light(Some("TopSun"), LightKind::Sun, [0.0, 0.0, 5.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0], 2.0);
+    cutout_scene.data.render.lighting = true;
+    cutout_scene.data.render.shadows = true;
+    let mut cutout_lights = Light::collect(&cutout_scene);
+    Light::build_shadows(&mut cutout_lights, &cutout_scene, Vec3::ZERO, 3.0);
+    let recv_lit = cutout_lights[0].shade(Vec3::ZERO, Vec3::Z, Vec3::Z, Vec3::new(1.0, 1.0, 1.0), 0.0, 0.8);
+    assert!(
+        recv_lit.x > 1.8,
+        "Fully alpha-masked cutout must not darken receiver (got {:?})",
+        recv_lit
+    );
+
+    // 4. Area light with central occluder blocking only the center sample must produce partial occlusion
+    let mut area_scene = Scene::new();
+    area_scene.add_primitive(Some("Floor"), &PrimitiveSpec::Plane { size: 6.0 }, [0.0, 0.0, 0.0], [0.0; 3], [1.0; 3]);
+    area_scene.add_primitive(Some("CenterBlocker"), &PrimitiveSpec::Cube { size: 0.7 }, [0.0, 0.0, 1.5], [0.0; 3], [1.0; 3]);
+    area_scene.add_light_with_size(
+        Some("Softbox"),
+        LightKind::Area,
+        [0.0, 0.0, 3.0],
+        [0.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0],
+        8.0,
+        4.0,
+        Some(4.0),
+    );
+    area_scene.data.render.lighting = true;
+    area_scene.data.render.shadows = true;
+    let mut area_lights = Light::collect(&area_scene);
+    Light::build_shadows(&mut area_lights, &area_scene, Vec3::ZERO, 4.0);
+    let partial = area_lights[0].shade(Vec3::ZERO, Vec3::Z, Vec3::Z, Vec3::new(0.8, 0.8, 0.8), 0.0, 0.7);
+
+    let mut unoccluded_scene = Scene::new();
+    unoccluded_scene.add_primitive(Some("Floor"), &PrimitiveSpec::Plane { size: 6.0 }, [0.0, 0.0, 0.0], [0.0; 3], [1.0; 3]);
+    unoccluded_scene.add_light_with_size(
+        Some("Softbox"),
+        LightKind::Area,
+        [0.0, 0.0, 3.0],
+        [0.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0],
+        8.0,
+        4.0,
+        Some(4.0),
+    );
+    unoccluded_scene.data.render.lighting = true;
+    unoccluded_scene.data.render.shadows = true;
+    let mut unocc_lights = Light::collect(&unoccluded_scene);
+    Light::build_shadows(&mut unocc_lights, &unoccluded_scene, Vec3::ZERO, 4.0);
+    let full = unocc_lights[0].shade(Vec3::ZERO, Vec3::Z, Vec3::Z, Vec3::new(0.8, 0.8, 0.8), 0.0, 0.7);
+
+    assert!(
+        partial.x > full.x * 0.45 && partial.x < full.x * 0.95,
+        "Area light with center blocker must exhibit partial per-sample occlusion (partial={:?}, full={:?})",
+        partial,
+        full
+    );
+}

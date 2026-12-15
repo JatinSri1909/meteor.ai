@@ -201,6 +201,45 @@
 
       <div class="sep-h"></div>
 
+      <section class="insp-block">
+        <div class="insp-head">Render &amp; Post-FX</div>
+        <div class="fx-panel">
+          <div class="fx-row">
+            <label for="render-camera-select">Camera</label>
+            <select id="render-camera-select" class="cmd-select fx-cam-select" aria-label="Active Camera">
+              <option value="">Viewport Free</option>
+            </select>
+          </div>
+          <div class="fx-btn-row">
+            <button id="btn-snap-camera" class="tb-btn fx-mini-btn" title="Snap viewport to selected camera">View Cam</button>
+            <button id="btn-add-camera" class="tb-btn fx-mini-btn" title="Create camera from current viewport">+ Camera</button>
+          </div>
+          <div class="fx-toggles">
+            <label class="fx-check"><input id="fx-lighting" type="checkbox" /> Scene Lights</label>
+            <label class="fx-check"><input id="fx-shadows" type="checkbox" checked /> Shadows</label>
+          </div>
+          <div class="fx-slider-row">
+            <div class="fx-slider-head"><span>AO</span><span id="fx-ao-val">0.00</span></div>
+            <input id="fx-ao" class="fx-slider" type="range" min="0" max="1" step="0.05" value="0" />
+          </div>
+          <div class="fx-slider-row">
+            <div class="fx-slider-head"><span>Bloom</span><span id="fx-bloom-val">0.00</span></div>
+            <input id="fx-bloom" class="fx-slider" type="range" min="0" max="4" step="0.1" value="0" />
+          </div>
+          <div class="fx-slider-row">
+            <div class="fx-slider-head"><span>Pixel Size</span><span id="fx-pixel-val">0</span></div>
+            <input id="fx-pixel" class="fx-slider" type="range" min="0" max="32" step="1" value="0" />
+          </div>
+          <div class="fx-slider-row">
+            <div class="fx-slider-head"><span>HDR Exposure</span><span id="fx-exposure-val">1.00</span></div>
+            <input id="fx-exposure" class="fx-slider" type="range" min="0.2" max="3.0" step="0.05" value="1.0" />
+          </div>
+          <button id="btn-sync-render" class="tb-btn fx-sync-btn" title="Save preview settings to CPU renderer">Sync to CPU Renderer</button>
+        </div>
+      </section>
+
+      <div class="sep-h"></div>
+
       <section class="insp-block grow">
         <div class="insp-head">AI Command</div>
         <div class="cmd-panel">
@@ -213,6 +252,11 @@
             <option value="subdivide">subdivide</option>
             <option value="select_elements">select_elements</option>
             <option value="set_material">set_material</option>
+            <option value="add_light">add_light</option>
+            <option value="add_camera">add_camera</option>
+            <option value="set_active_camera">set_active_camera</option>
+            <option value="set_environment">set_environment</option>
+            <option value="set_render_settings">set_render_settings</option>
             <option value="custom_json">Custom JSON…</option>
           </select>
 

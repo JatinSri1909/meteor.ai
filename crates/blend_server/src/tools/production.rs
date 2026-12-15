@@ -1,5 +1,5 @@
 use super::*;
-use blend_core::studio::Camera;
+use blend_core::studio::{Camera, HdrEnvironment};
 use blend_core::{placement, text};
 
 // Each changed link either starts or ends at label, so any new cycle includes it.
@@ -125,6 +125,7 @@ pub(super) fn dispatch(scene: &mut Scene, name: &str, args: Value) -> Result<Too
         "load_texture" => {
             let path: String = parse_field(&args, "path")?;
             let material: String = parse_field(&args, "material_name")?;
+            let slot = args.get("slot").and_then(|v| v.as_str()).unwrap_or("color");
             let image = load_image(&path)?.into_rgba8();
             let (width, height) = image.dimensions();
             let tex = ProceduralTexture::Image {
@@ -132,8 +133,25 @@ pub(super) fn dispatch(scene: &mut Scene, name: &str, args: Value) -> Result<Too
                 height,
                 rgba: image.into_raw().into(),
             };
-            scene.set_material_with_texture(&material, None, None, None, None, Some(Some(tex)));
-            json!({"material":material,"width":width,"height":height})
+            match slot {
+                "color" | "base_color" => {
+                    scene.set_material_with_texture(&material, None, None, None, None, Some(Some(tex)));
+                }
+                "normal" => {
+                    scene.set_material_with_texture(&material, None, None, None, None, None);
+                    if let Some(m) = scene.data.materials.get_mut(&material) {
+                        m.normal_map = Some(tex);
+                    }
+                }
+                "bump" => {
+                    scene.set_material_with_texture(&material, None, None, None, None, None);
+                    if let Some(m) = scene.data.materials.get_mut(&material) {
+                        m.bump_map = Some(tex);
+                    }
+                }
+                other => return Err(format!("Unknown texture slot '{}'", other)),
+            }
+            json!({"material":material,"slot":slot,"width":width,"height":height})
         }
         "set_camera" | "set_environment" | "set_render_settings" => {
             let mut settings = scene.data.render.clone();
@@ -144,19 +162,92 @@ pub(super) fn dispatch(scene: &mut Scene, name: &str, args: Value) -> Result<Too
                             .map_err(|e| e.to_string())?,
                     )
                 }
-                "set_environment" => settings.background = parse_field(&args, "background")?,
+                "set_environment" => {
+                    if args.get("background").is_some() {
+                        settings.background = parse_field(&args, "background")?;
+                    }
+                    let clear_hdr = args
+                        .get("clear_hdr")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                        || args.get("hdr").is_some_and(|v| v.is_null())
+                        || args.get("hdr_environment").is_some_and(|v| v.is_null());
+                    if clear_hdr {
+                        settings.hdr_environment = None;
+                    } else {
+                        let hdr_obj = args
+                            .get("hdr")
+                            .or_else(|| args.get("hdr_environment"))
+                            .filter(|v| v.is_object());
+                        let has_flat_hdr = args.get("hdr_path").is_some()
+                            || args.get("zenith_color").is_some()
+                            || args.get("horizon_color").is_some()
+                            || args.get("ground_color").is_some()
+                            || args.get("sun_direction").is_some()
+                            || args.get("sun_color").is_some()
+                            || args.get("intensity").is_some()
+                            || args.get("exposure").is_some()
+                            || args.get("rotation_deg").is_some();
+                        if hdr_obj.is_some() || has_flat_hdr {
+                            let src = hdr_obj.unwrap_or(&args);
+                            let mut env = settings.hdr_environment.clone().unwrap_or_default();
+                            if src.get("zenith_color").is_some() {
+                                env.zenith_color = parse_field(src, "zenith_color")?;
+                            }
+                            if src.get("horizon_color").is_some() {
+                                env.horizon_color = parse_field(src, "horizon_color")?;
+                            }
+                            if src.get("ground_color").is_some() {
+                                env.ground_color = parse_field(src, "ground_color")?;
+                            }
+                            if src.get("sun_direction").is_some() {
+                                env.sun_direction = parse_field(src, "sun_direction")?;
+                            }
+                            if src.get("sun_color").is_some() {
+                                env.sun_color = parse_field(src, "sun_color")?;
+                            }
+                            if src.get("intensity").is_some() {
+                                env.intensity = parse_field(src, "intensity")?;
+                            }
+                            if src.get("exposure").is_some() {
+                                env.exposure = parse_field(src, "exposure")?;
+                            }
+                            if src.get("rotation_deg").is_some() {
+                                env.rotation_deg = parse_field(src, "rotation_deg")?;
+                            }
+                            let path_opt = src
+                                .get("hdr_path")
+                                .or_else(|| args.get("hdr_path"))
+                                .and_then(|v| v.as_str());
+                            if let Some(p) = path_opt {
+                                let bytes = std::fs::read(p)
+                                    .map_err(|e| format!("Failed to read HDR '{}': {}", p, e))?;
+                                env.equirectangular =
+                                    Some(HdrEnvironment::load_equirectangular(&bytes)?);
+                            }
+                            settings.hdr_environment = Some(env);
+                        }
+                    }
+                }
                 _ => {
                     settings.lighting = parse_field_or(&args, "lighting", settings.lighting)?;
                     settings.shadows = parse_field_or(&args, "shadows", settings.shadows)?;
                     settings.ao = parse_field_or(&args, "ao", settings.ao)?;
                     settings.bloom = parse_field_or(&args, "bloom", settings.bloom)?;
                     settings.pixel_size = parse_field_or(&args, "pixel_size", settings.pixel_size)?;
+                    if let Some(exp) = args.get("exposure").and_then(|v| v.as_f64()) {
+                        let env = settings.hdr_environment.get_or_insert_with(HdrEnvironment::default);
+                        env.exposure = exp as f32;
+                    }
                 }
             }
             settings.validate()?;
             scene.push_undo(name);
-            scene.data.render = settings;
-            json!(scene.data.render)
+            scene.data.render = settings.clone();
+            if let Some(ref mut env) = settings.hdr_environment {
+                env.equirectangular = None;
+            }
+            json!(settings)
         }
         "uv_project" => {
             let target = resolve_object_name(scene, &args)?;
@@ -505,8 +596,8 @@ pub(super) fn register(definitions: &mut Vec<Value>) {
     );
     tool(
         "load_texture",
-        "Embed a PNG/JPEG in a material, then assign with set_material.",
-        json!({"path":string,"material_name":string}),
+        "Embed a PNG/JPEG in a material slot (color, normal, or bump), then assign with set_material.",
+        json!({"path":string,"material_name":string,"slot":{"enum":["color","normal","bump"]}}),
         &["path", "material_name"],
     );
     tool(
@@ -518,10 +609,23 @@ pub(super) fn register(definitions: &mut Vec<Value>) {
     tool("set_camera","Set scene camera for view=camera. Specify ortho_height for orthographic projection, omit for perspective.",json!({"eye":triple,"target":triple,"ortho_height":number,"fov_deg":number}),&["eye","target"]);
     tool(
         "set_environment",
-        "Set radial background center and edge RGB triples.",
-        json!({"background":{"type":"array","items":triple,"minItems":2,"maxItems":2}}),
-        &["background"],
+        "Set radial background colors and/or an HDR environment (procedural physical sky dome or Radiance .hdr/PNG/JPEG equirectangular map) with IBL and ACES Filmic exposure.",
+        json!({
+            "background":{"type":"array","items":triple,"minItems":2,"maxItems":2},
+            "hdr":{"type":["object","null"]},
+            "hdr_path":string,
+            "zenith_color":triple,
+            "horizon_color":triple,
+            "ground_color":triple,
+            "sun_direction":triple,
+            "sun_color":triple,
+            "intensity":number,
+            "exposure":number,
+            "rotation_deg":number,
+            "clear_hdr":boolean
+        }),
+        &[],
     );
-    tool("set_render_settings","Enable scene lights, shadow maps, screen-space ambient occlusion (0..1), bloom (0..4) and pixel blocks (0..64).",json!({"lighting":boolean,"shadows":boolean,"ao":number,"bloom":number,"pixel_size":integer}),&[]);
+    tool("set_render_settings","Enable scene lights, shadow maps, screen-space ambient occlusion (0..1), bloom (0..4), pixel blocks (0..64), and HDR exposure.",json!({"lighting":boolean,"shadows":boolean,"ao":number,"bloom":number,"pixel_size":integer,"exposure":number}),&[]);
     tool("compare_reference","Compare render to a resized reference, returning normalized RGB mean absolute error and optional difference image.",json!({"camera":{"type":"object"},"path":string,"save_path":string}),&["camera","path"]);
 }

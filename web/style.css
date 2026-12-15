@@ -951,3 +951,64 @@ body {
   max-width: 720px;
   max-height: 72vh;
 }
+
+/* ==========================================================================
+   Render & Post-FX Preview Controls
+   ========================================================================== */
+.fx-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.fx-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+.fx-cam-select {
+  flex: 1;
+  min-width: 0;
+}
+.fx-btn-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+.fx-mini-btn, .fx-sync-btn {
+  justify-content: center;
+  font-size: 11.5px;
+  padding: 5px 8px;
+}
+.fx-toggles {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-1);
+}
+.fx-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+}
+.fx-slider-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.fx-slider-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+.fx-slider {
+  width: 100%;
+  accent-color: #4da3ff;
+  cursor: pointer;
+}

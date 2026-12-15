@@ -1,7 +1,8 @@
-use crate::material::Material;
+use crate::material::{AlphaMode, Material};
 use crate::math::{Aabb, Mat4, Vec2, Vec3};
-use crate::scene::{InteractionMode, Scene};
+use crate::scene::{InteractionMode, ObjectData, Scene};
 use crate::sculpt::{build_triangle_soup, ray_triangle_intersect};
+use crate::studio::{aces_tonemap, HdrEnvironment};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +42,8 @@ pub struct RenderOptions {
     pub eye: Option<[f32; 3]>,
     #[serde(default)]
     pub target: Option<[f32; 3]>,
+    #[serde(default)]
+    pub camera_object: Option<String>,
     #[serde(default = "default_true")]
     pub show_grid: bool,
     #[serde(default = "default_true")]
@@ -53,11 +56,21 @@ pub struct RenderOptions {
     pub rim_shading: bool,
 }
 
-fn default_view() -> CameraView { CameraView::Quad }
-fn default_shading() -> ShadingMode { ShadingMode::SolidWireframe }
-fn default_w() -> usize { 768 }
-fn default_h() -> usize { 768 }
-fn default_true() -> bool { true }
+fn default_view() -> CameraView {
+    CameraView::Quad
+}
+fn default_shading() -> ShadingMode {
+    ShadingMode::SolidWireframe
+}
+fn default_w() -> usize {
+    768
+}
+fn default_h() -> usize {
+    768
+}
+fn default_true() -> bool {
+    true
+}
 
 impl Default for RenderOptions {
     fn default() -> Self {
@@ -68,6 +81,7 @@ impl Default for RenderOptions {
             height: 768,
             eye: None,
             target: None,
+            camera_object: None,
             show_grid: true,
             show_axes: true,
             show_selection: true,
@@ -177,6 +191,7 @@ pub fn render_scene_png(scene: &Scene, opts: &RenderOptions) -> Vec<u8> {
             sub_opts.width = hw;
             sub_opts.height = hh;
             sub_opts.eye = None;
+            sub_opts.camera_object = None;
             let mut sub = render_single_view(scene, &sub_opts);
             draw_text(&mut sub, 8, 8, label, [225, 228, 234, 255]);
             quad.blit_sub(ox, oy, &sub);
@@ -206,7 +221,9 @@ pub fn render_scene_png(scene: &Scene, opts: &RenderOptions) -> Vec<u8> {
             CameraView::Iso => "ISO",
             CameraView::Quad => "QUAD",
         };
-        if opts.view != CameraView::Camera { draw_text(&mut single, 10, 10, label, [225, 228, 234, 255]); }
+        if opts.view != CameraView::Camera && opts.camera_object.is_none() {
+            draw_text(&mut single, 10, 10, label, [225, 228, 234, 255]);
+        }
         single
     };
 
@@ -235,30 +252,82 @@ fn scene_world_aabb(scene: &Scene) -> Aabb {
 
 fn viewport_camera(scene: &Scene, opts: &RenderOptions) -> (Mat4, Vec3, f32) {
     let aabb = scene_world_aabb(scene);
-    let center = opts.target.map(Vec3::from_array).unwrap_or_else(|| aabb.center());
+    let center = opts
+        .target
+        .map(Vec3::from_array)
+        .unwrap_or_else(|| aabb.center());
     let radius = (aabb.diagonal() * 0.5).max(0.75);
     let aspect = opts.width as f32 / opts.height as f32;
 
-    if opts.view == CameraView::Camera {
-        if let Some(c) = &scene.data.render.camera {
-            let eye = Vec3::from_array(c.eye);
-            let aim = Vec3::from_array(c.target);
-            let direction = (aim-eye).normalized();
-            let up = if direction.z.abs()>0.999 {Vec3::Y} else {Vec3::Z};
-            let far = (eye-aabb.center()).length()+radius*3.;
-            let projection = match c.ortho_height {
-                Some(h) => Mat4::orthographic_rh(h*aspect*0.5,h*0.5,0.001,far),
-                None => Mat4::perspective_rh(c.fov_deg.to_radians(),aspect,0.01,far)
-            };
-            return (projection*Mat4::look_at_rh(eye,aim,up),direction,radius);
+    if opts.view == CameraView::Camera || opts.camera_object.is_some() {
+        let cam_name = opts
+            .camera_object
+            .as_deref()
+            .or(scene.data.active_camera.as_deref());
+        if let Some(name) = cam_name {
+            if let Some(obj) = scene.find_object(name) {
+                if let ObjectData::Camera {
+                    fov_deg,
+                    ortho_height,
+                    near,
+                    far,
+                    target,
+                } = &obj.data
+                {
+                    let wm = scene.object_world_matrix(&obj.name);
+                    let eye = wm.transform_point(Vec3::ZERO);
+                    let (aim, direction, up) = if let Some(t) = target {
+                        let aim = Vec3::from_array(*t);
+                        let dir = (aim - eye).normalized_or(Vec3::new(0.0, 1.0, 0.0));
+                        let up = if dir.z.abs() > 0.999 { Vec3::Y } else { Vec3::Z };
+                        (aim, dir, up)
+                    } else {
+                        let dir = (wm.transform_point(Vec3::new(0.0, 0.0, -1.0)) - eye)
+                            .normalized_or(Vec3::new(0.0, 1.0, 0.0));
+                        let up = (wm.transform_point(Vec3::Y) - eye).normalized_or(Vec3::Z);
+                        (eye + dir, dir, up)
+                    };
+                    let near_c = near.max(0.001);
+                    let far_c = far
+                        .max((eye - aabb.center()).length() + radius * 3.0)
+                        .max(near_c + 1.0);
+                    let projection = match ortho_height {
+                        Some(h) => Mat4::orthographic_rh(h * aspect * 0.5, h * 0.5, near_c, far_c),
+                        None => Mat4::perspective_rh(fov_deg.to_radians(), aspect, near_c, far_c),
+                    };
+                    return (projection * Mat4::look_at_rh(eye, aim, up), direction, radius);
+                }
+            }
+        }
+
+        if opts.view == CameraView::Camera {
+            if let Some(c) = &scene.data.render.camera {
+                let eye = Vec3::from_array(c.eye);
+                let aim = Vec3::from_array(c.target);
+                let direction = (aim - eye).normalized();
+                let up = if direction.z.abs() > 0.999 {
+                    Vec3::Y
+                } else {
+                    Vec3::Z
+                };
+                let far = (eye - aabb.center()).length() + radius * 3.;
+                let projection = match c.ortho_height {
+                    Some(h) => Mat4::orthographic_rh(h * aspect * 0.5, h * 0.5, 0.001, far),
+                    None => Mat4::perspective_rh(c.fov_deg.to_radians(), aspect, 0.01, far),
+                };
+                return (projection * Mat4::look_at_rh(eye, aim, up), direction, radius);
+            }
         }
     }
+
     let (eye, up, is_ortho) = match opts.view {
         CameraView::Camera | CameraView::Perspective | CameraView::Quad => {
             let e = opts
                 .eye
                 .map(Vec3::from_array)
-                .unwrap_or_else(|| center + Vec3::new(1.85, -2.15, 1.35).normalized() * (radius * 2.9));
+                .unwrap_or_else(|| {
+                    center + Vec3::new(1.85, -2.15, 1.35).normalized() * (radius * 2.9)
+                });
             (e, Vec3::Z, false)
         }
         CameraView::Iso => {
@@ -270,7 +339,11 @@ fn viewport_camera(scene: &Scene, opts: &RenderOptions) -> (Mat4, Vec3, f32) {
         CameraView::Right => (center + Vec3::new(radius * 3.0, 0.0, 0.0), Vec3::Z, true),
         CameraView::Left => (center + Vec3::new(-radius * 3.0, 0.0, 0.0), Vec3::Z, true),
         CameraView::Top => (center + Vec3::new(0.0, 0.0, radius * 3.0), Vec3::Y, true),
-        CameraView::Bottom => (center + Vec3::new(0.0, 0.0, -radius * 3.0), Vec3::new(0.0, -1.0, 0.0), true),
+        CameraView::Bottom => (
+            center + Vec3::new(0.0, 0.0, -radius * 3.0),
+            Vec3::new(0.0, -1.0, 0.0),
+            true,
+        ),
     };
 
     let view_mat = Mat4::look_at_rh(eye, center, up);
@@ -308,9 +381,7 @@ pub fn pick_viewport_surface(
     opts.width = opts.width.clamp(128, 2048);
     opts.height = opts.height.clamp(128, 2048);
     for &[x, y] in pixels {
-        if !(0.0..opts.width as f32).contains(&x)
-            || !(0.0..opts.height as f32).contains(&y)
-        {
+        if !(0.0..opts.width as f32).contains(&x) || !(0.0..opts.height as f32).contains(&y) {
             return Err(format!("Pixel [{x}, {y}] is outside the viewport"));
         }
     }
@@ -341,16 +412,32 @@ pub fn pick_viewport_surface(
         .collect())
 }
 
+struct TransparentTri<'a> {
+    depth: f32,
+    pts: [Vec3; 3],
+    norms: [Vec3; 3],
+    uvs: [Vec2; 3],
+    masks: [f32; 3],
+    curvs: [f32; 3],
+    mat: &'a Material,
+    sel: bool,
+}
+
 fn render_single_view(scene: &Scene, opts: &RenderOptions) -> Framebuffer {
     let w = opts.width;
     let h = opts.height;
     let mut fb = Framebuffer::new(w, h, [42, 44, 48, 255]);
     let (vp, cam_dir, radius) = viewport_camera(scene, opts);
     let studio = &scene.data.render;
-    studio.background_fill(&mut fb.color,w,h);
+    studio.background_fill_with_camera(&mut fb.color, w, h, vp.inverse());
     let mut lights = crate::studio::Light::collect(scene);
     if studio.shadows && !lights.is_empty() {
-        crate::studio::Light::build_shadows(&mut lights,scene,scene_world_aabb(scene).center(),radius);
+        crate::studio::Light::build_shadows(
+            &mut lights,
+            scene,
+            scene_world_aabb(scene).center(),
+            radius,
+        );
     }
 
     // 1. Ground Grid & Axes
@@ -365,21 +452,59 @@ fn render_single_view(scene: &Scene, opts: &RenderOptions) -> Framebuffer {
             } else {
                 [53, 55, 60, 255]
             };
-            draw_line_3d(&mut fb, &vp, Vec3::new(-extent as f32, f, 0.0), Vec3::new(extent as f32, f, 0.0), col, 0.0);
-            draw_line_3d(&mut fb, &vp, Vec3::new(f, -extent as f32, 0.0), Vec3::new(f, extent as f32, 0.0), col, 0.0);
+            draw_line_3d(
+                &mut fb,
+                &vp,
+                Vec3::new(-extent as f32, f, 0.0),
+                Vec3::new(extent as f32, f, 0.0),
+                col,
+                0.0,
+            );
+            draw_line_3d(
+                &mut fb,
+                &vp,
+                Vec3::new(f, -extent as f32, 0.0),
+                Vec3::new(f, extent as f32, 0.0),
+                col,
+                0.0,
+            );
         }
     }
     if opts.show_axes {
         let ax_len = (radius * 1.8).max(1.5);
-        draw_line_3d(&mut fb, &vp, Vec3::ZERO, Vec3::new(ax_len, 0.0, 0.0), [215, 68, 68, 255], -0.0001);
-        draw_line_3d(&mut fb, &vp, Vec3::ZERO, Vec3::new(0.0, ax_len, 0.0), [82, 195, 82, 255], -0.0001);
-        draw_line_3d(&mut fb, &vp, Vec3::ZERO, Vec3::new(0.0, 0.0, ax_len), [72, 130, 230, 255], -0.0001);
+        draw_line_3d(
+            &mut fb,
+            &vp,
+            Vec3::ZERO,
+            Vec3::new(ax_len, 0.0, 0.0),
+            [215, 68, 68, 255],
+            -0.0001,
+        );
+        draw_line_3d(
+            &mut fb,
+            &vp,
+            Vec3::ZERO,
+            Vec3::new(0.0, ax_len, 0.0),
+            [82, 195, 82, 255],
+            -0.0001,
+        );
+        draw_line_3d(
+            &mut fb,
+            &vp,
+            Vec3::ZERO,
+            Vec3::new(0.0, 0.0, ax_len),
+            [72, 130, 230, 255],
+            -0.0001,
+        );
     }
 
-    // 2. Render each visible mesh object
+    // 2. Render each visible mesh object (pass 1: opaque, pass 2: sorted transparent/transmissive)
     let key_light = Vec3::new(0.6, -0.5, 0.85).normalized();
     let fill_light = Vec3::new(-0.7, 0.3, 0.4).normalized();
     let rim_light = Vec3::new(0.1, 0.8, 0.3).normalized();
+    let default_mat = Material::default();
+    let hdr_env = studio.hdr_environment.as_ref();
+    let mut transparent_tris: Vec<TransparentTri<'_>> = Vec::new();
 
     let mut cache = std::collections::HashMap::new();
     for obj in &scene.data.objects {
@@ -388,13 +513,19 @@ fn render_single_view(scene: &Scene, opts: &RenderOptions) -> Framebuffer {
         }
         let owned;
         let rm = match &obj.data {
-            crate::scene::ObjectData::Instance {source} if obj.modifiers.is_empty() => {
-                let entry = cache.entry(source).or_insert_with(|| scene.evaluated_mesh(source).map(|m|m.to_render_mesh()));
-                let Some(mesh) = entry.as_ref() else { continue; };
+            ObjectData::Instance { source } if obj.modifiers.is_empty() => {
+                let entry = cache
+                    .entry(source)
+                    .or_insert_with(|| scene.evaluated_mesh(source).map(|m| m.to_render_mesh()));
+                let Some(mesh) = entry.as_ref() else {
+                    continue;
+                };
                 mesh
             }
             _ => {
-                let Some(eval_bm) = scene.evaluated_mesh(&obj.name) else { continue; };
+                let Some(eval_bm) = scene.evaluated_mesh(&obj.name) else {
+                    continue;
+                };
                 owned = eval_bm.to_render_mesh();
                 &owned
             }
@@ -404,7 +535,6 @@ fn render_single_view(scene: &Scene, opts: &RenderOptions) -> Framebuffer {
             && scene.data.active_object.as_deref() == Some(obj.name.as_str());
         let is_active_obj = scene.data.active_object.as_deref() == Some(obj.name.as_str());
 
-        let default_mat = Material::default();
         let mats: Vec<&Material> = obj
             .materials
             .iter()
@@ -434,8 +564,6 @@ fn render_single_view(scene: &Scene, opts: &RenderOptions) -> Framebuffer {
                 let c0 = rm.curvatures.get(i0).copied().unwrap_or(0.0);
                 let c1 = rm.curvatures.get(i1).copied().unwrap_or(0.0);
                 let c2 = rm.curvatures.get(i2).copied().unwrap_or(0.0);
-                let face_n = ((p1 - p0).cross(p2 - p0)).normalized_or(n0);
-                let _ = face_n;
 
                 let mat_idx = rm.material_indices.get(t).copied().unwrap_or(0);
                 let mat = mats.get(mat_idx).copied().unwrap_or(&default_mat);
@@ -443,24 +571,43 @@ fn render_single_view(scene: &Scene, opts: &RenderOptions) -> Framebuffer {
                     && is_edit_obj
                     && rm.face_selected.get(t).copied().unwrap_or(false);
 
-                rasterize_triangle(
-                    &mut fb,
-                    &vp,
-                    [p0, p1, p2],
-                    [n0, n1, n2],
-                    [uv0, uv1, uv2],
-                    [m0, m1, m2],
-                    [c0, c1, c2],
-                    mat,
-                    sel,
-                    opts.cavity,
-                    opts.rim_shading,
-                    key_light,
-                    fill_light,
-                    rim_light,
-                    cam_dir,
-                    &lights,studio.lighting,
-                );
+                if mat.is_transparent() {
+                    let centroid = (p0 + p1 + p2) * (1.0 / 3.0);
+                    let clip = vp * crate::math::Vec4::new(centroid.x, centroid.y, centroid.z, 1.0);
+                    let depth = if clip.w > 1e-4 { clip.z / clip.w } else { 1.0 };
+                    transparent_tris.push(TransparentTri {
+                        depth,
+                        pts: [p0, p1, p2],
+                        norms: [n0, n1, n2],
+                        uvs: [uv0, uv1, uv2],
+                        masks: [m0, m1, m2],
+                        curvs: [c0, c1, c2],
+                        mat,
+                        sel,
+                    });
+                } else {
+                    rasterize_triangle(
+                        &mut fb,
+                        &vp,
+                        [p0, p1, p2],
+                        [n0, n1, n2],
+                        [uv0, uv1, uv2],
+                        [m0, m1, m2],
+                        [c0, c1, c2],
+                        mat,
+                        sel,
+                        opts.cavity,
+                        opts.rim_shading,
+                        key_light,
+                        fill_light,
+                        rim_light,
+                        cam_dir,
+                        &lights,
+                        studio.lighting,
+                        hdr_env,
+                        false,
+                    );
+                }
             }
         }
 
@@ -501,7 +648,35 @@ fn render_single_view(scene: &Scene, opts: &RenderOptions) -> Framebuffer {
         }
     }
 
-    studio.finish(&mut fb.color,&fb.depth,w,h);
+    // Pass 2: Transparent / transmissive triangles sorted back-to-front
+    if !transparent_tris.is_empty() {
+        transparent_tris.sort_by(|a, b| b.depth.total_cmp(&a.depth));
+        for tri in transparent_tris {
+            rasterize_triangle(
+                &mut fb,
+                &vp,
+                tri.pts,
+                tri.norms,
+                tri.uvs,
+                tri.masks,
+                tri.curvs,
+                tri.mat,
+                tri.sel,
+                opts.cavity,
+                opts.rim_shading,
+                key_light,
+                fill_light,
+                rim_light,
+                cam_dir,
+                &lights,
+                studio.lighting,
+                hdr_env,
+                true,
+            );
+        }
+    }
+
+    studio.finish(&mut fb.color, &fb.depth, w, h);
     fb
 }
 
@@ -537,8 +712,12 @@ fn project_float(vp: &Mat4, p: Vec3, w: usize, h: usize) -> Option<(f32, f32, f3
 }
 
 fn draw_line_3d(fb: &mut Framebuffer, vp: &Mat4, a: Vec3, b: Vec3, col: [u8; 4], depth_bias: f32) {
-    let Some((x0, y0, z0)) = project_float(vp, a, fb.width, fb.height) else { return };
-    let Some((x1, y1, z1)) = project_float(vp, b, fb.width, fb.height) else { return };
+    let Some((x0, y0, z0)) = project_float(vp, a, fb.width, fb.height) else {
+        return;
+    };
+    let Some((x1, y1, z1)) = project_float(vp, b, fb.width, fb.height) else {
+        return;
+    };
     let dx = x1 - x0;
     let dy = y1 - y0;
     let steps = dx.abs().max(dy.abs()).ceil() as i32;
@@ -554,6 +733,11 @@ fn draw_line_3d(fb: &mut Framebuffer, vp: &Mat4, a: Vec3, b: Vec3, col: [u8; 4],
         let z = z0 + (z1 - z0) * t + depth_bias;
         fb.set_pixel(x, y, z, col);
     }
+}
+
+#[inline]
+fn mul3(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3::new(a.x * b.x, a.y * b.y, a.z * b.z)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -575,10 +759,18 @@ fn rasterize_triangle(
     cam_dir: Vec3,
     lights: &[crate::studio::Light],
     lighting: bool,
+    hdr_env: Option<&HdrEnvironment>,
+    transparent_pass: bool,
 ) {
-    let Some(s0) = project_float(vp, pts[0], fb.width, fb.height) else { return };
-    let Some(s1) = project_float(vp, pts[1], fb.width, fb.height) else { return };
-    let Some(s2) = project_float(vp, pts[2], fb.width, fb.height) else { return };
+    let Some(s0) = project_float(vp, pts[0], fb.width, fb.height) else {
+        return;
+    };
+    let Some(s1) = project_float(vp, pts[1], fb.width, fb.height) else {
+        return;
+    };
+    let Some(s2) = project_float(vp, pts[2], fb.width, fb.height) else {
+        return;
+    };
 
     let min_x = s0.0.min(s1.0).min(s2.0).floor().max(0.0) as i32;
     let max_x = s0.0.max(s1.0).max(s2.0).ceil().min((fb.width - 1) as f32) as i32;
@@ -594,7 +786,32 @@ fn rasterize_triangle(
         return;
     }
     let inv_area = 1.0 / area;
-    let inverse_w = pts.map(|p| 1.0 / (*vp * crate::math::Vec4::new(p.x,p.y,p.z,1.0)).w);
+    let inverse_w = pts.map(|p| 1.0 / (*vp * crate::math::Vec4::new(p.x, p.y, p.z, 1.0)).w);
+
+    // Per-triangle tangent/bitangent basis for normal & bump mapping
+    let has_normal_detail = mat.normal_map.is_some() || mat.bump_map.is_some();
+    let (tri_t, tri_b) = if has_normal_detail {
+        let e1 = pts[1] - pts[0];
+        let e2 = pts[2] - pts[0];
+        let duv1 = Vec2::new(uvs[1].x - uvs[0].x, uvs[1].y - uvs[0].y);
+        let duv2 = Vec2::new(uvs[2].x - uvs[0].x, uvs[2].y - uvs[0].y);
+        let det = duv1.x * duv2.y - duv2.x * duv1.y;
+        if det.abs() > 1e-6 {
+            let inv = 1.0 / det;
+            (
+                (e1 * duv2.y - e2 * duv1.y) * inv,
+                (e2 * duv1.x - e1 * duv2.x) * inv,
+            )
+        } else {
+            let face_n = e1.cross(e2).normalized_or(Vec3::Z);
+            let ref_axis = if face_n.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+            let t = ref_axis.cross(face_n).normalized_or(Vec3::X);
+            let b = face_n.cross(t).normalized_or(Vec3::Y);
+            (t, b)
+        }
+    } else {
+        (Vec3::X, Vec3::Y)
+    };
 
     for y in min_y..=max_y {
         let py = y as f32 + 0.5;
@@ -617,16 +834,20 @@ fn rasterize_triangle(
             }
 
             // Perspective-correct interpolation of world positions, normals and UVs.
-            let weights = [w0*inverse_w[0],w1*inverse_w[1],w2*inverse_w[2]];
+            let weights = [w0 * inverse_w[0], w1 * inverse_w[1], w2 * inverse_w[2]];
             let sum = weights.iter().sum::<f32>();
-            let [w0,w1,w2] = weights.map(|v| v/sum);
-            let mut base_rgb = if mat.texture.is_some() {
-                let u = uvs[0].x * w0 + uvs[1].x * w1 + uvs[2].x * w2;
-                let v = uvs[0].y * w0 + uvs[1].y * w1 + uvs[2].y * w2;
-                mat.sample_color(u, v)
-            } else {
-                [mat.base_color[0], mat.base_color[1], mat.base_color[2]]
-            };
+            let [w0, w1, w2] = weights.map(|v| v / sum);
+            let u = uvs[0].x * w0 + uvs[1].x * w1 + uvs[2].x * w2;
+            let v = uvs[0].y * w0 + uvs[1].y * w1 + uvs[2].y * w2;
+            let rgba = mat.sample_rgba(u, v);
+            let alpha = rgba[3].clamp(0.0, 1.0);
+            if let AlphaMode::Mask { cutoff } = mat.alpha_mode {
+                if alpha < cutoff {
+                    continue;
+                }
+            }
+            let mut base_rgb = [rgba[0], rgba[1], rgba[2]];
+
             let mask = (masks[0] * w0 + masks[1] * w1 + masks[2] * w2).clamp(0.0, 1.0);
             if mask > 0.005 {
                 let mt = mask * 0.65;
@@ -648,6 +869,17 @@ fn rasterize_triangle(
             if n.dot(-cam_dir) < 0.0 {
                 n = -n;
             }
+            if has_normal_detail {
+                if let Some(tn) = mat.sample_normal_tangent(u, v) {
+                    let t = (tri_t - n * n.dot(tri_t)).normalized_or(Vec3::X);
+                    let mut b = n.cross(t).normalized_or(Vec3::Y);
+                    if b.dot(tri_b) < 0.0 {
+                        b = -b;
+                    }
+                    n = (t * tn.x + b * tn.y + n * tn.z).normalized_or(n);
+                }
+            }
+
             let hemi = 0.22 + 0.14 * (n.z * 0.5 + 0.5);
             let kd = n.dot(key_l).max(0.0) * 0.72;
             let fd = n.dot(fill_l).max(0.0) * 0.28;
@@ -670,25 +902,101 @@ fn rasterize_triangle(
                 (0.0, 0.0, 0.0)
             };
 
-            let base=Vec3::from_array(base_rgb);
-            let mut rgb=base*light+Vec3::new(rim_r+spec,rim_g+spec,rim_b+spec);
-            if lighting {
-                let position=pts[0]*w0+pts[1]*w1+pts[2]*w2;
-                rgb=base*(0.28+0.1*n.z);
-                for source in lights {
-                    rgb+=source.shade(position,n,-cam_dir,base,mat.metallic,mat.roughness);
-                }
-                if lights.is_empty(){rgb+=base*(light*0.67);}
-            }
-            rgb+=Vec3::from_array(mat.emissive);
-            let [r,g,b]=rgb.to_array().map(|v|(v*255.) as u8);
+            let base = Vec3::from_array(base_rgb);
+            let view = -cam_dir;
+            let sss_color = Vec3::from_array(mat.subsurface_color);
 
-            fb.depth[idx] = z;
+            let mut rgb = if lighting || hdr_env.is_some() {
+                let position = pts[0] * w0 + pts[1] * w1 + pts[2] * w2;
+                let mut acc = if let Some(env) = hdr_env {
+                    let irr = env.sample(n);
+                    let refl_dir = (cam_dir - n * (2.0 * cam_dir.dot(n))).normalized_or(n);
+                    let env_spec = env.sample(refl_dir);
+                    let ndotv = n.dot(view).clamp(0.0, 1.0);
+                    let f0 = Vec3::new(0.04, 0.04, 0.04) * (1.0 - mat.metallic) + base * mat.metallic;
+                    let fresnel = f0 + (Vec3::new(1.0, 1.0, 1.0) - f0) * (1.0 - ndotv).powf(5.0);
+                    let kd_ibl = (1.0 - mat.metallic) * (1.0 - mat.transmission).max(0.0);
+                    let spec_att = (1.0 - mat.roughness * 0.75).clamp(0.1, 1.0);
+                    mul3(base, irr) * (0.45 * kd_ibl) + mul3(env_spec, fresnel) * spec_att
+                } else {
+                    base * (0.28 + 0.1 * n.z)
+                };
+                if lighting {
+                    for source in lights {
+                        acc += source.shade_material(
+                            position,
+                            n,
+                            view,
+                            base,
+                            mat.metallic,
+                            mat.roughness,
+                            mat.subsurface,
+                            sss_color,
+                        );
+                    }
+                    if lights.is_empty() && hdr_env.is_none() {
+                        acc += base * (light * 0.67);
+                    }
+                }
+                acc
+            } else {
+                let mut acc = base * light + Vec3::new(rim_r + spec, rim_g + spec, rim_b + spec);
+                if mat.subsurface > 0.001 {
+                    let wrap = ((n.dot(key_l) + 0.5) / 1.5).clamp(0.0, 1.0);
+                    acc += mul3(base, sss_color) * (wrap * mat.subsurface * 0.45);
+                }
+                acc
+            };
+
+            rgb += Vec3::from_array(mat.emissive);
+            if let Some(env) = hdr_env {
+                rgb = aces_tonemap(rgb, env.exposure);
+            } else {
+                rgb = Vec3::new(
+                    rgb.x.clamp(0.0, 1.0),
+                    rgb.y.clamp(0.0, 1.0),
+                    rgb.z.clamp(0.0, 1.0),
+                );
+            }
+
             let c = idx * 4;
-            fb.color[c] = r;
-            fb.color[c + 1] = g;
-            fb.color[c + 2] = b;
-            fb.color[c + 3] = 255;
+            if transparent_pass {
+                let bg = Vec3::new(
+                    fb.color[c] as f32 / 255.0,
+                    fb.color[c + 1] as f32 / 255.0,
+                    fb.color[c + 2] as f32 / 255.0,
+                );
+                if mat.transmission > 0.001 {
+                    let r0 = ((1.0 - mat.ior) / (1.0 + mat.ior)).powi(2);
+                    let ndotv = n.dot(view).clamp(0.0, 1.0);
+                    let fresnel = (r0 + (1.0 - r0) * (1.0 - ndotv).powf(5.0)).clamp(0.0, 1.0);
+                    let refracted = mul3(bg, Vec3::new(0.35, 0.35, 0.35) + base * 0.65);
+                    let trans_factor = mat.transmission.clamp(0.0, 1.0) * (1.0 - fresnel * 0.85);
+                    rgb = refracted * trans_factor + rgb * (1.0 - trans_factor * 0.75);
+                }
+                let eff_alpha = if matches!(mat.alpha_mode, AlphaMode::Blend) {
+                    alpha
+                } else if mat.transmission > 0.001 {
+                    1.0
+                } else {
+                    alpha
+                };
+                let out_rgb = bg * (1.0 - eff_alpha) + rgb * eff_alpha;
+                let [r, g, b] = out_rgb
+                    .to_array()
+                    .map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8);
+                fb.color[c] = r;
+                fb.color[c + 1] = g;
+                fb.color[c + 2] = b;
+                fb.color[c + 3] = 255;
+            } else {
+                let [r, g, b] = rgb.to_array().map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8);
+                fb.depth[idx] = z;
+                fb.color[c] = r;
+                fb.color[c + 1] = g;
+                fb.color[c + 2] = b;
+                fb.color[c + 3] = 255;
+            }
         }
     }
 }

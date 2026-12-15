@@ -1,6 +1,7 @@
 use crate::bmesh::{BMesh, VertId};
-use crate::math::{Vec2, Vec3};
-use crate::scene::{ObjectData, Scene, SceneObject};
+use crate::material::AlphaMode;
+use crate::math::{Mat4, Vec2, Vec3};
+use crate::scene::{LightKind, ObjectData, Scene, SceneObject};
 use serde_json::json;
 use std::collections::HashMap;
 
@@ -10,6 +11,38 @@ fn zup_to_yup(p: [f32; 3]) -> [f32; 3] {
     [p[0], p[2], -p[1]]
 }
 
+fn push_png_texture(
+    png_bytes: &[u8],
+    bin: &mut Vec<u8>,
+    buffer_views: &mut Vec<serde_json::Value>,
+    gltf_images: &mut Vec<serde_json::Value>,
+    gltf_textures: &mut Vec<serde_json::Value>,
+) -> usize {
+    let img_offset = bin.len();
+    bin.extend_from_slice(png_bytes);
+    let img_len = png_bytes.len();
+    while bin.len() % 4 != 0 {
+        bin.push(0);
+    }
+    let bv_idx = buffer_views.len();
+    buffer_views.push(json!({
+        "buffer": 0,
+        "byteOffset": img_offset,
+        "byteLength": img_len
+    }));
+    let img_idx = gltf_images.len();
+    gltf_images.push(json!({
+        "bufferView": bv_idx,
+        "mimeType": "image/png"
+    }));
+    let tex_idx = gltf_textures.len();
+    gltf_textures.push(json!({
+        "sampler": 0,
+        "source": img_idx
+    }));
+    tex_idx
+}
+
 pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, String> {
     let mut bin: Vec<u8> = Vec::new();
     let mut buffer_views = Vec::new();
@@ -17,6 +50,9 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, String> {
     let mut meshes = Vec::new();
     let mut nodes = Vec::new();
     let mut scene_nodes = Vec::new();
+    let mut gltf_cameras = Vec::new();
+    let mut gltf_lights = Vec::new();
+    let mut extensions_used: Vec<String> = Vec::new();
 
     // Collect materials into indexed list
     let mut mat_names: Vec<String> = scene.data.materials.keys().cloned().collect();
@@ -41,28 +77,13 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, String> {
             "roughnessFactor": m.roughness
         });
         if let Some(png_bytes) = m.bake_texture_png(256) {
-            let img_offset = bin.len();
-            bin.extend_from_slice(&png_bytes);
-            let img_len = png_bytes.len();
-            while !bin.len().is_multiple_of(4) {
-                bin.push(0);
-            }
-            let bv_idx = buffer_views.len();
-            buffer_views.push(json!({
-                "buffer": 0,
-                "byteOffset": img_offset,
-                "byteLength": img_len
-            }));
-            let img_idx = gltf_images.len();
-            gltf_images.push(json!({
-                "bufferView": bv_idx,
-                "mimeType": "image/png"
-            }));
-            let tex_idx = gltf_textures.len();
-            gltf_textures.push(json!({
-                "sampler": 0,
-                "source": img_idx
-            }));
+            let tex_idx = push_png_texture(
+                &png_bytes,
+                &mut bin,
+                &mut buffer_views,
+                &mut gltf_images,
+                &mut gltf_textures,
+            );
             pbr["baseColorTexture"] = json!({ "index": tex_idx });
             // When baseColorTexture is present, baseColorFactor multiplies it; set factor to [1,1,1,alpha]
             pbr["baseColorFactor"] = json!([1.0, 1.0, 1.0, m.base_color[3]]);
@@ -70,23 +91,192 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, String> {
         let mut mat_obj = json!({
             "name": m.name,
             "pbrMetallicRoughness": pbr,
-            "doubleSided": false
+            "doubleSided": m.is_transparent()
         });
+        if let Some(normal_png) = m.bake_normal_png(256) {
+            let tex_idx = push_png_texture(
+                &normal_png,
+                &mut bin,
+                &mut buffer_views,
+                &mut gltf_images,
+                &mut gltf_textures,
+            );
+            let scale = if m.normal_map.is_some() {
+                m.normal_strength
+            } else {
+                1.0
+            };
+            mat_obj["normalTexture"] = json!({
+                "index": tex_idx,
+                "scale": scale
+            });
+        }
+        match m.alpha_mode {
+            AlphaMode::Opaque => {
+                if m.base_color[3] < 0.999 {
+                    mat_obj["alphaMode"] = json!("BLEND");
+                }
+            }
+            AlphaMode::Blend => {
+                mat_obj["alphaMode"] = json!("BLEND");
+            }
+            AlphaMode::Mask { cutoff } => {
+                mat_obj["alphaMode"] = json!("MASK");
+                mat_obj["alphaCutoff"] = json!(cutoff);
+            }
+        }
         if m.emissive[0] > 0.0 || m.emissive[1] > 0.0 || m.emissive[2] > 0.0 {
             mat_obj["emissiveFactor"] = json!(m.emissive);
+        }
+
+        let mut mat_exts = serde_json::Map::new();
+        if m.transmission > 0.0 {
+            mat_exts.insert(
+                "KHR_materials_transmission".to_string(),
+                json!({ "transmissionFactor": m.transmission }),
+            );
+            if !extensions_used.iter().any(|s| s == "KHR_materials_transmission") {
+                extensions_used.push("KHR_materials_transmission".to_string());
+            }
+        }
+        if m.transmission > 0.0 || (m.ior - 1.5).abs() > 1e-4 {
+            mat_exts.insert("KHR_materials_ior".to_string(), json!({ "ior": m.ior }));
+            if !extensions_used.iter().any(|s| s == "KHR_materials_ior") {
+                extensions_used.push("KHR_materials_ior".to_string());
+            }
+        }
+        if !mat_exts.is_empty() {
+            mat_obj["extensions"] = serde_json::Value::Object(mat_exts);
+        }
+        if m.subsurface > 0.0 {
+            mat_obj["extras"] = json!({
+                "meteor_subsurface": {
+                    "subsurface": m.subsurface,
+                    "color": m.subsurface_color
+                }
+            });
         }
         gltf_materials.push(mat_obj);
     }
 
     // Keep shared geometry in local space and convert node transforms to Y-up.
     let mut shared = HashMap::new();
-    let basis = crate::math::Mat4::rotation_x(-std::f32::consts::FRAC_PI_2);
+    let basis = Mat4::rotation_x(-std::f32::consts::FRAC_PI_2);
     for obj in &scene.data.objects {
         if !obj.visible {
             continue;
         }
+
+        match &obj.data {
+            ObjectData::Camera {
+                fov_deg,
+                ortho_height,
+                near,
+                far,
+                target,
+            } => {
+                let cam_idx = gltf_cameras.len();
+                let znear = near.max(0.001);
+                let zfar = far.max(znear + 1.0);
+                if let Some(h) = ortho_height {
+                    gltf_cameras.push(json!({
+                        "name": obj.name,
+                        "type": "orthographic",
+                        "orthographic": {
+                            "xmag": h * 0.5,
+                            "ymag": h * 0.5,
+                            "znear": znear,
+                            "zfar": zfar
+                        }
+                    }));
+                } else {
+                    gltf_cameras.push(json!({
+                        "name": obj.name,
+                        "type": "perspective",
+                        "perspective": {
+                            "yfov": fov_deg.to_radians(),
+                            "znear": znear,
+                            "zfar": zfar
+                        }
+                    }));
+                }
+                let world_zup = if let Some(t) = target {
+                    let wm = scene.object_world_matrix(&obj.name);
+                    let eye = wm.transform_point(Vec3::ZERO);
+                    let aim = Vec3::from_array(*t);
+                    let dir = (aim - eye).normalized_or(Vec3::new(0.0, 1.0, 0.0));
+                    let up = if dir.z.abs() > 0.999 { Vec3::Y } else { Vec3::Z };
+                    Mat4::look_at_rh(eye, aim, up).inverse().unwrap_or(wm)
+                } else {
+                    scene.object_world_matrix(&obj.name)
+                };
+                let transform = basis * world_zup;
+                let matrix: Vec<f32> = transform.cols.into_iter().flatten().collect();
+                let node_idx = nodes.len();
+                nodes.push(json!({
+                    "name": obj.name,
+                    "camera": cam_idx,
+                    "matrix": matrix
+                }));
+                scene_nodes.push(node_idx);
+                continue;
+            }
+            ObjectData::Light {
+                light_kind,
+                color,
+                energy,
+                size,
+                size_y,
+            } => {
+                if !extensions_used.iter().any(|s| s == "KHR_lights_punctual") {
+                    extensions_used.push("KHR_lights_punctual".to_string());
+                }
+                let light_idx = gltf_lights.len();
+                let mut light_json = match light_kind {
+                    LightKind::Sun => json!({
+                        "name": obj.name,
+                        "type": "directional",
+                        "color": color,
+                        "intensity": energy
+                    }),
+                    LightKind::Point => json!({
+                        "name": obj.name,
+                        "type": "point",
+                        "color": color,
+                        "intensity": energy
+                    }),
+                    LightKind::Area => json!({
+                        "name": obj.name,
+                        "type": "point",
+                        "color": color,
+                        "intensity": energy,
+                        "extras": {
+                            "meteor_light_kind": "area",
+                            "size": size,
+                            "size_y": size_y.unwrap_or(*size)
+                        }
+                    }),
+                };
+                let _ = &mut light_json;
+                gltf_lights.push(light_json);
+                let transform = basis * scene.object_world_matrix(&obj.name);
+                let matrix: Vec<f32> = transform.cols.into_iter().flatten().collect();
+                let node_idx = nodes.len();
+                nodes.push(json!({
+                    "name": obj.name,
+                    "matrix": matrix,
+                    "extensions": {
+                        "KHR_lights_punctual": { "light": light_idx }
+                    }
+                }));
+                scene_nodes.push(node_idx);
+                continue;
+            }
+            _ => {}
+        }
+
         let source = match &obj.data {
-            ObjectData::Instance {source} if obj.modifiers.is_empty() => source,
+            ObjectData::Instance { source } if obj.modifiers.is_empty() => source,
             _ => &obj.name,
         };
         let key = (source, &obj.materials);
@@ -94,7 +284,7 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, String> {
         let matrix: Vec<f32> = transform.cols.into_iter().flatten().collect();
         if let Some(&mesh) = shared.get(&key) {
             scene_nodes.push(nodes.len());
-            nodes.push(json!({"name": obj.name, "mesh":mesh, "matrix":matrix}));
+            nodes.push(json!({"name": obj.name, "mesh": mesh, "matrix": matrix}));
             continue;
         }
         let Some(eval_bm) = scene.evaluated_mesh(&obj.name) else {
@@ -104,7 +294,7 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, String> {
         if rm.indices.is_empty() {
             continue;
         }
-        let world_mat = crate::math::Mat4::IDENTITY;
+        let world_mat = Mat4::IDENTITY;
 
         // Group triangles by material_index
         let mut by_mat: HashMap<usize, Vec<u32>> = HashMap::new();
@@ -237,7 +427,7 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, String> {
         }
 
         let mesh_idx = meshes.len();
-        shared.insert(key,mesh_idx);
+        shared.insert(key, mesh_idx);
         meshes.push(json!({
             "name": obj.name,
             "primitives": primitives
@@ -251,7 +441,7 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, String> {
         scene_nodes.push(node_idx);
     }
 
-    while !bin.len().is_multiple_of(4) {
+    while bin.len() % 4 != 0 {
         bin.push(0);
     }
 
@@ -273,6 +463,21 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, String> {
         gltf_json["images"] = json!(gltf_images);
         gltf_json["textures"] = json!(gltf_textures);
         gltf_json["samplers"] = json!(gltf_samplers);
+    }
+    if !gltf_cameras.is_empty() {
+        gltf_json["cameras"] = json!(gltf_cameras);
+    }
+    if !gltf_lights.is_empty() {
+        gltf_json["extensions"] = json!({
+            "KHR_lights_punctual": {
+                "lights": gltf_lights
+            }
+        });
+    }
+    if !extensions_used.is_empty() {
+        extensions_used.sort();
+        extensions_used.dedup();
+        gltf_json["extensionsUsed"] = json!(extensions_used);
     }
 
     let mut json_bytes = serde_json::to_vec(&gltf_json).map_err(|e| e.to_string())?;

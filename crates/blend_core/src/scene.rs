@@ -40,12 +40,34 @@ pub enum ObjectData {
         light_kind: LightKind,
         color: [f32; 3],
         energy: f32,
+        #[serde(default = "default_light_size")]
+        size: f32,
+        #[serde(default)]
+        size_y: Option<f32>,
     },
     Instance { source: String },
     Camera {
         fov_deg: f32,
+        #[serde(default)]
+        ortho_height: Option<f32>,
+        #[serde(default = "default_cam_near")]
+        near: f32,
+        #[serde(default = "default_cam_far")]
+        far: f32,
+        #[serde(default)]
+        target: Option<[f32; 3]>,
     },
     Empty,
+}
+
+fn default_light_size() -> f32 {
+    1.0
+}
+fn default_cam_near() -> f32 {
+    0.05
+}
+fn default_cam_far() -> f32 {
+    200.0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,6 +105,8 @@ pub struct SceneData {
     pub materials: HashMap<String, Material>,
     pub mode: InteractionMode,
     pub active_object: Option<String>,
+    #[serde(default)]
+    pub active_camera: Option<String>,
     pub selected_objects: Vec<String>,
     pub cursor_location: [f32; 3],
 }
@@ -99,6 +123,7 @@ impl Default for SceneData {
             materials,
             mode: InteractionMode::Object,
             active_object: None,
+            active_camera: None,
             selected_objects: Vec::new(),
             cursor_location: [0.0, 0.0, 0.0],
         }
@@ -124,6 +149,8 @@ pub struct ObjectSummary {
 pub struct SceneSummary {
     pub mode: InteractionMode,
     pub active_object: Option<String>,
+    #[serde(default)]
+    pub active_camera: Option<String>,
     pub selected_objects: Vec<String>,
     pub cursor_location: [f32; 3],
     pub object_count: usize,
@@ -150,15 +177,41 @@ pub struct ViewportObjectPayload {
     pub location: [f32; 3],
     pub rotation_deg: [f32; 3],
     pub scale: [f32; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light: Option<ViewportLightPayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<ViewportCameraPayload>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ViewportLightPayload {
+    pub light_kind: LightKind,
+    pub color: [f32; 3],
+    pub energy: f32,
+    pub size: f32,
+    pub size_y: Option<f32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ViewportCameraPayload {
+    pub fov_deg: f32,
+    pub ortho_height: Option<f32>,
+    pub near: f32,
+    pub far: f32,
+    pub target: Option<[f32; 3]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ViewportScenePayload {
     pub mode: InteractionMode,
     pub active_object: Option<String>,
+    #[serde(default)]
+    pub active_camera: Option<String>,
     pub cursor_location: [f32; 3],
     pub objects: Vec<ViewportObjectPayload>,
     pub materials: HashMap<String, Material>,
+    #[serde(default)]
+    pub render: crate::studio::Studio,
     pub undo_depth: usize,
     pub redo_depth: usize,
     pub history_labels: Vec<String>,
@@ -540,6 +593,21 @@ impl Scene {
         color: [f32; 3],
         energy: f32,
     ) -> String {
+        self.add_light_with_size(name, kind, location, rotation_deg, color, energy, 1.0, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_light_with_size(
+        &mut self,
+        name: Option<&str>,
+        kind: LightKind,
+        location: [f32; 3],
+        rotation_deg: [f32; 3],
+        color: [f32; 3],
+        energy: f32,
+        size: f32,
+        size_y: Option<f32>,
+    ) -> String {
         let obj_name = self.unique_name(name.unwrap_or("Light"));
         self.push_undo(format!("add_light:{}", obj_name));
         self.data.objects.push(SceneObject {
@@ -548,6 +616,8 @@ impl Scene {
                 light_kind: kind,
                 color,
                 energy,
+                size: size.max(0.01),
+                size_y: size_y.map(|s| s.max(0.01)),
             },
             parent: None,
             location,
@@ -558,6 +628,76 @@ impl Scene {
             materials: Vec::new(),
         });
         obj_name
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_camera(
+        &mut self,
+        name: Option<&str>,
+        location: [f32; 3],
+        rotation_deg: [f32; 3],
+        target: Option<[f32; 3]>,
+        fov_deg: f32,
+        ortho_height: Option<f32>,
+        near: f32,
+        far: f32,
+        make_active: bool,
+    ) -> Result<String, String> {
+        if !(1.0..179.0).contains(&fov_deg) {
+            return Err("Camera fov_deg must be in (1, 179)".into());
+        }
+        if let Some(h) = ortho_height {
+            if !h.is_finite() || h <= 0.0 {
+                return Err("Camera ortho_height must be > 0".into());
+            }
+        }
+        if !near.is_finite() || !far.is_finite() || near <= 0.0 || far <= near {
+            return Err("Camera near/far clipping planes must satisfy 0 < near < far".into());
+        }
+        if let Some(t) = target {
+            let dist = Vec3::from_array(location).distance(Vec3::from_array(t));
+            if !dist.is_finite() || dist < 1e-5 {
+                return Err("Camera target must differ from camera location".into());
+            }
+        }
+        let obj_name = self.unique_name(name.unwrap_or("Camera"));
+        self.push_undo(format!("add_camera:{}", obj_name));
+        self.data.objects.push(SceneObject {
+            name: obj_name.clone(),
+            data: ObjectData::Camera {
+                fov_deg,
+                ortho_height,
+                near,
+                far,
+                target,
+            },
+            parent: None,
+            location,
+            rotation_deg,
+            scale: [1.0, 1.0, 1.0],
+            visible: true,
+            modifiers: Vec::new(),
+            materials: Vec::new(),
+        });
+        if make_active || self.data.active_camera.is_none() {
+            self.data.active_camera = Some(obj_name.clone());
+        }
+        Ok(obj_name)
+    }
+
+    pub fn set_active_camera(&mut self, name: Option<&str>) -> Result<Option<String>, String> {
+        if let Some(cam_name) = name {
+            match self.find_object(cam_name) {
+                None => return Err(format!("Camera '{}' not found", cam_name)),
+                Some(o) if !matches!(o.data, ObjectData::Camera { .. }) => {
+                    return Err(format!("Object '{}' is not a camera", cam_name));
+                }
+                _ => {}
+            }
+        }
+        self.push_undo("set_active_camera");
+        self.data.active_camera = name.map(|s| s.to_string());
+        Ok(self.data.active_camera.clone())
     }
 
     pub fn set_mode(&mut self, mode: InteractionMode, target: Option<&str>) -> Result<(), String> {
@@ -681,6 +821,9 @@ impl Scene {
             }
         }
         self.data.selected_objects.retain(|s| s != name);
+        if self.data.active_camera.as_deref() == Some(name) {
+            self.data.active_camera = None;
+        }
         if self.data.active_object.as_deref() == Some(name) {
             self.data.active_object = self.data.objects.first().map(|o| o.name.clone());
             if self.data.active_object.is_none() {
@@ -1022,6 +1165,7 @@ impl Scene {
         SceneSummary {
             mode: self.data.mode,
             active_object: self.data.active_object.clone(),
+            active_camera: self.data.active_camera.clone(),
             selected_objects: self.data.selected_objects.clone(),
             cursor_location: self.data.cursor_location,
             object_count: self.data.objects.len(),
@@ -1073,6 +1217,38 @@ impl Scene {
                     material
                 })
                 .collect();
+            let light = match &obj.data {
+                ObjectData::Light {
+                    light_kind,
+                    color,
+                    energy,
+                    size,
+                    size_y,
+                } => Some(ViewportLightPayload {
+                    light_kind: *light_kind,
+                    color: *color,
+                    energy: *energy,
+                    size: *size,
+                    size_y: *size_y,
+                }),
+                _ => None,
+            };
+            let camera = match &obj.data {
+                ObjectData::Camera {
+                    fov_deg,
+                    ortho_height,
+                    near,
+                    far,
+                    target,
+                } => Some(ViewportCameraPayload {
+                    fov_deg: *fov_deg,
+                    ortho_height: *ortho_height,
+                    near: *near,
+                    far: *far,
+                    target: *target,
+                }),
+                _ => None,
+            };
             objs.push(ViewportObjectPayload {
                 instance_source,
                 name: obj.name.clone(),
@@ -1087,14 +1263,46 @@ impl Scene {
                 location: obj.location,
                 rotation_deg: obj.rotation_deg,
                 scale: obj.scale,
+                light,
+                camera,
             });
+        }
+        let mut render_payload = self.data.render.clone();
+        if let Some(env) = &mut render_payload.hdr_environment {
+            // Downsample large HDR equirectangular maps for lightweight WebSocket preview while preserving colors
+            if let Some(img) = &env.equirectangular {
+                if img.width > 128 || img.height > 64 {
+                    let tw = 128u32;
+                    let th = 64u32;
+                    let mut rgb = Vec::with_capacity((tw * th * 3) as usize);
+                    for ty in 0..th {
+                        let v = (ty as f32 + 0.5) / th as f32;
+                        let sy = ((v * (img.height as f32 - 1.0)).round() as u32).min(img.height - 1);
+                        for tx in 0..tw {
+                            let u = (tx as f32 + 0.5) / tw as f32;
+                            let sx = ((u * (img.width as f32 - 1.0)).round() as u32).min(img.width - 1);
+                            let idx = ((sy * img.width + sx) * 3) as usize;
+                            rgb.push(img.rgb[idx]);
+                            rgb.push(img.rgb[idx + 1]);
+                            rgb.push(img.rgb[idx + 2]);
+                        }
+                    }
+                    env.equirectangular = Some(crate::studio::HdrImage {
+                        width: tw,
+                        height: th,
+                        rgb: rgb.into(),
+                    });
+                }
+            }
         }
         ViewportScenePayload {
             mode: self.data.mode,
             active_object: self.data.active_object.clone(),
+            active_camera: self.data.active_camera.clone(),
             cursor_location: self.data.cursor_location,
             objects: objs,
             materials: self.data.materials.clone(),
+            render: render_payload,
             undo_depth: self.undo_stack.len(),
             redo_depth: self.redo_stack.len(),
             history_labels: self.undo_stack.iter().map(|h| h.label.clone()).collect(),

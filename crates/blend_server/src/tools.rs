@@ -11,7 +11,7 @@ use blend_core::edit_ops::{
     vert_slide, DeleteTarget, MergeMode, PivotMode, ProportionalEdit,
 };
 use blend_core::export::{export_glb_bytes, export_obj_string, import_obj_into_scene};
-use blend_core::material::ProceduralTexture;
+use blend_core::material::{AlphaMode, ProceduralTexture};
 use blend_core::math::{Axis, Mat4, Vec3};
 use blend_core::modifiers::{
     encode_multires_displacements, evaluate_modifiers, evaluate_multires_sculpt_target,
@@ -207,10 +207,79 @@ fn dispatch_tool(scene: &mut Scene, name: &str, args: Value) -> Result<ToolOutpu
             let rotation_deg = parse_vec3_opt(&args, "rotation_deg", [45.0, 0.0, 35.0])?;
             let color = parse_vec3_opt(&args, "color", [1.0, 1.0, 1.0])?;
             let energy = args.get("energy").and_then(|v| v.as_f64()).unwrap_or(2.0) as f32;
-            let created = scene.add_light(obj_name, light_kind, location, rotation_deg, color, energy);
+            let size = args.get("size").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            let size_y = args.get("size_y").and_then(|v| v.as_f64()).map(|v| v as f32);
+            let created = scene.add_light_with_size(
+                obj_name,
+                light_kind,
+                location,
+                rotation_deg,
+                color,
+                energy,
+                size,
+                size_y,
+            );
             Ok(ToolOutput::ok(
                 format!("Added light '{}'", created),
-                json!({ "name": created }),
+                json!({ "name": created, "size": size, "size_y": size_y }),
+                true,
+            ))
+        }
+
+        "add_camera" => {
+            let obj_name = args.get("name").and_then(|v| v.as_str());
+            let location = parse_vec3_opt(&args, "location", [4.0, -4.0, 3.0])?;
+            let rotation_deg = parse_vec3_opt(&args, "rotation_deg", [0.0, 0.0, 0.0])?;
+            let target = if args.get("target").is_some_and(|v| !v.is_null()) {
+                Some(parse_vec3_opt(&args, "target", [0.0, 0.0, 0.0])?)
+            } else {
+                None
+            };
+            let fov_deg = args.get("fov_deg").and_then(|v| v.as_f64()).unwrap_or(45.0) as f32;
+            let ortho_height = args
+                .get("ortho_height")
+                .and_then(|v| v.as_f64())
+                .map(|v| v as f32);
+            let near = args.get("near").and_then(|v| v.as_f64()).unwrap_or(0.05) as f32;
+            let far = args.get("far").and_then(|v| v.as_f64()).unwrap_or(200.0) as f32;
+            let set_active = args
+                .get("set_active")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let created = scene.add_camera(
+                obj_name,
+                location,
+                rotation_deg,
+                target,
+                fov_deg,
+                ortho_height,
+                near,
+                far,
+                set_active,
+            )?;
+            Ok(ToolOutput::ok(
+                format!("Added camera '{}'", created),
+                json!({
+                    "name": created,
+                    "active_camera": scene.data.active_camera
+                }),
+                true,
+            ))
+        }
+
+        "set_active_camera" => {
+            let cam_opt = match args.get("camera") {
+                Some(v) if v.is_null() => None,
+                Some(v) => Some(v.as_str().ok_or("Expected string or null for 'camera'")?),
+                None => return Err("Missing 'camera' parameter".into()),
+            };
+            scene.set_active_camera(cam_opt)?;
+            Ok(ToolOutput::ok(
+                match &scene.data.active_camera {
+                    Some(c) => format!("Set active camera to '{}'", c),
+                    None => "Cleared active camera".into(),
+                },
+                json!({ "active_camera": scene.data.active_camera }),
                 true,
             ))
         }
@@ -1558,7 +1627,105 @@ fn dispatch_tool(scene: &mut Scene, name: &str, args: Value) -> Result<ToolOutpu
             if let Some(target) = args.get("assign_to_object").and_then(Value::as_str) {
                 if scene.find_object(target).is_none() { return Err(format!("Unknown material target '{target}'")); }
             }
+            let normal_map: Option<Option<ProceduralTexture>> = if let Some(nv) = args.get("normal_map") {
+                if nv.is_null() {
+                    Some(None)
+                } else {
+                    let pt: ProceduralTexture = serde_json::from_value(nv.clone())
+                        .map_err(|e| format!("Invalid normal_map: {}", e))?;
+                    Some(Some(pt))
+                }
+            } else {
+                None
+            };
+            let normal_strength = args
+                .get("normal_strength")
+                .and_then(|v| v.as_f64())
+                .map(|x| x as f32);
+            let bump_map: Option<Option<ProceduralTexture>> = if let Some(bv) = args.get("bump_map") {
+                if bv.is_null() {
+                    Some(None)
+                } else {
+                    let pt: ProceduralTexture = serde_json::from_value(bv.clone())
+                        .map_err(|e| format!("Invalid bump_map: {}", e))?;
+                    Some(Some(pt))
+                }
+            } else {
+                None
+            };
+            let bump_strength = args
+                .get("bump_strength")
+                .and_then(|v| v.as_f64())
+                .map(|x| x as f32);
+            let alpha_mode: Option<AlphaMode> = if let Some(av) = args.get("alpha_mode") {
+                if let Some(s) = av.as_str() {
+                    let cutoff = args
+                        .get("alpha_cutoff")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.5) as f32;
+                    match s.to_lowercase().as_str() {
+                        "opaque" => Some(AlphaMode::Opaque),
+                        "blend" => Some(AlphaMode::Blend),
+                        "mask" => Some(AlphaMode::Mask { cutoff: cutoff.clamp(0.0, 1.0) }),
+                        other => return Err(format!("Unknown alpha_mode '{}'", other)),
+                    }
+                } else {
+                    Some(
+                        serde_json::from_value::<AlphaMode>(av.clone())
+                            .map_err(|e| format!("Invalid alpha_mode: {}", e))?,
+                    )
+                }
+            } else {
+                None
+            };
+            let transmission = args
+                .get("transmission")
+                .and_then(|v| v.as_f64())
+                .map(|x| (x as f32).clamp(0.0, 1.0));
+            let ior = args
+                .get("ior")
+                .and_then(|v| v.as_f64())
+                .map(|x| (x as f32).clamp(1.0, 3.0));
+            let subsurface = args
+                .get("subsurface")
+                .and_then(|v| v.as_f64())
+                .map(|x| (x as f32).clamp(0.0, 1.0));
+            let subsurface_color = if let Some(sc) = args.get("subsurface_color") {
+                Some(serde_json::from_value::<[f32; 3]>(sc.clone()).map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
+
             scene.set_material_with_texture(mat_name, base_color, metallic, roughness, emissive, texture);
+            if let Some(m) = scene.data.materials.get_mut(mat_name) {
+                if let Some(nm) = normal_map {
+                    m.normal_map = nm;
+                }
+                if let Some(ns) = normal_strength {
+                    m.normal_strength = ns.max(0.0);
+                }
+                if let Some(bm) = bump_map {
+                    m.bump_map = bm;
+                }
+                if let Some(bs) = bump_strength {
+                    m.bump_strength = bs.max(0.0);
+                }
+                if let Some(am) = alpha_mode {
+                    m.alpha_mode = am;
+                }
+                if let Some(tr) = transmission {
+                    m.transmission = tr;
+                }
+                if let Some(iv) = ior {
+                    m.ior = iv;
+                }
+                if let Some(sss) = subsurface {
+                    m.subsurface = sss;
+                }
+                if let Some(sc) = subsurface_color {
+                    m.subsurface_color = sc;
+                }
+            }
 
             if let Some(obj_name) = args
                 .get("assign_to_object")
@@ -1653,8 +1820,20 @@ fn dispatch_tool(scene: &mut Scene, name: &str, args: Value) -> Result<ToolOutpu
             if pixels.is_empty() || pixels.len() > 256 {
                 return Err("Pass between 1 and 256 pixels".into());
             }
-            if options.view == blend_core::renderer::CameraView::Camera && scene.data.render.camera.is_none() {
-                return Err("Call set_camera before picking view=camera".into());
+            if let Some(ref cam_name) = options.camera_object {
+                let is_cam = scene
+                    .find_object(cam_name)
+                    .is_some_and(|o| matches!(o.data, ObjectData::Camera { .. }));
+                if !is_cam {
+                    return Err(format!("Camera object '{}' not found", cam_name));
+                }
+            }
+            if options.view == blend_core::renderer::CameraView::Camera
+                && options.camera_object.is_none()
+                && scene.data.active_camera.is_none()
+                && scene.data.render.camera.is_none()
+            {
+                return Err("Call set_camera or add_camera before picking view=camera".into());
             }
             let points = pick_viewport_surface(scene, &target, &options, &pixels)?;
             let hits = points.iter().flatten().count();
@@ -1667,8 +1846,20 @@ fn dispatch_tool(scene: &mut Scene, name: &str, args: Value) -> Result<ToolOutpu
 
         "render_viewport" => {
             let opts: RenderOptions = serde_json::from_value(args.clone()).map_err(|err|err.to_string())?;
-            if opts.view == blend_core::renderer::CameraView::Camera && scene.data.render.camera.is_none() {
-                return Err("Call set_camera before using view=camera".into());
+            if let Some(ref cam_name) = opts.camera_object {
+                let is_cam = scene
+                    .find_object(cam_name)
+                    .is_some_and(|o| matches!(o.data, ObjectData::Camera { .. }));
+                if !is_cam {
+                    return Err(format!("Camera object '{}' not found", cam_name));
+                }
+            }
+            if opts.view == blend_core::renderer::CameraView::Camera
+                && opts.camera_object.is_none()
+                && scene.data.active_camera.is_none()
+                && scene.data.render.camera.is_none()
+            {
+                return Err("Call set_camera or add_camera before using view=camera".into());
             }
             let png = render_scene_png(scene, &opts);
             if let Some(save_path) = args.get("save_path").and_then(|v| v.as_str()) {
@@ -1865,7 +2056,7 @@ pub fn mcp_tool_definitions() -> Value {
         }),
         json!({
             "name": "add_light",
-            "description": "Add a scene light (sun, point, or area).",
+            "description": "Add a scene light (sun, point with omnidirectional cube shadows, or physically sampled area light).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1874,8 +2065,39 @@ pub fn mcp_tool_definitions() -> Value {
                     "location": { "type": "array", "items": { "type": "number" } },
                     "rotation_deg": { "type": "array", "items": { "type": "number" } },
                     "color": { "type": "array", "items": { "type": "number" } },
-                    "energy": { "type": "number" }
+                    "energy": { "type": "number" },
+                    "size": { "type": "number" },
+                    "size_y": { "type": "number" }
                 }
+            }
+        }),
+        json!({
+            "name": "add_camera",
+            "description": "Add a selectable scene camera object (perspective or orthographic) with optional look-at target.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "location": { "type": "array", "items": { "type": "number" } },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" } },
+                    "target": { "type": ["array", "null"], "items": { "type": "number" } },
+                    "fov_deg": { "type": "number" },
+                    "ortho_height": { "type": ["number", "null"] },
+                    "near": { "type": "number" },
+                    "far": { "type": "number" },
+                    "set_active": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "set_active_camera",
+            "description": "Select the active camera object for view=camera rendering and viewport preview (or null to clear).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "camera": { "type": ["string", "null"] }
+                },
+                "required": ["camera"]
             }
         }),
         json!({
@@ -2127,7 +2349,7 @@ pub fn mcp_tool_definitions() -> Value {
         }),
         json!({
             "name": "set_material",
-            "description": "Create or update a PBR material (with optional procedural wood or checker texture) and optionally assign it to an object or selected faces.",
+            "description": "Create or update a PBR material with procedural textures (wood, checker, noise, voronoi), normal/bump maps, alpha blending/mask, transmission/IOR, and subsurface scattering.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2137,6 +2359,16 @@ pub fn mcp_tool_definitions() -> Value {
                     "roughness": { "type": "number" },
                     "emissive": { "type": "array", "items": { "type": "number" } },
                     "texture": { "type": ["object", "null"] },
+                    "normal_map": { "type": ["object", "null"] },
+                    "normal_strength": { "type": "number" },
+                    "bump_map": { "type": ["object", "null"] },
+                    "bump_strength": { "type": "number" },
+                    "alpha_mode": { "type": ["string", "object"] },
+                    "alpha_cutoff": { "type": "number" },
+                    "transmission": { "type": "number" },
+                    "ior": { "type": "number" },
+                    "subsurface": { "type": "number" },
+                    "subsurface_color": { "type": "array", "items": { "type": "number" } },
                     "assign_to_object": { "type": "string" },
                     "assign_to_selection": { "type": "boolean" }
                 },
@@ -2204,6 +2436,7 @@ pub fn mcp_tool_definitions() -> Value {
                     "height": { "type": "integer" },
                     "eye": { "type": "array", "items": { "type": "number" } },
                     "target": { "type": "array", "items": { "type": "number" } },
+                    "camera_object": { "type": "string" },
                     "show_grid": { "type": "boolean" },
                     "show_axes": { "type": "boolean" },
                     "cavity": { "type": "boolean" },
