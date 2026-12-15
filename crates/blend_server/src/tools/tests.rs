@@ -263,3 +263,267 @@ fn collection_changes_preserve_atomic_undo_and_redo() {
     assert!(dispatch_tool(&mut scene, "create_collection", invalid).is_err());
     assert_eq!(serde_json::to_value(&scene.data).unwrap(), after);
 }
+
+#[test]
+fn multires_and_high_res_voxel_remesh_mcp_round_trip() {
+    let mut scene = Scene::new();
+    dispatch_tool(
+        &mut scene,
+        "add_primitive",
+        json!({ "type": "cube", "name": "Head", "size": 2.0 }),
+    )
+    .unwrap();
+
+    // Add Multires level 1 and subdivide to level 2
+    let add_mr = dispatch_tool(
+        &mut scene,
+        "add_modifier",
+        json!({ "object": "Head", "type": "multires", "levels": 1 }),
+    )
+    .unwrap();
+    assert_eq!(add_mr.data["modifier_index"], 0);
+
+    let sub = dispatch_tool(
+        &mut scene,
+        "modifier_ops",
+        json!({ "object": "Head", "operation": "subdivide", "index": 0 }),
+    )
+    .unwrap();
+    assert_eq!(sub.data["levels"], 2);
+    assert_eq!(sub.data["sculpt_level"], 2);
+
+    // Dyntopo on active Multires level > 0 must error without mutating undo history
+    let depth_before = scene.summary().undo_depth;
+    assert!(
+        dispatch_tool(
+            &mut scene,
+            "sculpt_stroke",
+            json!({
+                "object": "Head",
+                "brush": "draw",
+                "points": [[0.0, 0.0, 1.0]],
+                "radius": 0.4,
+                "dyntopo": true
+            })
+        )
+        .is_err()
+    );
+    assert_eq!(scene.summary().undo_depth, depth_before);
+
+    // Sculpt high-frequency detail on level 2
+    let sc2 = dispatch_tool(
+        &mut scene,
+        "sculpt_stroke",
+        json!({
+            "object": "Head",
+            "brush": "draw",
+            "points": [[0.0, 0.0, 0.9]],
+            "radius": 0.5,
+            "strength": 0.8,
+            "symmetry_x": false
+        }),
+    )
+    .unwrap();
+    assert_eq!(sc2.data["multires_level"], 2);
+    assert!(sc2.data["affected"].as_u64().unwrap() > 0);
+
+    // Drop to level 0, verify base cage still has 6 faces, then return to level 2
+    dispatch_tool(
+        &mut scene,
+        "modifier_ops",
+        json!({ "object": "Head", "operation": "set_level", "index": 0, "level": 0 }),
+    )
+    .unwrap();
+    assert_eq!(scene.evaluated_mesh("Head").unwrap().face_ids().len(), 6);
+
+    dispatch_tool(
+        &mut scene,
+        "modifier_ops",
+        json!({ "object": "Head", "operation": "set_level", "index": 0, "level": 2 }),
+    )
+    .unwrap();
+    assert_eq!(scene.evaluated_mesh("Head").unwrap().face_ids().len(), 96);
+
+    // apply_base + delete_higher + apply
+    dispatch_tool(
+        &mut scene,
+        "modifier_ops",
+        json!({ "object": "Head", "operation": "apply_base", "index": 0 }),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "modifier_ops",
+        json!({ "object": "Head", "operation": "set_level", "index": 0, "level": 1 }),
+    )
+    .unwrap();
+    let del_hi = dispatch_tool(
+        &mut scene,
+        "modifier_ops",
+        json!({ "object": "Head", "operation": "delete_higher", "index": 0 }),
+    )
+    .unwrap();
+    assert_eq!(del_hi.data["levels"], 1);
+
+    dispatch_tool(
+        &mut scene,
+        "modifier_ops",
+        json!({ "object": "Head", "operation": "apply", "index": 0 }),
+    )
+    .unwrap();
+    assert!(scene.find_object("Head").unwrap().modifiers.is_empty());
+
+    // High-res voxel_remesh parameter validation + execution
+    assert!(
+        dispatch_tool(
+            &mut scene,
+            "voxel_remesh",
+            json!({ "object": "Head", "voxel_size": 0.05, "max_resolution": 512 })
+        )
+        .is_err()
+    );
+    let vr = dispatch_tool(
+        &mut scene,
+        "voxel_remesh",
+        json!({ "object": "Head", "voxel_size": 0.08, "max_resolution": 160 }),
+    )
+    .unwrap();
+    assert_eq!(vr.data["max_resolution"], 160);
+    assert!(vr.data["stats"]["faces"].as_u64().unwrap() > 100);
+}
+
+#[test]
+fn voxel_remesh_preserves_multires_detail_and_multires_mask_protects_strokes() {
+    let mut scene = Scene::new();
+    dispatch_tool(
+        &mut scene,
+        "add_primitive",
+        json!({ "type": "cube", "name": "SculptObj", "size": 2.0 }),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "add_modifier",
+        json!({ "object": "SculptObj", "type": "multires", "levels": 2, "sculpt_level": 2 }),
+    )
+    .unwrap();
+
+    // 1. Mask the +Z pole on Multires level 2, then Draw at +Z: masked center should move much less than unmasked control
+    let eval_before = scene.evaluated_mesh("SculptObj").unwrap();
+    let max_z_before = eval_before.aabb().max.z;
+
+    dispatch_tool(
+        &mut scene,
+        "sculpt_stroke",
+        json!({
+            "object": "SculptObj",
+            "brush": "mask",
+            "points": [[0.0, 0.0, max_z_before]],
+            "radius": 0.8,
+            "strength": 1.0
+        }),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "sculpt_stroke",
+        json!({
+            "object": "SculptObj",
+            "brush": "draw",
+            "points": [[0.0, 0.0, max_z_before]],
+            "radius": 0.45,
+            "strength": 0.9
+        }),
+    )
+    .unwrap();
+    let max_z_masked = scene.evaluated_mesh("SculptObj").unwrap().aabb().max.z;
+    assert!(
+        (max_z_masked - max_z_before).abs() < 0.05,
+        "Multires Mask stroke must protect subsequent Draw stroke (before={}, after={})",
+        max_z_before,
+        max_z_masked
+    );
+
+    // 1b. sculpt_mask clear must clear the active Multires level-2 mask
+    dispatch_tool(
+        &mut scene,
+        "sculpt_mask",
+        json!({ "object": "SculptObj", "operation": "clear" }),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "sculpt_stroke",
+        json!({
+            "object": "SculptObj",
+            "brush": "draw",
+            "points": [[0.0, 0.0, max_z_before]],
+            "radius": 0.45,
+            "strength": 0.9
+        }),
+    )
+    .unwrap();
+    let max_z_unmasked = scene.evaluated_mesh("SculptObj").unwrap().aabb().max.z;
+    assert!(
+        max_z_unmasked > max_z_before + 0.08,
+        "sculpt_mask clear must clear Multires mask so Draw displaces +Z (before={}, after={})",
+        max_z_before,
+        max_z_unmasked
+    );
+
+    // 1c. set_level: 256 must be rejected rather than wrapping to u8(0)
+    assert!(
+        dispatch_tool(
+            &mut scene,
+            "modifier_ops",
+            json!({ "object": "SculptObj", "operation": "set_level", "index": 0, "level": 256 })
+        )
+        .is_err(),
+        "set_level: 256 must return an out-of-range error"
+    );
+
+    // 2. Sculpt an unmasked bump at -Z on Multires level 2, switch down to level 1, then voxel_remesh
+    let min_z_before = eval_before.aabb().min.z;
+    dispatch_tool(
+        &mut scene,
+        "sculpt_stroke",
+        json!({
+            "object": "SculptObj",
+            "brush": "draw",
+            "points": [[0.0, 0.0, min_z_before]],
+            "radius": 0.5,
+            "strength": 1.0
+        }),
+    )
+    .unwrap();
+    let min_z_sculpted = scene.evaluated_mesh("SculptObj").unwrap().aabb().min.z;
+    assert!(
+        min_z_sculpted < min_z_before - 0.1,
+        "Unmasked Multires Draw stroke should push -Z outward"
+    );
+    dispatch_tool(
+        &mut scene,
+        "modifier_ops",
+        json!({ "object": "SculptObj", "operation": "set_level", "index": 0, "level": 1 }),
+    )
+    .unwrap();
+
+    dispatch_tool(
+        &mut scene,
+        "voxel_remesh",
+        json!({ "object": "SculptObj", "voxel_size": 0.08 }),
+    )
+    .unwrap();
+    let min_z_remeshed = scene.evaluated_mesh("SculptObj").unwrap().aabb().min.z;
+    assert!(
+        min_z_remeshed < min_z_before - 0.08,
+        "voxel_remesh must bake and preserve Multires sculpted detail (before={}, sculpted={}, remeshed={})",
+        min_z_before,
+        min_z_sculpted,
+        min_z_remeshed
+    );
+    assert!(
+        scene.find_object("SculptObj").unwrap().modifiers.is_empty(),
+        "Baked Multires modifier should be removed after voxel_remesh"
+    );
+}

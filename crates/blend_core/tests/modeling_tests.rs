@@ -1334,3 +1334,243 @@ fn test_outline_text_kerning_editable_text_and_hierarchical_collections() {
     let members = scene.collection_members_recursive("Root");
     assert!(members.contains(&c1) && members.contains(&c2));
 }
+
+#[test]
+fn test_multires_hierarchical_sculpt_coarse_edit_and_apply_base() {
+    use blend_core::math::{Mat4, Vec3};
+    use blend_core::modifiers::{
+        encode_multires_displacements, evaluate_multires, evaluate_multires_sculpt_target,
+        multires_apply_base,
+    };
+    use blend_core::primitives::{create_primitive, PrimitiveSpec};
+    use blend_core::sculpt::{apply_sculpt_stroke, SculptBrush, SculptStrokeParams};
+    use std::collections::HashMap;
+
+    let mut base = create_primitive(&PrimitiveSpec::Cube { size: 2.0 });
+    let mut displacements: HashMap<u8, Vec<[f32; 3]>> = HashMap::new();
+
+    // Evaluate level 2 un-sculpted limit mesh
+    let limit_before = evaluate_multires(&base, 2, 2, true, &displacements);
+    let max_z_limit = limit_before.aabb().max.z;
+
+    // Sculpt a localized Draw bump on the top (+Z) of level 2
+    let (mut sculpt_l2, ref_pos, ref_frames) =
+        evaluate_multires_sculpt_target(&base, 2, 2, true, &displacements);
+    let params = SculptStrokeParams {
+        brush: SculptBrush::Draw,
+        points: vec![[0.0, 0.0, max_z_limit]],
+        radius: 0.45,
+        strength: 0.9,
+        invert: false,
+        symmetry_x: false,
+        world_space: false,
+        snap_to_surface: false,
+        ray_origin: None,
+        dyntopo: false,
+        dyntopo_detail: 0.0,
+    };
+    let hits = apply_sculpt_stroke(&mut sculpt_l2, &params, &Mat4::IDENTITY).unwrap();
+    assert!(hits > 0);
+    let deltas = encode_multires_displacements(&sculpt_l2, &ref_pos, &ref_frames);
+    displacements.insert(2, deltas);
+
+    // Base cage should remain untouched while level 2 has the sculpted bump
+    let eval_l2 = evaluate_multires(&base, 2, 2, true, &displacements);
+    let bump_height = eval_l2.aabb().max.z - max_z_limit;
+    assert!(
+        bump_height > 0.05,
+        "Sculpted level-2 bump should raise max Z by > 0.05 (got {})",
+        bump_height
+    );
+    assert!(
+        (base.aabb().max.z - 1.0).abs() < 1e-4,
+        "Level-0 base cage must stay untouched before coarse edit"
+    );
+
+    // Now edit coarse level-0 proportions (shift entire base mesh +0.5 along Z)
+    for vid in base.vert_ids() {
+        base.vert_mut(vid).unwrap().pos += Vec3::new(0.0, 0.0, 0.5);
+    }
+    base.recompute_normals();
+    let eval_l2_shifted = evaluate_multires(&base, 2, 2, true, &displacements);
+    assert!(
+        (eval_l2_shifted.aabb().max.z - (eval_l2.aabb().max.z + 0.5)).abs() < 1e-3,
+        "Level-2 sculpted detail must ride along cleanly with coarse base edits"
+    );
+
+    // apply_base should conform the base cage upward while keeping the evaluated level-2 surface intact
+    let base_max_z_before = base.aabb().max.z;
+    let eval_max_z_before = eval_l2_shifted.aabb().max.z;
+    multires_apply_base(&mut base, 2, 2, true, &mut displacements);
+    let eval_after_apply_base = evaluate_multires(&base, 2, 2, true, &displacements);
+    assert!(
+        (eval_after_apply_base.aabb().max.z - eval_max_z_before).abs() < 0.05,
+        "apply_base must preserve the sculpted high-res surface ({} vs {})",
+        eval_after_apply_base.aabb().max.z,
+        eval_max_z_before
+    );
+    assert!(
+        base.aabb().max.z >= base_max_z_before - 1e-3,
+        "Base cage should remain valid after apply_base"
+    );
+}
+
+#[test]
+fn test_high_res_voxel_remesh_and_dyntopo_sliver_prevention() {
+    use blend_core::math::Mat4;
+    use blend_core::primitives::{create_primitive, PrimitiveSpec};
+    use blend_core::sculpt::{
+        apply_sculpt_stroke, mesh_sliver_stats, voxel_remesh_with_options, SculptBrush,
+        SculptStrokeParams,
+    };
+
+    // 1. High-resolution narrow-band voxel_remesh exceeding the old 128 cap
+    let mut low = create_primitive(&PrimitiveSpec::UvSphere {
+        segments: 16,
+        rings: 10,
+        radius: 1.0,
+    });
+    let mut high = low.clone();
+    let (_, low_faces) = voxel_remesh_with_options(&mut low, 0.02, 1, 0, 64).unwrap();
+    let (high_verts, high_faces) = voxel_remesh_with_options(&mut high, 0.025, 1, 0, 160).unwrap();
+    assert!(high_verts > 0 && high_faces > low_faces * 2,
+        "High-res narrow-band remesh should yield significantly finer detail ({} vs {})",
+        high_faces, low_faces
+    );
+
+    // 2. Aggressive Dyntopo Crease + Pinch strokes with sliver prevention
+    let mut sphere = create_primitive(&PrimitiveSpec::UvSphere {
+        segments: 20,
+        rings: 12,
+        radius: 1.0,
+    });
+    for brush in [SculptBrush::Crease, SculptBrush::Pinch] {
+        let params = SculptStrokeParams {
+            brush,
+            points: vec![[-0.35, -0.92, 0.15], [0.0, -0.98, 0.15], [0.35, -0.92, 0.15]],
+            radius: 0.35,
+            strength: 0.85,
+            invert: false,
+            symmetry_x: true,
+            world_space: false,
+            snap_to_surface: true,
+            ray_origin: None,
+            dyntopo: true,
+            dyntopo_detail: 0.09,
+        };
+        apply_sculpt_stroke(&mut sphere, &params, &Mat4::IDENTITY).unwrap();
+    }
+    let (severe_slivers, min_q) = mesh_sliver_stats(&sphere, 0.03);
+    assert!(
+        severe_slivers <= 2,
+        "Dyntopo sliver prevention should eliminate pinched sliver triangles (found {}, min_q={})",
+        severe_slivers,
+        min_q
+    );
+}
+
+#[test]
+fn test_dyntopo_two_triangle_patch_preserves_faces_and_no_wire_edges() {
+    use blend_core::bmesh::BMesh;
+    use blend_core::math::{Mat4, Vec3};
+    use blend_core::sculpt::{apply_sculpt_stroke, SculptBrush, SculptStrokeParams};
+
+    // Case 1: Zero-strength stroke with coarse detail that triggers collapse checks on a 2-tri patch
+    let mut bm_collapse = BMesh::new();
+    let v0 = bm_collapse.add_vert(Vec3::new(-0.5, 0.0, 0.0));
+    let v1 = bm_collapse.add_vert(Vec3::new(0.5, 0.0, 0.0));
+    let v2 = bm_collapse.add_vert(Vec3::new(0.0, 0.5, 0.0));
+    let v3 = bm_collapse.add_vert(Vec3::new(0.0, -0.5, 0.0));
+    bm_collapse.add_face(&[v0, v1, v2]).unwrap();
+    bm_collapse.add_face(&[v1, v0, v3]).unwrap();
+    bm_collapse.recompute_normals();
+
+    let params_collapse = SculptStrokeParams {
+        brush: SculptBrush::Draw,
+        points: vec![[0.0, 0.0, 0.0]],
+        radius: 1.5,
+        strength: 0.0,
+        invert: false,
+        symmetry_x: false,
+        world_space: false,
+        snap_to_surface: false,
+        ray_origin: None,
+        dyntopo: true,
+        dyntopo_detail: 1.5,
+    };
+    apply_sculpt_stroke(&mut bm_collapse, &params_collapse, &Mat4::IDENTITY).unwrap();
+    let stats_c = bm_collapse.stats();
+    assert!(stats_c.faces >= 2, "2-triangle patch must not lose faces on collapse");
+    let wire_edges_c = bm_collapse
+        .edge_ids()
+        .into_iter()
+        .filter(|&eid| bm_collapse.edge_faces(eid).is_empty())
+        .count();
+    assert_eq!(wire_edges_c, 0, "Collapse must not leave wire edges");
+
+    // Case 2: Narrow diagonal that triggers edge flip on a 2-tri patch
+    let mut bm_flip = BMesh::new();
+    let a = bm_flip.add_vert(Vec3::new(-0.08, 0.0, 0.0));
+    let b = bm_flip.add_vert(Vec3::new(0.08, 0.0, 0.0));
+    let c = bm_flip.add_vert(Vec3::new(0.0, 1.0, 0.0));
+    let d = bm_flip.add_vert(Vec3::new(0.0, -1.0, 0.0));
+    bm_flip.add_face(&[a, b, c]).unwrap();
+    bm_flip.add_face(&[b, a, d]).unwrap();
+    bm_flip.recompute_normals();
+
+    let params_flip = SculptStrokeParams {
+        brush: SculptBrush::Draw,
+        points: vec![[0.0, 0.0, 0.0]],
+        radius: 2.0,
+        strength: 0.0,
+        invert: false,
+        symmetry_x: false,
+        world_space: false,
+        snap_to_surface: false,
+        ray_origin: None,
+        dyntopo: true,
+        dyntopo_detail: 0.25,
+    };
+    apply_sculpt_stroke(&mut bm_flip, &params_flip, &Mat4::IDENTITY).unwrap();
+    let stats_f = bm_flip.stats();
+    assert!(stats_f.faces >= 2, "2-triangle patch must keep faces after edge flip");
+    let wire_edges_f = bm_flip
+        .edge_ids()
+        .into_iter()
+        .filter(|&eid| bm_flip.edge_faces(eid).is_empty())
+        .count();
+    assert_eq!(wire_edges_f, 0, "Edge flip must remove old diagonal without leaving wire edges");
+}
+
+#[test]
+fn test_voxel_remesh_low_max_resolution_preserves_closed_rod() {
+    use blend_core::primitives::{create_primitive, PrimitiveSpec};
+    use blend_core::sculpt::voxel_remesh_with_options;
+
+    let mut rod = create_primitive(&PrimitiveSpec::Cube { size: 2.0 });
+    for vid in rod.vert_ids() {
+        if let Some(v) = rod.vert_mut(vid) {
+            v.pos.y *= 0.12;
+            v.pos.z *= 0.12;
+        }
+    }
+    rod.recompute_normals();
+
+    voxel_remesh_with_options(&mut rod, 0.04, 1, 0, 16).unwrap();
+    let aabb = rod.aabb();
+    assert!(
+        aabb.max.x >= 0.85 && aabb.min.x <= -0.85,
+        "Closed rod at max_resolution=16 must not be clipped (aabb={:?})",
+        aabb
+    );
+    let boundary_edges = rod
+        .edge_ids()
+        .into_iter()
+        .filter(|&eid| rod.edge_faces(eid).len() == 1)
+        .count();
+    assert_eq!(
+        boundary_edges, 0,
+        "Remeshed closed rod at max_resolution=16 must remain closed (found {} boundary edges)",
+        boundary_edges
+    );
+}

@@ -13,11 +13,14 @@ use blend_core::edit_ops::{
 use blend_core::export::{export_glb_bytes, export_obj_string, import_obj_into_scene};
 use blend_core::material::ProceduralTexture;
 use blend_core::math::{Axis, Mat4, Vec3};
-use blend_core::modifiers::Modifier;
+use blend_core::modifiers::{
+    encode_multires_displacements, evaluate_modifiers, evaluate_multires_sculpt_target,
+    multires_apply_base, Modifier,
+};
 use blend_core::primitives::PrimitiveSpec;
 use blend_core::renderer::{pick_viewport_surface, render_scene_png, RenderOptions};
 use blend_core::scene::{InteractionMode, LightKind, ObjectData, Scene, SceneData};
-use blend_core::sculpt::{apply_mask_operation, apply_sculpt_stroke, shrinkwrap_to_mesh, symmetrize_x, voxel_remesh_with_blending, MaskOperation, SculptStrokeParams};
+use blend_core::sculpt::{apply_mask_operation, apply_sculpt_stroke, shrinkwrap_to_mesh, symmetrize_x, voxel_remesh_with_options, MaskOperation, SculptStrokeParams};
 use blend_core::selection::{
     apply_selection_query, set_select_mode, summarize_selection, SelectAction, SelectionQuery,
 };
@@ -948,16 +951,102 @@ fn dispatch_tool(scene: &mut Scene, name: &str, args: Value) -> Result<ToolOutpu
             let params: SculptStrokeParams = serde_json::from_value(args.clone())
                 .map_err(|e| format!("Invalid sculpt_stroke params: {}", e))?;
             let world_mat = scene.object_world_matrix(&target);
-            if scene.find_object(&target).is_none() {
-                return Err(format!("Object '{}' not found", target));
-            }
-            scene.push_undo(format!("sculpt_stroke:{}", target));
-            let obj = scene.find_object_mut(&target).unwrap();
-            let ObjectData::Mesh { mesh } = &mut obj.data else {
-                return Err(format!("Object '{}' is not a mesh", target));
+            let multires_info = {
+                let obj = scene
+                    .find_object(&target)
+                    .ok_or_else(|| format!("Object '{}' not found", target))?;
+                if !matches!(obj.data, ObjectData::Mesh { .. }) {
+                    return Err(format!("Object '{}' is not a mesh", target));
+                }
+                obj.modifiers.iter().enumerate().find_map(|(i, m)| match m {
+                    Modifier::Multires {
+                        levels,
+                        sculpt_level,
+                        smooth,
+                        displacements,
+                        masks,
+                        enabled: true,
+                    } if *sculpt_level > 0 && *levels > 0 => {
+                        Some((i, *levels, *sculpt_level, *smooth, displacements.clone(), masks.clone()))
+                    }
+                    _ => None,
+                })
             };
-            let affected = apply_sculpt_stroke(mesh, &params, &world_mat)?;
-            let stats = mesh.stats();
+
+            if let Some((mod_idx, levels, sculpt_level, smooth, displacements, masks)) = multires_info {
+                if params.dyntopo {
+                    return Err(
+                        "Cannot use dyntopo while sculpting an active Multires level (> 0); disable dyntopo, set sculpt_level to 0, or apply the Multires modifier"
+                            .into(),
+                    );
+                }
+                let target_level = sculpt_level.min(levels).min(4);
+                let pre_mesh = {
+                    let obj = scene.find_object(&target).unwrap();
+                    let ObjectData::Mesh { mesh } = &obj.data else {
+                        unreachable!();
+                    };
+                    if mod_idx == 0 {
+                        mesh.clone()
+                    } else {
+                        evaluate_modifiers(mesh, &obj.modifiers[..mod_idx], |_| None)
+                    }
+                };
+                let (mut sculpt_mesh, ref_positions, ref_frames) = evaluate_multires_sculpt_target(
+                    &pre_mesh,
+                    levels,
+                    target_level,
+                    smooth,
+                    &displacements,
+                );
+                if let Some(level_masks) = masks.get(&target_level) {
+                    let vids = sculpt_mesh.vert_ids();
+                    if level_masks.len() == vids.len() {
+                        for (vid, &m) in vids.into_iter().zip(level_masks.iter()) {
+                            if let Some(v) = sculpt_mesh.vert_mut(vid) {
+                                v.mask = m;
+                            }
+                        }
+                    }
+                }
+                let affected = apply_sculpt_stroke(&mut sculpt_mesh, &params, &world_mat)?;
+                let new_deltas = encode_multires_displacements(&sculpt_mesh, &ref_positions, &ref_frames);
+                let new_masks: Vec<f32> = sculpt_mesh
+                    .vert_ids()
+                    .into_iter()
+                    .map(|vid| sculpt_mesh.vert(vid).map(|v| v.mask).unwrap_or(0.0))
+                    .collect();
+                let stats = sculpt_mesh.stats();
+
+                scene.push_undo(format!("sculpt_stroke_multires:{}:L{}", target, target_level));
+                let obj = scene.find_object_mut(&target).unwrap();
+                if let Some(Modifier::Multires { displacements, masks, .. }) = obj.modifiers.get_mut(mod_idx) {
+                    displacements.insert(target_level, new_deltas);
+                    masks.insert(target_level, new_masks);
+                }
+                return Ok(ToolOutput::ok(
+                    format!(
+                        "Applied {:?} sculpt stroke on '{}' Multires level {} ({} vert hits)",
+                        params.brush, target, target_level, affected
+                    ),
+                    json!({
+                        "object": target,
+                        "multires_level": target_level,
+                        "affected": affected,
+                        "stats": stats
+                    }),
+                    true,
+                ));
+            }
+
+            let mut mesh_copy = match &scene.find_object(&target).unwrap().data {
+                ObjectData::Mesh { mesh } => mesh.clone(),
+                _ => unreachable!(),
+            };
+            let affected = apply_sculpt_stroke(&mut mesh_copy, &params, &world_mat)?;
+            let stats = mesh_copy.stats();
+            scene.push_undo(format!("sculpt_stroke:{}", target));
+            scene.find_object_mut(&target).unwrap().data = ObjectData::Mesh { mesh: mesh_copy };
             Ok(ToolOutput::ok(
                 format!("Applied {:?} sculpt stroke on '{}' ({} vert hits)", params.brush, target, affected),
                 json!({ "object": target, "affected": affected, "stats": stats }),
@@ -978,6 +1067,14 @@ fn dispatch_tool(scene: &mut Scene, name: &str, args: Value) -> Result<ToolOutpu
             };
             let smooth_iterations = iterations("smooth_iterations", 1, 10)?;
             let blend_iterations = iterations("blend_iterations", 0, 8)?;
+            let max_resolution = match args.get("max_resolution") {
+                None => 256usize,
+                Some(value) => value
+                    .as_u64()
+                    .filter(|&r| (16..=256).contains(&r))
+                    .map(|r| r as usize)
+                    .ok_or_else(|| "'max_resolution' must be an integer from 16 through 256".to_string())?,
+            };
             match scene.find_object(&target) {
                 None => return Err(format!("Object '{}' not found", target)),
                 Some(o) if !matches!(o.data, ObjectData::Mesh { .. }) => {
@@ -985,16 +1082,96 @@ fn dispatch_tool(scene: &mut Scene, name: &str, args: Value) -> Result<ToolOutpu
                 }
                 _ => {}
             }
+            let last_multires_idx = scene
+                .find_object(&target)
+                .and_then(|o| {
+                    o.modifiers
+                        .iter()
+                        .rposition(|m| matches!(m, Modifier::Multires { enabled: true, .. }))
+                });
+            let baked_multires_mesh = if let Some(m_idx) = last_multires_idx {
+                let obj = scene.find_object(&target).unwrap();
+                let ObjectData::Mesh { mesh } = &obj.data else {
+                    unreachable!();
+                };
+                // Evaluate Multires at its full `levels` so switching to a lower `sculpt_level`
+                // never discards finer sculpted detail during voxel_remesh.
+                let full_mods: Vec<Modifier> = obj.modifiers[..=m_idx]
+                    .iter()
+                    .map(|m| match m {
+                        Modifier::Multires {
+                            levels,
+                            smooth,
+                            displacements,
+                            masks,
+                            enabled,
+                            ..
+                        } => Modifier::Multires {
+                            levels: *levels,
+                            sculpt_level: *levels,
+                            smooth: *smooth,
+                            displacements: displacements.clone(),
+                            masks: masks.clone(),
+                            enabled: *enabled,
+                        },
+                        other => other.clone(),
+                    })
+                    .collect();
+                Some(evaluate_modifiers(mesh, &full_mods, |other| {
+                    scene.evaluated_mesh(other)
+                }))
+            } else {
+                None
+            };
+
             scene.push_undo(format!("voxel_remesh:{}", target));
             let obj = scene.find_object_mut(&target).unwrap();
+            if let (Some(m_idx), Some(mut baked)) = (last_multires_idx, baked_multires_mesh) {
+                let (verts, faces) = voxel_remesh_with_options(
+                    &mut baked,
+                    voxel_size,
+                    smooth_iterations,
+                    blend_iterations,
+                    max_resolution,
+                )?;
+                obj.data = ObjectData::Mesh { mesh: baked };
+                obj.modifiers.drain(0..=m_idx);
+                let ObjectData::Mesh { mesh } = &obj.data else {
+                    unreachable!();
+                };
+                let stats = mesh.stats();
+                return Ok(ToolOutput::ok(
+                    format!("Voxel remeshed '{}' -> {} verts, {} quad faces", target, verts, faces),
+                    json!({
+                        "object": target,
+                        "voxel_size": voxel_size,
+                        "blend_iterations": blend_iterations,
+                        "max_resolution": max_resolution,
+                        "stats": stats
+                    }),
+                    true,
+                ));
+            }
             let ObjectData::Mesh { mesh } = &mut obj.data else {
                 unreachable!();
             };
-            let (verts, faces) = voxel_remesh_with_blending(mesh, voxel_size, smooth_iterations, blend_iterations)?;
+            let (verts, faces) = voxel_remesh_with_options(
+                mesh,
+                voxel_size,
+                smooth_iterations,
+                blend_iterations,
+                max_resolution,
+            )?;
             let stats = mesh.stats();
             Ok(ToolOutput::ok(
                 format!("Voxel remeshed '{}' -> {} verts, {} quad faces", target, verts, faces),
-                json!({ "object": target, "voxel_size": voxel_size, "blend_iterations": blend_iterations, "stats": stats }),
+                json!({
+                    "object": target,
+                    "voxel_size": voxel_size,
+                    "blend_iterations": blend_iterations,
+                    "max_resolution": max_resolution,
+                    "stats": stats
+                }),
                 true,
             ))
         }
@@ -1010,6 +1187,72 @@ fn dispatch_tool(scene: &mut Scene, name: &str, args: Value) -> Result<ToolOutpu
                     return Err(format!("Object '{}' is not a mesh", target));
                 }
                 _ => {}
+            }
+            let multires_info = {
+                let obj = scene.find_object(&target).unwrap();
+                obj.modifiers.iter().enumerate().find_map(|(i, m)| match m {
+                    Modifier::Multires {
+                        levels,
+                        sculpt_level,
+                        smooth,
+                        displacements,
+                        masks,
+                        enabled: true,
+                    } if *sculpt_level > 0 && *levels > 0 => {
+                        Some((i, *levels, *sculpt_level, *smooth, displacements.clone(), masks.clone()))
+                    }
+                    _ => None,
+                })
+            };
+            if let Some((mod_idx, levels, sculpt_level, smooth, displacements, masks)) = multires_info {
+                let target_level = sculpt_level.min(levels).min(4);
+                let pre_mesh = {
+                    let obj = scene.find_object(&target).unwrap();
+                    let ObjectData::Mesh { mesh } = &obj.data else {
+                        unreachable!();
+                    };
+                    if mod_idx == 0 {
+                        mesh.clone()
+                    } else {
+                        evaluate_modifiers(mesh, &obj.modifiers[..mod_idx], |_| None)
+                    }
+                };
+                let (mut sculpt_mesh, _, _) = evaluate_multires_sculpt_target(
+                    &pre_mesh,
+                    levels,
+                    target_level,
+                    smooth,
+                    &displacements,
+                );
+                if let Some(level_masks) = masks.get(&target_level) {
+                    let vids = sculpt_mesh.vert_ids();
+                    if level_masks.len() == vids.len() {
+                        for (vid, &m) in vids.into_iter().zip(level_masks.iter()) {
+                            if let Some(v) = sculpt_mesh.vert_mut(vid) {
+                                v.mask = m;
+                            }
+                        }
+                    }
+                }
+                let count = apply_mask_operation(&mut sculpt_mesh, op, value, iterations);
+                let new_masks: Vec<f32> = sculpt_mesh
+                    .vert_ids()
+                    .into_iter()
+                    .map(|vid| sculpt_mesh.vert(vid).map(|v| v.mask).unwrap_or(0.0))
+                    .collect();
+                scene.push_undo(format!("sculpt_mask_multires:{}:L{}", target, target_level));
+                let obj = scene.find_object_mut(&target).unwrap();
+                if let Some(Modifier::Multires { masks, .. }) = obj.modifiers.get_mut(mod_idx) {
+                    masks.insert(target_level, new_masks);
+                }
+                return Ok(ToolOutput::ok(
+                    format!(
+                        "Applied {:?} sculpt mask on '{}' Multires level {} ({} verts)",
+                        op, target, target_level, count
+                    ),
+                    json!({ "object": target, "multires_level": target_level, "operation": op, "verts": count }),
+                    true,
+                ));
             }
             scene.push_undo(format!("sculpt_mask:{}", target));
             let obj = scene.find_object_mut(&target).unwrap();
@@ -1067,8 +1310,21 @@ fn dispatch_tool(scene: &mut Scene, name: &str, args: Value) -> Result<ToolOutpu
                 .get("modifier")
                 .cloned()
                 .unwrap_or_else(|| args.clone());
-            let modifier: Modifier =
-                serde_json::from_value(mod_val).map_err(|e| format!("Invalid modifier: {}", e))?;
+            let mut modifier: Modifier =
+                serde_json::from_value(mod_val.clone()).map_err(|e| format!("Invalid modifier: {}", e))?;
+            if let Modifier::Multires {
+                levels,
+                sculpt_level,
+                ..
+            } = &mut modifier
+            {
+                *levels = (*levels).min(4);
+                if mod_val.get("sculpt_level").is_none() {
+                    *sculpt_level = *levels;
+                } else {
+                    *sculpt_level = (*sculpt_level).min(*levels);
+                }
+            }
             if scene.find_object(&target).is_none() {
                 return Err(format!("Object '{}' not found", target));
             }
@@ -1114,6 +1370,155 @@ fn dispatch_tool(scene: &mut Scene, name: &str, args: Value) -> Result<ToolOutpu
                     Ok(ToolOutput::ok(
                         format!("Removed {} modifier from '{}'", removed, target),
                         json!({ "object": target, "removed": removed }),
+                        true,
+                    ))
+                }
+                "subdivide" => {
+                    let obj = scene
+                        .find_object(&target)
+                        .ok_or_else(|| format!("Object '{}' not found", target))?;
+                    let Some(Modifier::Multires { levels, .. }) = obj.modifiers.get(index) else {
+                        return Err(format!("Modifier #{} on '{}' is not a Multires modifier", index, target));
+                    };
+                    if *levels >= 4 {
+                        return Err("Multires modifier is already at maximum level (4)".into());
+                    }
+                    scene.push_undo(format!("multires_subdivide:{}", target));
+                    let obj_mut = scene.find_object_mut(&target).unwrap();
+                    let (new_levels, new_sculpt) = if let Some(Modifier::Multires {
+                        levels,
+                        sculpt_level,
+                        ..
+                    }) = obj_mut.modifiers.get_mut(index)
+                    {
+                        *levels = (*levels + 1).min(4);
+                        *sculpt_level = *levels;
+                        (*levels, *sculpt_level)
+                    } else {
+                        unreachable!();
+                    };
+                    let eval_stats = scene.evaluated_mesh(&target).map(|m| m.stats());
+                    Ok(ToolOutput::ok(
+                        format!("Subdivided Multires on '{}' to level {}", target, new_levels),
+                        json!({
+                            "object": target,
+                            "levels": new_levels,
+                            "sculpt_level": new_sculpt,
+                            "evaluated_stats": eval_stats
+                        }),
+                        true,
+                    ))
+                }
+                "set_level" => {
+                    let req_level_u64 = args
+                        .get("level")
+                        .or_else(|| args.get("sculpt_level"))
+                        .and_then(|v| v.as_u64())
+                        .ok_or("Missing integer 'level' for set_level")?;
+                    let obj = scene
+                        .find_object(&target)
+                        .ok_or_else(|| format!("Object '{}' not found", target))?;
+                    let Some(Modifier::Multires { levels, .. }) = obj.modifiers.get(index) else {
+                        return Err(format!("Modifier #{} on '{}' is not a Multires modifier", index, target));
+                    };
+                    if req_level_u64 > *levels as u64 {
+                        return Err(format!(
+                            "Requested level {} exceeds Multires levels ({})",
+                            req_level_u64, levels
+                        ));
+                    }
+                    let req_level = req_level_u64 as u8;
+                    scene.push_undo(format!("multires_set_level:{}:L{}", target, req_level));
+                    let obj_mut = scene.find_object_mut(&target).unwrap();
+                    if let Some(Modifier::Multires { sculpt_level, .. }) = obj_mut.modifiers.get_mut(index) {
+                        *sculpt_level = req_level;
+                    }
+                    let eval_stats = scene.evaluated_mesh(&target).map(|m| m.stats());
+                    Ok(ToolOutput::ok(
+                        format!("Set Multires sculpt_level on '{}' to {}", target, req_level),
+                        json!({
+                            "object": target,
+                            "sculpt_level": req_level,
+                            "evaluated_stats": eval_stats
+                        }),
+                        true,
+                    ))
+                }
+                "delete_higher" => {
+                    let obj = scene
+                        .find_object(&target)
+                        .ok_or_else(|| format!("Object '{}' not found", target))?;
+                    if !matches!(obj.modifiers.get(index), Some(Modifier::Multires { .. })) {
+                        return Err(format!("Modifier #{} on '{}' is not a Multires modifier", index, target));
+                    }
+                    scene.push_undo(format!("multires_delete_higher:{}", target));
+                    let obj_mut = scene.find_object_mut(&target).unwrap();
+                    let kept_level = if let Some(Modifier::Multires {
+                        levels,
+                        sculpt_level,
+                        displacements,
+                        masks,
+                        ..
+                    }) = obj_mut.modifiers.get_mut(index)
+                    {
+                        let keep = (*sculpt_level).min(*levels);
+                        displacements.retain(|&lv, _| lv <= keep);
+                        masks.retain(|&lv, _| lv <= keep);
+                        *levels = keep;
+                        *sculpt_level = keep;
+                        keep
+                    } else {
+                        unreachable!();
+                    };
+                    let eval_stats = scene.evaluated_mesh(&target).map(|m| m.stats());
+                    Ok(ToolOutput::ok(
+                        format!("Deleted Multires levels above {} on '{}'", kept_level, target),
+                        json!({
+                            "object": target,
+                            "levels": kept_level,
+                            "sculpt_level": kept_level,
+                            "evaluated_stats": eval_stats
+                        }),
+                        true,
+                    ))
+                }
+                "apply_base" => {
+                    let obj = scene
+                        .find_object(&target)
+                        .ok_or_else(|| format!("Object '{}' not found", target))?;
+                    if !matches!(obj.data, ObjectData::Mesh { .. }) {
+                        return Err(format!("Object '{}' is not a mesh", target));
+                    }
+                    if !matches!(obj.modifiers.get(index), Some(Modifier::Multires { .. })) {
+                        return Err(format!("Modifier #{} on '{}' is not a Multires modifier", index, target));
+                    }
+                    scene.push_undo(format!("multires_apply_base:{}", target));
+                    let obj_mut = scene.find_object_mut(&target).unwrap();
+                    let ObjectData::Mesh { mesh } = &mut obj_mut.data else {
+                        unreachable!();
+                    };
+                    if let Some(Modifier::Multires {
+                        levels,
+                        sculpt_level,
+                        smooth,
+                        displacements,
+                        ..
+                    }) = obj_mut.modifiers.get_mut(index)
+                    {
+                        multires_apply_base(mesh, *levels, *sculpt_level, *smooth, displacements);
+                    }
+                    let base_stats = match &scene.find_object(&target).unwrap().data {
+                        ObjectData::Mesh { mesh } => mesh.stats(),
+                        _ => unreachable!(),
+                    };
+                    let eval_stats = scene.evaluated_mesh(&target).map(|m| m.stats());
+                    Ok(ToolOutput::ok(
+                        format!("Conformed base mesh of '{}' to Multires sculpted surface", target),
+                        json!({
+                            "object": target,
+                            "base_stats": base_stats,
+                            "evaluated_stats": eval_stats
+                        }),
                         true,
                     ))
                 }
@@ -1676,18 +2081,20 @@ pub fn mcp_tool_definitions() -> Value {
         }),
         json!({
             "name": "add_modifier",
-            "description": "Add a non-destructive modifier: mirror, subdivision_surface, solidify, array, bevel, or boolean.",
+            "description": "Add a non-destructive modifier: mirror, subdivision_surface, solidify, array, bevel, boolean, or multires (hierarchical sculpt levels).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "object": { "type": "string" },
-                    "type": { "type": "string", "enum": ["mirror", "subdivision_surface", "solidify", "array", "bevel", "boolean"] },
+                    "type": { "type": "string", "enum": ["mirror", "subdivision_surface", "solidify", "array", "bevel", "boolean", "multires"] },
                     "axis_x": { "type": "boolean" },
                     "axis_y": { "type": "boolean" },
                     "axis_z": { "type": "boolean" },
                     "bisect": { "type": "boolean" },
                     "merge_threshold": { "type": "number" },
                     "levels": { "type": "integer" },
+                    "sculpt_level": { "type": "integer" },
+                    "smooth": { "type": "boolean" },
                     "thickness": { "type": "number" },
                     "offset": { "type": "number" },
                     "count": { "type": "integer" },
@@ -1706,13 +2113,14 @@ pub fn mcp_tool_definitions() -> Value {
         }),
         json!({
             "name": "modifier_ops",
-            "description": "Apply or remove a modifier by index.",
+            "description": "Apply or remove a modifier by index, or manage Multiresolution levels (subdivide, set_level, delete_higher, apply_base).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "object": { "type": "string" },
-                    "operation": { "type": "string", "enum": ["apply", "remove"] },
-                    "index": { "type": "integer" }
+                    "operation": { "type": "string", "enum": ["apply", "remove", "subdivide", "set_level", "delete_higher", "apply_base"] },
+                    "index": { "type": "integer" },
+                    "level": { "type": "integer", "minimum": 0, "maximum": 4 }
                 },
                 "required": ["operation"]
             }
@@ -1852,14 +2260,15 @@ pub fn mcp_tool_definitions() -> Value {
         }),
         json!({
             "name": "voxel_remesh",
-            "description": "Rebuild closed overlapping shells as a quad mesh. Use blend_iterations during blockout to soften their joins, then sculpt fine details.",
+            "description": "Rebuild closed overlapping shells as a quad mesh using narrow-band SDF + Surface Nets (up to 256 voxels per axis). Use blend_iterations during blockout to soften their joins, then sculpt fine details.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "object": { "type": "string" },
                     "voxel_size": { "type": "number" },
                     "smooth_iterations": { "type": "integer", "minimum": 0, "maximum": 10, "default": 1 },
-                    "blend_iterations": { "type": "integer", "minimum": 0, "maximum": 8, "default": 0 }
+                    "blend_iterations": { "type": "integer", "minimum": 0, "maximum": 8, "default": 0 },
+                    "max_resolution": { "type": "integer", "minimum": 16, "maximum": 256, "default": 256 }
                 }
             }
         }),
