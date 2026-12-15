@@ -109,8 +109,14 @@ impl Scene {
                 .map(|mn| {
                     let mut material = self.data.materials.get(mn).cloned().unwrap_or_default();
                     // Embedded images are serialized once in the scene material table.
-                    if matches!(material.texture, Some(ProceduralTexture::Image { .. })) {
-                        material.texture = None;
+                    for slot in [
+                        &mut material.texture,
+                        &mut material.normal_map,
+                        &mut material.bump_map,
+                    ] {
+                        if matches!(slot, Some(ProceduralTexture::Image { .. })) {
+                            *slot = None;
+                        }
                     }
                     material
                 })
@@ -148,6 +154,7 @@ impl Scene {
                 _ => None,
             };
             objs.push(ViewportObjectPayload {
+                parent: obj.parent.clone(),
                 instance_source,
                 name: obj.name.clone(),
                 kind,

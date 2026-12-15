@@ -203,9 +203,91 @@ function drawViewport(now) {
   }
   controls.update();
   if (ssaoPass.enabled) syncSsaoCameraUniforms(activeCamera);
-  if (ssaoPass.enabled || bloomPass.enabled) composer.render();
+  if (navigating || sceneLoading || warming) drawFastPreview();
+  else if (ssaoPass.enabled || bloomPass.enabled) composer.render();
   else renderer.render(scene, activeCamera);
-  drawAxisGizmo(activeCamera);
+  if (!appState.viewMode) drawAxisGizmo(activeCamera);
+  if (sceneGroup.children.length && performance.getEntriesByName('meteor-scene-metadata').length &&
+      !performance.getEntriesByName('meteor-first-visible-frame').length) {
+    performance.measure('meteor-first-visible-frame', 'meteor-scene-metadata');
+  }
+}
+
+let navigating = false;
+let sceneLoading = false;
+let warming = false;
+let qualityGeneration = 0;
+const previewMaterials = new WeakMap();
+
+export function setSceneLoading(value) {
+  if (value) {
+    sceneLoading = true;
+    warming = false;
+    qualityGeneration++;
+    return;
+  }
+  if (!sceneLoading) return;
+  sceneLoading = false;
+  warming = true;
+  const generation = ++qualityGeneration;
+  // Present the complete scene at preview quality before starting the shader work.
+  requestAnimationFrame(() => requestAnimationFrame(async () => {
+    if (generation !== qualityGeneration) return;
+    const start = performance.now();
+    try {
+      await renderer.compileAsync(scene, activeCamera);
+    } catch (error) {
+      console.warn('Meteor could not precompile viewport shaders', error);
+    } finally {
+      if (generation === qualityGeneration) {
+        warming = false;
+        performance.measure('meteor-shader-warmup', { start, end: performance.now() });
+        requestViewportRender();
+      }
+    }
+  }));
+}
+
+function drawFastPreview() {
+  const swapped = [];
+  const hidden = [];
+  const shadows = renderer.shadowMap.enabled;
+  renderer.shadowMap.enabled = false;
+  try {
+    sceneGroup.traverse(object => {
+      if (object.userData.editingOverlay && object.visible) {
+        hidden.push(object);
+        object.visible = false;
+      }
+      const material = object.material;
+      if (!object.isMesh || !material?.isMeshStandardMaterial) return;
+      let preview = previewMaterials.get(material);
+      if (!preview) {
+        // The normal, bump and transmission passes are costly during large-scene navigation.
+        preview = new THREE.MeshLambertMaterial({
+          color: material.color, vertexColors: material.vertexColors, map: material.map,
+          side: material.side, transparent: material.transparent, opacity: material.opacity,
+          alphaTest: material.alphaTest, depthWrite: material.depthWrite,
+        });
+        material.addEventListener('dispose', () => preview.dispose());
+        previewMaterials.set(material, preview);
+      }
+      swapped.push([object, material]);
+      object.material = preview;
+    });
+    renderer.render(scene, activeCamera);
+  } finally {
+    for (const [object, material] of swapped) object.material = material;
+    for (const object of hidden) object.visible = true;
+    renderer.shadowMap.enabled = shadows;
+  }
+}
+
+export function setViewportOverlays(visible) {
+  grid.visible = visible;
+  cursorRing.visible = visible;
+  gizmoHelper.visible = visible;
+  requestViewportRender();
 }
 
 let viewportBufferSize = '';
@@ -217,7 +299,7 @@ function resizeViewportBuffers() {
   const scale = pixelated ? currentPixelSize : 1;
   const width = Math.max(1, Math.floor(host.clientWidth / scale));
   const height = Math.max(1, Math.floor(host.clientHeight / scale));
-  const dpr = pixelated ? 1 : Math.min(window.devicePixelRatio || 1, 2, Math.max(1, Math.sqrt(3000000 / (width * height))));
+  const dpr = (pixelated || navigating) ? 1 : Math.min(window.devicePixelRatio || 1, 2, Math.max(1, Math.sqrt(3000000 / (width * height))));
   const key = `${width}:${height}:${dpr}`;
   if (key !== viewportBufferSize) {
     viewportBufferSize = key;
@@ -268,7 +350,16 @@ function onViewportResize() {
 
 export function initEngine({ hasHdrEnv }) {
   controls.addEventListener('change', requestViewportRender);
-  controls.addEventListener('start', () => { cameraFlight = null; });
+  controls.addEventListener('start', () => {
+    cameraFlight = null;
+    navigating = (appState.latestState?.objects.length ?? 0) > 300;
+    if (navigating) resizeViewportBuffers();
+  });
+  controls.addEventListener('end', () => {
+    if (!navigating) return;
+    navigating = false;
+    resizeViewportBuffers();
+  });
   transformControls.addEventListener('change', requestViewportRender);
 
   window.addEventListener('meteor:themechange', (e) => {
@@ -299,4 +390,34 @@ export function initEngine({ hasHdrEnv }) {
 
   applyPostFxPreview();
   requestViewportRender();
+}
+
+export async function captureProjectThumbnail() {
+  if (!sceneGroup.children.length) return undefined;
+  const canvas = document.createElement('canvas');
+  canvas.width = 512;
+  canvas.height = 288;
+  const context = canvas.getContext('2d');
+  if (!context) return undefined;
+  const overlays = [grid, cursorRing, gizmoHelper];
+  sceneGroup.traverse(object => {
+    if (object.isPoints || object.isLineSegments || object.userData.editingOverlay) overlays.push(object);
+  });
+  const visibility = overlays.map(object => object.visible);
+  try {
+    overlays.forEach(object => { object.visible = false; });
+    renderer.render(scene, activeCamera);
+    const source = renderer.domElement;
+    const scale = Math.min(canvas.width / source.width, canvas.height / source.height);
+    const width = source.width * scale;
+    const height = source.height * scale;
+    context.fillStyle = '#181818';
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.drawImage(source, (canvas.width - width) / 2, (canvas.height - height) / 2, width, height);
+  } finally {
+    overlays.forEach((object, i) => { object.visible = visibility[i]; });
+    requestViewportRender();
+  }
+  const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/webp', 0.82));
+  return blob?.type === 'image/webp' ? Array.from(new Uint8Array(await blob.arrayBuffer())) : undefined;
 }

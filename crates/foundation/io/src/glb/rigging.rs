@@ -90,7 +90,13 @@ impl Writer {
                 self.joint_skin_slot
                     .insert((obj.name.clone(), bone.name.clone()), slot as u16);
                 joint_nodes.push(jnode_idx);
-                rest_inv_mats.push(rest_m.inverse().unwrap_or(Mat4::IDENTITY));
+                rest_inv_mats.push(
+                    armature
+                        .imported_inverse_binds
+                        .get(&bone.name)
+                        .map(|c| Mat4::from_cols(c[0], c[1], c[2], c[3]))
+                        .unwrap_or_else(|| rest_m.inverse().unwrap_or(Mat4::IDENTITY)),
+                );
             }
 
             self.armature_infos.insert(
@@ -100,6 +106,7 @@ impl Writer {
                     arm_world,
                     joint_nodes,
                     rest_inv_mats,
+                    imported_bind_space: !armature.imported_inverse_binds.is_empty(),
                 },
             );
             self.armature_order.push(obj.name.clone());

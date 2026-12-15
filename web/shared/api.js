@@ -1,4 +1,4 @@
-import { createMeshLoader } from '../features/viewport/mesh-cache.js';
+import { createProgressiveMeshLoader } from '../features/viewport/mesh-cache.js';
 /**
  * HTTP API client and WebSocket live-sync connection.
  */
@@ -57,7 +57,8 @@ export function connectWS({ onSceneUpdate }) {
   const ws = new WebSocket(`${proto}//${location.host}/ws?mesh=1`);
 
   let generation = 0;
-  const loadMeshes = createMeshLoader();
+  let initialMeshLoad = true;
+  const loadMeshes = createProgressiveMeshLoader();
   ws.onopen = () => {
     if (label) label.textContent = 'Live';
     if (badge) badge.className = 'live-badge';
@@ -76,13 +77,30 @@ export function connectWS({ onSceneUpdate }) {
     const msg = JSON.parse(ev.data);
     if (msg.type === 'scene_update') {
       const current = ++generation;
+      const start = performance.now();
+      if (initialMeshLoad) performance.mark('meteor-scene-metadata');
       try {
-        await loadMeshes(msg.scene);
+        await loadMeshes(msg.scene, () => {
+          if (current === generation) onSceneUpdate(msg, true);
+        });
       } catch (error) {
         if (current === generation) ws.close();
         return;
       }
-      if (current === generation) onSceneUpdate(msg);
+      if (current === generation) {
+        const uploaded = performance.now();
+        onSceneUpdate(msg);
+        if (initialMeshLoad && msg.scene.objects.some(object => object.render_mesh)) {
+          initialMeshLoad = false;
+          const processed = performance.now();
+          performance.measure('meteor-mesh-transfer-and-decode', { start, end: uploaded });
+          performance.measure('meteor-final-geometry', { start: uploaded, end: processed });
+          performance.measure('meteor-initial-scene', { start, end: processed });
+          requestAnimationFrame(() => requestAnimationFrame(() => {
+            performance.measure('meteor-first-complete-frame', { start, end: performance.now() });
+          }));
+        }
+      }
     }
   };
 }

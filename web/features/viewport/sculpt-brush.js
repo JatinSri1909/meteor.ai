@@ -13,6 +13,7 @@ export function queueDab(op, coords, activeCamera, sculptRadiusEl) {
       const rad = parseFloat(sculptRadiusEl?.value || '0.35') || 0.35;
       if (Math.hypot(p.x - last[0], p.y - last[1], p.z - last[2]) >= rad * 0.15) {
         op.points.push([p.x, p.y, p.z]);
+        op.onDab?.();
       }
     }
   };

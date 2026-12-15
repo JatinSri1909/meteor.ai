@@ -76,7 +76,7 @@ impl Chunk {
 }
 
 // MET1, then scalar counts in little endian. Keep byte flags last for alignment.
-fn encode(m: &RenderMesh) -> Vec<u8> {
+pub(super) fn encode(m: &RenderMesh) -> Vec<u8> {
     let counts = [
         m.positions.len() * 3,
         m.normals.len() * 3,

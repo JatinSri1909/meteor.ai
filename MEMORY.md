@@ -1,0 +1,26 @@
+# Meteor project memory
+
+Meteor is a Rust modeling engine with a BMesh kernel, an MCP and HTTP server, and a Three.js editor. See the [architecture and roadmap](docs/architecture-and-roadmap.md) for the subsystem boundaries and longer-term work.
+
+## Decisions
+
+- The Rust scene is authoritative. The editor uses revisioned binary meshes over HTTP with WebSocket scene metadata.
+- Modeling tools and recipes are public interfaces. Keep existing scene files readable and make each user gesture a coherent undo step.
+- Interactive recipe opening is for editing. Run a recipe with the CLI to generate its render and export outputs.
+
+## Editor workflows
+
+- Local projects use Meteor scene JSON in `projects/` or the directory set by `METEOR_PROJECT_DIR`. The project browser supports search, sorting, duplication, and recovery. Saves capture a WebP thumbnail from the editor camera.
+- OBJ and GLB uploads create native editable meshes. GLB import preserves inverse binds, vertex influences, morph positions, and named animation clips. The editor and View mode support clip selection, playback speed, looping, and scrubbing. Rotation and cubic spline channels are sampled into native tracks.
+- Large scenes load visible mesh revisions progressively, decode mesh batches in workers, batch compatible opaque meshes, and use simplified shading during navigation.
+
+## Performance reference
+
+Five hardware-accelerated Chrome runs on the AMD Radeon Direct3D 11 adapter gave Solstice a median of 0.37 seconds to first visible geometry, 1.26 seconds to completed mesh preparation, and 60 FPS during orbit and zoom at 1280 ? 800. Median navigation p95 frame time was 16.8 ms with 60 draw calls. The server was ready after 0.51 seconds. One preparation run took 2.01 seconds. Use `tests/viewport-benchmark.py` to repeat the hardware benchmark. Record SwiftShader results separately.
+
+## Current priorities
+
+- Verify large-scene startup and interaction with Solstice when the local fixture is available.
+- Validate imported animation fidelity for unusual files and continue measuring full-quality shader warmup independently from mesh preparation.
+
+Record durable decisions, verified limitations, and the next actionable work here as they change. Keep credentials and private session details out of this file.

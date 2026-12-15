@@ -26,6 +26,17 @@ impl Writer {
 
             match &obj.data {
                 ObjectData::Armature { .. } => continue,
+                ObjectData::Empty => {
+                    let (t, q, s) =
+                        decompose_trs(&(basis * scene.object_world_matrix(&obj.name) * basis_inv));
+                    let node = self.nodes.len();
+                    self.nodes.push(
+                        json!({"name": obj.name, "translation": t, "rotation": q, "scale": s}),
+                    );
+                    self.object_node_map.insert(obj.name.clone(), node);
+                    self.scene_nodes.push(node);
+                    continue;
+                }
                 ObjectData::Camera {
                     fov_deg,
                     ortho_height,
@@ -518,7 +529,11 @@ impl Writer {
                     } else {
                         let mut ibm_floats = Vec::with_capacity(arm_info.rest_inv_mats.len() * 16);
                         for rest_inv in &arm_info.rest_inv_mats {
-                            let inv_bind_zup = *rest_inv * rel_xf;
+                            let inv_bind_zup = if arm_info.imported_bind_space {
+                                *rest_inv
+                            } else {
+                                *rest_inv * rel_xf
+                            };
                             let inv_bind_yup = basis * inv_bind_zup * basis_inv;
                             for col in inv_bind_yup.cols {
                                 ibm_floats.extend_from_slice(&col);
@@ -549,6 +564,48 @@ impl Writer {
             self.nodes.push(node_json);
             self.scene_nodes.push(node_idx);
             self.object_node_map.insert(obj.name.clone(), node_idx);
+        }
+
+        for object in &scene.data.objects {
+            if matches!(
+                object.data,
+                ObjectData::Camera { .. } | ObjectData::Light { .. } | ObjectData::Armature { .. }
+            ) {
+                continue;
+            }
+            let Some(parent) = object
+                .parent
+                .as_ref()
+                .and_then(|name| self.object_node_map.get(name))
+                .copied()
+            else {
+                continue;
+            };
+            let Some(&child) = self.object_node_map.get(&object.name) else {
+                continue;
+            };
+            let transform = basis * object.local_matrix() * basis_inv;
+            let node = self.nodes[child].as_object_mut().unwrap();
+            if node.contains_key("matrix") {
+                node.insert(
+                    "matrix".into(),
+                    json!(transform.cols.into_iter().flatten().collect::<Vec<_>>()),
+                );
+            } else {
+                let (t, q, s) = decompose_trs(&transform);
+                node.insert("translation".into(), json!(t));
+                node.insert("rotation".into(), json!(q));
+                node.insert("scale".into(), json!(s));
+            }
+            self.nodes[parent]
+                .as_object_mut()
+                .unwrap()
+                .entry("children")
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .unwrap()
+                .push(json!(child));
+            self.scene_nodes.retain(|&node| node != child);
         }
 
         // Ensure unreferenced armatures still emit their rest skin

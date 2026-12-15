@@ -127,16 +127,22 @@ fn handle_connection(
         }
     }
 
+    let (path, query_str) = raw_target.split_once('?').unwrap_or((raw_target, ""));
     let content_len: usize = headers
         .get("content-length")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-    let mut body = vec![0u8; content_len.min(16 * 1024 * 1024)];
-    if !body.is_empty() {
-        reader.read_exact(&mut body)?;
+    let limit = if path == "/api/import" { 256 } else { 16 } * 1024 * 1024;
+    if content_len > limit {
+        return write_http_response(
+            &mut stream,
+            "413 Payload Too Large",
+            "application/json",
+            br#"{"ok":false,"error":"File exceeds the upload size limit"}"#,
+        );
     }
-
-    let (path, query_str) = raw_target.split_once('?').unwrap_or((raw_target, ""));
+    let mut body = vec![0u8; content_len];
+    reader.read_exact(&mut body)?;
 
     if method == "OPTIONS" {
         return write_http_response(&mut stream, "204 No Content", "text/plain", &[]);
@@ -161,6 +167,84 @@ fn handle_connection(
                 b"Unknown mesh revision",
             ),
         },
+        ("POST", "/api/meshes") => {
+            let paths = serde_json::from_slice::<Vec<String>>(&body).unwrap_or_default();
+            if paths.is_empty() || paths.len() > 32 {
+                return write_result(
+                    &mut stream,
+                    Err("Expected between 1 and 32 mesh revisions".into()),
+                );
+            }
+            let mut output = Vec::new();
+            for path in paths {
+                if let Some(bytes) = state.mesh_bytes(&path) {
+                    output.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                    output.extend_from_slice(&bytes);
+                } else {
+                    output.extend_from_slice(&0_u32.to_le_bytes());
+                }
+            }
+            write_http_response(&mut stream, "200 OK", "application/octet-stream", &output)
+        }
+        ("POST", "/api/preview") => {
+            let result = serde_json::from_slice::<Value>(&body)
+                .map_err(|e| e.to_string())
+                .and_then(|args| {
+                    state.preview_geometry(
+                        args["name"].as_str().unwrap_or(""),
+                        args["arguments"].clone(),
+                    )
+                });
+            match result {
+                Ok(bytes) => {
+                    write_http_response(&mut stream, "200 OK", "application/octet-stream", &bytes)
+                }
+                Err(error) => write_result(&mut stream, Err(error)),
+            }
+        }
+        ("GET", path) if path.starts_with("/api/project-thumbnail/") => {
+            match crate::projects::thumbnail(&path["/api/project-thumbnail/".len()..]) {
+                Some(bytes) => write_http_response(&mut stream, "200 OK", "image/webp", &bytes),
+                None => write_http_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "text/plain",
+                    b"Thumbnail not found",
+                ),
+            }
+        }
+        ("GET" | "POST", "/api/projects") => {
+            let result = if method == "GET" {
+                crate::projects::request(&state, &json!({}))
+            } else if headers.get("content-type").map(String::as_str) != Some("application/json") {
+                Err("Expected application/json".into())
+            } else {
+                serde_json::from_slice(&body)
+                    .map_err(|e| e.to_string())
+                    .and_then(|args| crate::projects::request(&state, &args))
+            };
+            write_result(&mut stream, result)
+        }
+        ("POST", "/api/import") => {
+            if headers.get("content-type").map(String::as_str) != Some("application/octet-stream") {
+                return write_result(&mut stream, Err("Expected a binary file upload".into()));
+            }
+            let params = parse_query(query_str);
+            let format = params.get("format").map(String::as_str).unwrap_or("");
+            let result = if format == "json" || params.get("replace").is_some_and(|v| v == "true") {
+                crate::projects::open_upload(
+                    &state,
+                    format,
+                    &body,
+                    params.get("discard").is_some_and(|v| v == "true"),
+                )
+            } else {
+                state
+                    .import_upload(format, &body)
+                    .map(|out| json!({"text":out.text, "data":out.data}))
+            };
+            write_result(&mut stream, result)
+        }
         ("GET", "/api/scene") => {
             let snap = state.viewport_snapshot_json();
             write_http_response(&mut stream, "200 OK", "application/json", snap.as_bytes())
@@ -271,6 +355,13 @@ fn handle_connection(
                     "text/plain",
                     e.as_bytes(),
                 ),
+            }
+        }
+        ("GET", "/api/export.json") => {
+            let data = state.scene.lock().unwrap().data.clone();
+            match serde_json::to_vec(&data) {
+                Ok(bytes) => write_http_response(&mut stream, "200 OK", "application/json", &bytes),
+                Err(error) => write_result(&mut stream, Err(error.to_string())),
             }
         }
         ("GET", "/api/export.obj") => {
@@ -445,4 +536,17 @@ fn read_ws_frame<R: Read>(r: &mut R) -> std::io::Result<Option<(u8, Vec<u8>)>> {
         }
     }
     Ok(Some((opcode, payload)))
+}
+
+fn write_result(stream: &mut TcpStream, result: Result<Value, String>) -> std::io::Result<()> {
+    let (status, body) = match result {
+        Ok(data) => ("200 OK", json!({"ok": true, "data": data})),
+        Err(error) => ("400 Bad Request", json!({"ok": false, "error": error})),
+    };
+    write_http_response(
+        stream,
+        status,
+        "application/json",
+        body.to_string().as_bytes(),
+    )
 }

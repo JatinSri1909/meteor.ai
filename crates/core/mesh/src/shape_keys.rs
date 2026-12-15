@@ -13,7 +13,7 @@ pub struct ShapeKey {
     #[serde(default = "default_one")]
     pub max: f32,
     /// Per-vertex position offsets keyed by `VertId.0`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "read_deltas")]
     pub deltas: BTreeMap<u32, [f32; 3]>,
 }
 
@@ -27,4 +27,19 @@ impl ShapeKey {
             deltas: BTreeMap::new(),
         }
     }
+}
+
+// Scene objects use internally tagged serde enums. Accept JSON object keys
+// explicitly so buffered deserialization still reads vertex IDs.
+fn read_deltas<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<u32, [f32; 3]>, D::Error> {
+    BTreeMap::<String, [f32; 3]>::deserialize(deserializer)?
+        .into_iter()
+        .map(|(key, value)| {
+            key.parse()
+                .map(|id| (id, value))
+                .map_err(serde::de::Error::custom)
+        })
+        .collect()
 }

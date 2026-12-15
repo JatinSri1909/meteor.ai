@@ -25,6 +25,7 @@ struct ExportedArmatureInfo {
     arm_world: Mat4,
     joint_nodes: Vec<usize>,
     rest_inv_mats: Vec<Mat4>,
+    imported_bind_space: bool,
 }
 
 #[derive(Default)]
@@ -45,6 +46,7 @@ struct Writer {
     gltf_textures: Vec<serde_json::Value>,
     anim_channels: Vec<serde_json::Value>,
     anim_samplers: Vec<serde_json::Value>,
+    animations: Vec<serde_json::Value>,
     object_node_map: HashMap<String, usize>,
     armature_infos: HashMap<String, ExportedArmatureInfo>,
     armature_order: Vec<String>,
@@ -58,10 +60,53 @@ pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, String> {
     out.materials(scene);
     out.rigging(scene);
     out.scene_nodes(scene);
-    out.animation_tracks(scene);
+    if scene.data.animation.clips.is_empty() {
+        out.animation_tracks(scene);
+        out.finish_animation("SceneAnimation");
+    } else {
+        let mut clip_scene = Scene::new();
+        clip_scene.data = scene.data.clone();
+        let tracks = &scene.data.animation.tracks;
+        for clip in &scene.data.animation.clips {
+            clip_scene.data.animation.tracks = tracks
+                .iter()
+                .filter_map(|track| {
+                    let mut keys: Vec<_> = track
+                        .keyframes
+                        .iter()
+                        .filter(|key| key.frame >= clip.start && key.frame <= clip.end)
+                        .cloned()
+                        .collect();
+                    if keys.is_empty() {
+                        return None;
+                    }
+                    for key in &mut keys {
+                        key.frame -= clip.start;
+                    }
+                    Some(animation::AnimationTrack {
+                        target: track.target.clone(),
+                        keyframes: keys,
+                    })
+                })
+                .collect();
+            out.animation_tracks(&clip_scene);
+            out.finish_animation(&clip.name);
+        }
+    }
     out.finish()
 }
 impl Writer {
+    fn finish_animation(&mut self, name: &str) {
+        if self.anim_channels.is_empty() {
+            self.anim_samplers.clear();
+            return;
+        }
+        self.animations.push(
+            json!({"name": name, "channels": std::mem::take(&mut self.anim_channels),
+            "samplers": std::mem::take(&mut self.anim_samplers)}),
+        );
+    }
+
     fn finish(mut self) -> Result<Vec<u8>, String> {
         let gltf_samplers = vec![json!({
             "magFilter": 9729,
@@ -98,12 +143,8 @@ impl Writer {
         if !self.gltf_skins.is_empty() {
             gltf_json["skins"] = json!(self.gltf_skins);
         }
-        if !self.anim_channels.is_empty() {
-            gltf_json["animations"] = json!([{
-                "name": "SceneAnimation",
-                "channels": self.anim_channels,
-                "samplers": self.anim_samplers
-            }]);
+        if !self.animations.is_empty() {
+            gltf_json["animations"] = json!(self.animations);
         }
         if !self.gltf_lights.is_empty() {
             gltf_json["extensions"] = json!({

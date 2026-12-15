@@ -190,3 +190,5 @@
 .hist-sub { font-size: 12px; }
 .panel-empty, .list-empty { padding: 14px; color: var(--muted); }
 .panel-empty h2 { color: var(--ink); margin: 0 0 3px; }
+
+.outliner-list.virtualized .outliner-item { height: 40px; overflow: hidden; }

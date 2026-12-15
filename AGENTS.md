@@ -1,12 +1,10 @@
-# Meteor
+# Developing Meteor
 
-Use the native modeling tools for geometry, sculpting, rendering, and export. Tool calls can run through MCP, the HTTP API, or a JSON command sequence with `meteor exec`.
+Read [MEMORY.md](MEMORY.md) before beginning work. Update it when a change affects project direction, architecture, workflows, or known limitations.
 
-1. Read the running server's schemas with MCP `tools/list`, HTTP `GET /api/tools`, or `meteor tools [name]` from the CLI.
-2. Call `get_scene_info` before editing an existing scene. Name the target object explicitly in modeling calls.
-3. Use the [native modeling guide](docs/native-modeling.md) for coordinates, camera settings, organic blockout, and how to take a sculpt point from a render.
-4. Render the result from relevant angles, then export with `export_model`.
-
-When testing local source changes, use `cargo run --release -p server -- tools` to build and discover the current tools. For large linear recipes run `cargo run --release -p server -- exec <steps.json> --fast`. In interactive sessions group scene changes with `execute_batch` and render after the transaction.
-
-Use `set_camera` and `view: "camera"` for reproducible framing. Prefer `add_instance` and `scatter_objects` for repeated objects. Use modeling tools to build the source geometry. The [roadmap](docs/architecture-and-roadmap.md) lists supported features and known limits.
+- Keep mesh topology in the mesh crate, scene and history in the scene crate, file adapters in I/O, and transport in the server. Follow the existing dependency direction.
+- Extend the web editor through its feature modules. Keep HTTP and WebSocket handling in shared services and viewport geometry in viewport modules.
+- Reuse native operations for modeling. Preserve undo, existing scene serialization, and MCP and HTTP compatibility. Update tool schemas when changing tool arguments.
+- Use focused diffs and keep generated models, local projects, logs, and build outputs out of commits.
+- Run cargo fmt checks, cargo test --workspace, and the applicable Node tests. Use a release build and the live viewport to verify rendering and responsiveness.
+- Follow [CONTRIBUTING.md](CONTRIBUTING.md) for pull requests and [docs/native-modeling.md](docs/native-modeling.md) when creating or reviewing models.

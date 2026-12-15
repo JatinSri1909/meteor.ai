@@ -1,6 +1,7 @@
 mod base64;
 mod http_ws;
 mod mcp;
+mod projects;
 mod tools;
 
 use serde_json::Value;
@@ -194,37 +195,23 @@ fn detect_web_dir() -> Option<PathBuf> {
 }
 
 fn load_into_scene(state: &EngineState, path: &str) -> Result<(), String> {
-    if path.to_ascii_lowercase().ends_with(".obj") {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(ext.as_str(), "obj" | "glb") {
         state
             .execute_tool(
                 "import_file",
-                serde_json::json!({ "format": "obj", "path": path }),
+                serde_json::json!({ "format": ext, "path": path }),
             )
             .map(|_| ())
     } else {
         let content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         if content.trim_start().starts_with('[') {
-            let steps: Vec<Value> = serde_json::from_str(&content).map_err(|e| e.to_string())?;
-            // Startup replay has no connected clients. Keep normal history semantics for
-            // recipes that address undo, redo or checkpoints.
-            let mut startup = EngineState::new();
-            if !steps
-                .iter()
-                .any(|step| matches!(step["name"].as_str(), Some("undo" | "redo" | "checkpoint")))
-            {
-                startup.scene.get_mut().unwrap().disable_history();
-            }
-            for (idx, step) in steps.into_iter().enumerate() {
-                let name = step.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let args = step
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or(Value::Object(Default::default()));
-                startup
-                    .execute_tool(name, args)
-                    .map_err(|e| format!("step {} ({}): {}", idx + 1, name, e))?;
-            }
-            state.scene.lock().unwrap().data = startup.scene.into_inner().unwrap().data;
+            let data = replay_for_editor(&content, true)?;
+            state.scene.lock().unwrap().data = data;
             Ok(())
         } else {
             state
@@ -235,4 +222,76 @@ fn load_into_scene(state: &EngineState, path: &str) -> Result<(), String> {
                 .map(|_| ())
         }
     }
+}
+
+pub(crate) fn replay_for_editor(
+    content: &str,
+    allow_files: bool,
+) -> Result<meteor::scene::SceneData, String> {
+    let started = std::time::Instant::now();
+    let steps: Vec<Value> = serde_json::from_str(content).map_err(|e| e.to_string())?;
+    fn references_file(value: &Value) -> bool {
+        match value {
+            Value::Object(fields) => fields.iter().any(|(key, value)| {
+                (matches!(key.as_str(), "path" | "hdr_path") && value.is_string())
+                    || references_file(value)
+            }),
+            Value::Array(values) => values.iter().any(references_file),
+            _ => false,
+        }
+    }
+
+    let cacheable = !steps.iter().any(|step| {
+        !matches!(
+            step["name"].as_str(),
+            Some("render_viewport" | "export_model")
+        ) && (matches!(step["name"].as_str(), Some("execute_batch" | "import_file"))
+            || references_file(step))
+    });
+    if !allow_files && !cacheable {
+        return Err("Open recipes with external file references using meteor serve --load.".into());
+    }
+
+    // BMesh scene data clones share their backing storage. A disk JSON cache is much
+    // larger than the recipe and was slower to deserialize than replaying it.
+    static LAST_RECIPE: std::sync::Mutex<Option<(String, meteor::scene::SceneData)>> =
+        std::sync::Mutex::new(None);
+    if cacheable {
+        if let Some((source, data)) = LAST_RECIPE.lock().unwrap().as_ref() {
+            if source == content {
+                eprintln!(
+                    "Opened cached interactive recipe in {:.2?}",
+                    started.elapsed()
+                );
+                return Ok(data.clone());
+            }
+        }
+    }
+
+    let mut scene = meteor::scene::Scene::new();
+    if !steps.iter().any(|step| {
+        matches!(
+            step["name"].as_str(),
+            Some("undo" | "redo" | "checkpoint" | "restore_checkpoint")
+        )
+    }) {
+        scene.disable_history();
+    }
+    for (idx, step) in steps.into_iter().enumerate() {
+        let name = step["name"].as_str().unwrap_or("");
+        if matches!(name, "export_model" | "render_viewport" | "get_scene_info") {
+            continue;
+        }
+        let args = step
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        tools::dispatch_tool(&mut scene, name, args)
+            .map_err(|e| format!("step {} ({name}): {e}", idx + 1))?;
+    }
+    eprintln!("Built interactive recipe in {:.2?}", started.elapsed());
+    if cacheable {
+        *LAST_RECIPE.lock().unwrap() = Some((content.to_owned(), scene.data.clone()));
+    }
+    Ok(scene.data)
 }

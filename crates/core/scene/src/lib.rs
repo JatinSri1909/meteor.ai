@@ -181,6 +181,8 @@ pub struct SceneSummary {
 pub struct ViewportObjectPayload {
     #[serde(default)]
     pub instance_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
     pub name: String,
     pub kind: String,
     pub visible: bool,

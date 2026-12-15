@@ -1,0 +1,10 @@
+name: Bug report
+description: Bug report for Meteor
+body:
+  - type: textarea
+    id: details
+    attributes:
+      label: Details
+      description: Steps to reproduce, expected and actual behavior, OS, browser, Meteor version, and relevant logs.
+    validations:
+      required: true

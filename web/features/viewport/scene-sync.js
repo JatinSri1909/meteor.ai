@@ -6,8 +6,8 @@ import * as THREE from 'three';
 import { acceleratePicking } from './picking.js';
 import { emit } from '../../shared/events.js';
 import { appState } from '../../shared/state.js';
-import { cursorRing, sceneGroup, renderer } from './engine.js';
-import { buildSurfaceGeoAndMat } from './materials.js';
+import { setSceneLoading, cursorRing, sceneGroup, renderer } from './engine.js';
+import { buildSurfaceGeoAndMat, releaseUnusedTextures } from './materials.js';
 import { syncSceneLightsAndEnv } from './lighting.js';
 import { frameScene } from './camera.js';
 
@@ -15,6 +15,11 @@ function disposeGroup(group) {
   const disposedGeo = new Set();
   const disposedMat = new Set();
   group.traverse((child) => {
+    if (child.isBatchedMesh) {
+      child.dispose();
+      child.material.dispose();
+      return;
+    }
     if (child.isInstancedMesh && typeof child.dispose === 'function') {
       child.dispose();
     }
@@ -48,6 +53,7 @@ function matrixFromColumns(c) {
 
 function buildArmatureGroup(obj) {
   const armGroup = new THREE.Group();
+  armGroup.userData.editingOverlay = true;
   armGroup.applyMatrix4(matrixFromColumns(obj.world_matrix));
   const boneLinePos = [];
   const headGeo = new THREE.SphereGeometry(0.035, 10, 8);
@@ -80,8 +86,29 @@ function buildArmatureGroup(obj) {
 }
 
 const nodes = new Map();
+const materialRevisions = new Map();
+let nextMaterialRevision = 0;
+
+function resolveMaterialRevisions(materials) {
+  const keys = new Map();
+  for (const [name, material] of Object.entries(materials)) {
+    let entry = materialRevisions.get(name);
+    if (entry?.material !== material) {
+      const signature = JSON.stringify(material);
+      const revision = entry?.signature === signature ? entry.revision : ++nextMaterialRevision;
+      entry = { material, signature, revision };
+      materialRevisions.set(name, entry);
+    }
+    keys.set(name, entry.revision);
+  }
+  for (const name of materialRevisions.keys()) if (!keys.has(name)) materialRevisions.delete(name);
+  return keys;
+}
+
+let needsInitialFrame = false;
 
 function wire(root, obj, rm) {
+  if (appState.viewMode) return;
   const edges = rm.wire_edges;
   if (!edges.length || appState.currentShading === 'solid') return;
   const full = obj.is_edit_target || appState.currentShading === 'wireframe';
@@ -129,7 +156,7 @@ function buildRoot(obj, rm, surface) {
     mesh.userData.objectName = obj.name;
     root.add(mesh);
   }
-  if (obj.is_edit_target && rm.vert_positions.length) {
+  if (!appState.viewMode && obj.is_edit_target && rm.vert_positions.length) {
     const colors = new Float32Array(rm.vert_positions.length);
     const selected = [1, 0.62, 0.04], idle = [0.42, 0.45, 0.52];
     rm.vert_selected.forEach((flag, i) => colors.set(flag ? selected : idle, 3 * i));
@@ -144,15 +171,39 @@ function buildRoot(obj, rm, surface) {
   return root;
 }
 
-export function rebuildThreeScene(payload, { syncModeAndGizmoUI }) {
+export function rebuildThreeScene(payload, { syncModeAndGizmoUI, partial = false, preview = false }) {
+  if (!preview) setSceneLoading(partial);
   const hadGeometry = sceneGroup.children.length > 0;
-  appState.latestState = payload;
+  if (!preview) appState.latestState = payload;
   cursorRing.position.set(...payload.cursor_location);
   let totalVerts = 0, totalTris = 0;
   const sources = new Map(payload.objects.map(obj => [obj.name, obj]));
   const batches = new Map();
+  const staticGroups = new Map();
+  const shouldBatch = (!partial || preview) && payload.objects.length >= 250 &&
+    (appState.viewMode || appState.currentShading === 'solid');
+  const staticMembers = new Set();
+  if (shouldBatch) {
+    for (const object of payload.objects) {
+      const mesh = object.render_mesh;
+      if (!mesh?.indices.length || !object.visible || object.is_active || object.is_edit_target ||
+          object.instance_source || !object.materials.length ||
+          matrixFromColumns(object.world_matrix).determinant() <= 0) continue;
+      const materials = object.materials.map(source => payload.materials[source.name] || source);
+      if (materials.some(material => material.transmission > 0 || material.base_color?.[3] < 0.999 ||
+          ['blend', 'mask'].includes(material.alpha_mode?.mode))) continue;
+      const key = JSON.stringify([materials.map(material => material.name), mesh.closed, mesh.uvs.length > 0,
+        mesh.material_indices[0]]);
+      if (!staticGroups.has(key)) staticGroups.set(key, []);
+      staticGroups.get(key).push(object);
+    }
+    for (const objects of staticGroups.values()) {
+      if (objects.length >= 8) for (const object of objects) staticMembers.add(object.name);
+    }
+  }
   const live = new Set();
-  const shading = appState.currentShading;
+  const shading = appState.viewMode ? 'solid' : appState.currentShading;
+  const materialKeys = resolveMaterialRevisions(payload.materials);
 
   function retain(id, rm, key, build) {
     live.add(id);
@@ -170,18 +221,20 @@ export function rebuildThreeScene(payload, { syncModeAndGizmoUI }) {
   for (const obj of payload.objects) {
     if (obj.instance_source) obj.render_mesh = sources.get(obj.instance_source)?.render_mesh;
     if (!obj.visible) continue;
-    if (obj.armature?.length) {
+    if (!appState.viewMode && obj.armature?.length) {
       retain('bones:' + obj.name, null, JSON.stringify([obj.armature, obj.world_matrix, obj.is_active]),
         () => buildArmatureGroup(obj));
     }
     const rm = obj.render_mesh;
     if (!rm) continue;
     obj.materials = obj.materials.map(m => payload.materials[m.name] || m);
+    obj.previewTextureSize = payload.objects.length >= 250 ? 128 : 256;
     totalVerts += rm.vert_positions.length / 3;
     totalTris += rm.indices.length / 3;
+    if (staticMembers.has(obj.name)) continue;
     const matrix = matrixFromColumns(obj.world_matrix);
     const surface = shading !== 'wireframe' && rm.indices.length > 0;
-    const batchable = surface && obj.instance_source && !obj.is_edit_target;
+    const batchable = surface && obj.instance_source && !obj.is_edit_target && !obj.is_active;
     if (batchable) {
       const id = 'batch:' + JSON.stringify([obj.instance_source, obj.materials.map(m => m.name)]);
       if (!batches.has(id)) batches.set(id, { obj, rm, matrices: [], names: [] });
@@ -190,8 +243,8 @@ export function rebuildThreeScene(payload, { syncModeAndGizmoUI }) {
       batch.names.push(obj.name);
       if (shading === 'solid') continue;
     }
-    const key = JSON.stringify([shading, obj.is_edit_target, obj.materials, !!batchable]);
-    const root = retain('object:' + obj.name, rm, key, () => buildRoot(obj, rm, surface && !batchable));
+    const key = JSON.stringify([shading, appState.viewMode, obj.is_edit_target, obj.previewTextureSize, obj.materials.map(m => materialKeys.get(m.name) || m.name), !!batchable]);
+    const root = retain('object:' + obj.name, rm, key, () => buildRoot(appState.viewMode ? { ...obj, is_edit_target: false } : obj, rm, surface && !batchable));
     const color = root.userData.wireColor;
     if (color) obj.is_active ? color.setRGB(0.09, 0.1, 0.12) : color.setRGB(0.22, 0.24, 0.28);
     if (!root.matrix.equals(matrix)) {
@@ -202,8 +255,69 @@ export function rebuildThreeScene(payload, { syncModeAndGizmoUI }) {
     }
   }
 
+  for (const [group, objects] of staticGroups) {
+    if (objects.length < 8) continue;
+    for (let offset = 0; offset < objects.length; offset += 128) {
+      const chunk = objects.slice(offset, offset + 128);
+      const id = `static:${group}:${offset}`;
+      const key = JSON.stringify(chunk[0].materials.map(material => materialKeys.get(material.name)));
+      const previous = nodes.get(id)?.rm;
+      const meshes = chunk.map(object => object.render_mesh);
+      const sameLayout = previous?.length === meshes.length && meshes.every((mesh, i) =>
+        mesh.positions.length === previous[i].positions.length && mesh.indices.length === previous[i].indices.length);
+      const reusable = sameLayout && nodes.get(id).key === key;
+      const batch = retain(id, reusable ? previous : meshes, key, () => {
+        const vertices = meshes.reduce((sum, mesh) => sum + mesh.positions.length / 3, 0);
+        const indices = meshes.reduce((sum, mesh) => sum + mesh.indices.length, 0);
+        let result;
+        for (const object of chunk) {
+          const existing = nodes.get('object:' + object.name);
+          const previousSurface = existing?.rm === object.render_mesh &&
+            existing.root.children.find(child => child.isMesh);
+          const { geo, mat } = previousSurface
+            ? { geo: previousSurface.geometry, mat: previousSurface.material.clone() }
+            : buildSurfaceGeoAndMat(object, object.render_mesh);
+          if (!result) {
+            result = new THREE.BatchedMesh(chunk.length, vertices, indices, mat);
+            result.castShadow = result.receiveShadow = true;
+            result.frustumCulled = false;
+            result.perObjectFrustumCulled = true;
+            result.userData.instanceNames = [];
+          } else {
+            mat.dispose();
+          }
+          const instance = result.addInstance(result.addGeometry(geo));
+          if (!previousSurface) geo.dispose();
+          result.userData.instanceNames[instance] = object.name;
+        }
+        return result;
+      });
+      if (reusable) {
+        chunk.forEach((object, index) => {
+          if (meshes[index] === previous[index]) return;
+          const { geo, mat } = buildSurfaceGeoAndMat(object, meshes[index]);
+          batch.setGeometryAt(index, geo);
+          geo.dispose();
+          mat.dispose();
+          renderer.shadowMap.needsUpdate = true;
+        });
+        nodes.get(id).rm = meshes;
+      }
+      const old = new THREE.Matrix4();
+      chunk.forEach((object, i) => {
+        batch.userData.instanceNames[i] = object.name;
+        const next = matrixFromColumns(object.world_matrix);
+        batch.getMatrixAt(i, old);
+        if (!next.equals(old)) {
+          batch.setMatrixAt(i, next);
+          renderer.shadowMap.needsUpdate = true;
+        }
+      });
+    }
+  }
+
   for (const [id, { obj, rm, names, matrices }] of batches) {
-    const mesh = retain(id, rm, JSON.stringify([names.length, obj.materials]), () => {
+    const mesh = retain(id, rm, JSON.stringify([names.length, obj.materials.map(m => materialKeys.get(m.name) || m.name)]), () => {
       const { geo, mat } = buildSurfaceGeoAndMat(obj, rm);
       const batch = new THREE.InstancedMesh(geo, mat, names.length);
       batch.userData.instanceSource = obj.instance_source;
@@ -246,8 +360,56 @@ export function rebuildThreeScene(payload, { syncModeAndGizmoUI }) {
   document.getElementById('viewport-empty').hidden = payload.objects.length > 0;
   const hasGeometry = sceneGroup.children.length > 0;
   document.getElementById('btn-frame-scene').disabled = !hasGeometry;
-  if (hasGeometry && !hadGeometry) frameScene();
+  if (hasGeometry && !hadGeometry) {
+    needsInitialFrame = partial;
+    frameScene();
+  } else if (needsInitialFrame && !partial && hasGeometry) {
+    needsInitialFrame = false;
+    frameScene();
+  }
 
   syncSceneLightsAndEnv(payload);
-  emit('scene:updated', payload);
+  if (!partial) {
+    releaseUnusedTextures(sceneGroup);
+    emit('scene:updated', payload);
+  }
+}
+
+export function previewObjectTransform(payload, name, next) {
+  const byName = new Map(payload.objects.map(object => [object.name, object]));
+  const active = byName.get(name);
+  if (!active) return;
+  const delta = next.clone().multiply(matrixFromColumns(active.world_matrix).invert());
+  for (const object of payload.objects) {
+    let ancestor = object;
+    while (ancestor && ancestor.name !== name) ancestor = byName.get(ancestor.parent);
+    if (!ancestor) continue;
+    const matrix = delta.clone().multiply(matrixFromColumns(object.world_matrix));
+    const root = nodes.get('object:' + object.name)?.root;
+    if (root) {
+      root.matrix.copy(matrix);
+      root.matrixWorldNeedsUpdate = true;
+    }
+    if (!root || (object.instance_source && !object.is_active)) {
+      for (const node of nodes.values()) {
+        const index = node.root.userData.instanceNames?.indexOf(object.name) ?? -1;
+        if (index < 0) continue;
+        node.root.setMatrixAt(index, matrix);
+        if (node.root.instanceMatrix) {
+          node.root.instanceMatrix.needsUpdate = true;
+          node.root.computeBoundingSphere();
+        }
+        break;
+      }
+    }
+  }
+}
+
+export function previewGeometry(payload, name, mesh, syncModeAndGizmoUI) {
+  if (!payload) return;
+  const objects = payload.objects.map(object => ({
+    ...object,
+    render_mesh: object.name === name && mesh ? mesh : object.render_mesh,
+  }));
+  rebuildThreeScene({ ...payload, objects }, { syncModeAndGizmoUI, partial: true, preview: true });
 }

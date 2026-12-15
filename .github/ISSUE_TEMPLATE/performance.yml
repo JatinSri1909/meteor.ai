@@ -1,0 +1,10 @@
+name: Performance report
+description: Performance report for Meteor
+body:
+  - type: textarea
+    id: details
+    attributes:
+      label: Details
+      description: Include scene size, hardware, browser, release or debug build, timings, and reproduction steps.
+    validations:
+      required: true

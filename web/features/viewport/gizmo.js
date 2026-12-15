@@ -3,7 +3,17 @@ import { callTool } from '../../shared/api.js';
 import { appState } from '../../shared/state.js';
 import { controls, gizmoTarget, requestViewportRender, transformControls } from './engine.js';
 
-let gizmoStartPos = new THREE.Vector3();
+import { previewObjectTransform, previewGeometry } from './scene-sync.js';
+import { geometryGesture } from './gesture-preview.js';
+
+let drag;
+let frame = 0;
+let cancelling = false;
+const startPosition = new THREE.Vector3();
+const startOrientation = new THREE.Quaternion();
+const eulerDegrees = quaternion => new THREE.Euler().setFromQuaternion(quaternion, 'ZYX')
+  .toArray().slice(0, 3).map(THREE.MathUtils.radToDeg);
+const matrix = object => object ? new THREE.Matrix4().fromArray(object.world_matrix.flat()) : new THREE.Matrix4();
 let editSelectionCenter = null;
 
 export function syncModeAndGizmoUI(payload) {
@@ -34,7 +44,8 @@ export function syncModeAndGizmoUI(payload) {
   document.getElementById('edit-select-group')?.classList.toggle('hidden', !isEdit);
   document.getElementById('btn-box-select')?.classList.toggle('hidden', !isEdit);
 
-  if (!payload || isSculpt || appState.gizmoMode === 'off') {
+  if (appState.gizmoDragging) return;
+  if (appState.viewMode || !payload || isSculpt || appState.gizmoMode === 'off') {
     transformControls.detach();
     return;
   }
@@ -64,7 +75,8 @@ export function syncModeAndGizmoUI(payload) {
     }
     editSelectionCenter = sum.multiplyScalar(1 / cnt);
     gizmoTarget.position.copy(editSelectionCenter);
-    gizmoTarget.rotation.set(0, 0, 0);
+    wm.decompose(new THREE.Vector3(), gizmoTarget.quaternion, new THREE.Vector3());
+    transformControls.setSpace('local');
     gizmoTarget.scale.set(1, 1, 1);
     transformControls.attach(gizmoTarget);
   } else {
@@ -73,64 +85,90 @@ export function syncModeAndGizmoUI(payload) {
       transformControls.detach();
       return;
     }
-    const loc = active.location || [0, 0, 0];
-    const rot = active.rotation_deg || [0, 0, 0];
-    const scl = active.scale || [1, 1, 1];
-    gizmoTarget.position.set(loc[0], loc[1], loc[2]);
-    gizmoTarget.rotation.set(
-      (rot[0] * Math.PI) / 180,
-      (rot[1] * Math.PI) / 180,
-      (rot[2] * Math.PI) / 180,
-      'XYZ'
-    );
-    gizmoTarget.scale.set(scl[0], scl[1], scl[2]);
+    matrix(active).decompose(gizmoTarget.position, gizmoTarget.quaternion, gizmoTarget.scale);
+    transformControls.setSpace('local');
     transformControls.attach(gizmoTarget);
   }
 }
 
-export function initGizmo() {
 
-  transformControls.addEventListener('dragging-changed', (ev) => {
-    appState.gizmoDragging = Boolean(ev.value);
+function argumentsFor(current) {
+  if (current.tool === 'transform_selection') {
+    const shift = gizmoTarget.position.clone().sub(startPosition);
+    const inverse = matrix(current.object).invert();
+    const origin = new THREE.Vector3().applyMatrix4(inverse);
+    const translate = shift.applyMatrix4(inverse).sub(origin).toArray();
+    const rotate = startOrientation.clone().invert().multiply(gizmoTarget.quaternion);
+    return { object: current.object.name, translate, rotate_deg: eulerDegrees(rotate), scale: gizmoTarget.scale.toArray() };
+  }
+  gizmoTarget.updateMatrix();
+  const parent = current.payload.objects.find(object => object.name === current.object.parent);
+  const local = matrix(parent).invert().multiply(gizmoTarget.matrix);
+  const position = new THREE.Vector3(), quaternion = new THREE.Quaternion(), scale = new THREE.Vector3();
+  local.decompose(position, quaternion, scale);
+  return { object: current.object.name, location: position.toArray(), rotation_deg: eulerDegrees(quaternion), scale: scale.toArray() };
+}
+
+export function initGizmo() {
+  function stop(cancelled) {
+    if (!drag) return;
+    const current = drag;
+    drag = null;
+    cancelAnimationFrame(frame);
+    frame = 0;
+    gizmoTarget.updateMatrix();
+    const args = argumentsFor(current);
+    const unchanged = gizmoTarget.matrix.equals(current.startMatrix);
+    const valid = current.geometry ? current.geometry.stop() : appState.latestState === current.payload;
+    if (!cancelled && valid && !unchanged) {
+      callTool(current.tool, args).then(result => {
+        if (!result.ok) previewGeometry(appState.latestState, current.object.name, null, syncModeAndGizmoUI);
+      });
+    } else {
+      previewGeometry(appState.latestState, current.object.name, null, syncModeAndGizmoUI);
+    }
+  }
+
+  transformControls.addEventListener('dragging-changed', event => {
+    appState.gizmoDragging = Boolean(event.value);
     controls.enabled = !appState.gizmoDragging;
-    if (appState.gizmoDragging) {
-      gizmoStartPos.copy(gizmoTarget.position);
+    if (!event.value) {
+      stop(cancelling);
       return;
     }
-    const latestState = appState.latestState;
-    if (!latestState) return;
-    if (appState.interactionMode === 'edit' && latestState.mode === 'edit' && editSelectionCenter) {
-      const dx = gizmoTarget.position.x - gizmoStartPos.x;
-      const dy = gizmoTarget.position.y - gizmoStartPos.y;
-      const dz = gizmoTarget.position.z - gizmoStartPos.z;
-      const rx = (gizmoTarget.rotation.x * 180) / Math.PI;
-      const ry = (gizmoTarget.rotation.y * 180) / Math.PI;
-      const rz = (gizmoTarget.rotation.z * 180) / Math.PI;
-      const sx = gizmoTarget.scale.x;
-      const sy = gizmoTarget.scale.y;
-      const sz = gizmoTarget.scale.z;
-      if (
-        Math.hypot(dx, dy, dz) > 1e-4 ||
-        Math.hypot(rx, ry, rz) > 1e-3 ||
-        Math.hypot(sx - 1, sy - 1, sz - 1) > 1e-4
-      ) {
-        callTool('transform_selection', {
-          translate: [dx, dy, dz],
-          rotate_deg: [rx, ry, rz],
-          scale: [sx, sy, sz],
-        });
-      }
-    } else if (appState.interactionMode === 'object' && latestState.active_object) {
-      callTool('object_transform', {
-        object: latestState.active_object,
-        location: [gizmoTarget.position.x, gizmoTarget.position.y, gizmoTarget.position.z],
-        rotation_deg: [
-          (gizmoTarget.rotation.x * 180) / Math.PI,
-          (gizmoTarget.rotation.y * 180) / Math.PI,
-          (gizmoTarget.rotation.z * 180) / Math.PI,
-        ],
-        scale: [gizmoTarget.scale.x, gizmoTarget.scale.y, gizmoTarget.scale.z],
-      });
-    }
+    const payload = appState.latestState;
+    const object = payload?.objects.find(obj => obj.name === payload.active_object);
+    if (!object || appState.viewMode) return;
+    startPosition.copy(gizmoTarget.position);
+    startOrientation.copy(gizmoTarget.quaternion);
+    gizmoTarget.updateMatrix();
+    const tool = appState.interactionMode === 'edit' ? 'transform_selection' : 'object_transform';
+    drag = { payload, object, tool, startMatrix: gizmoTarget.matrix.clone() };
+    if (tool === 'transform_selection') drag.geometry = geometryGesture(payload, object.name, tool, syncModeAndGizmoUI);
   });
+
+  transformControls.addEventListener('objectChange', () => {
+    if (!drag || frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      if (!drag || appState.latestState !== drag.payload) return;
+      if (drag.geometry) {
+        drag.geometry.update(argumentsFor(drag));
+      } else {
+        gizmoTarget.updateMatrix();
+        previewObjectTransform(drag.payload, drag.object.name, gizmoTarget.matrix);
+        requestViewportRender();
+      }
+    });
+  });
+  function cancel() {
+    if (!drag) return;
+    cancelling = true;
+    transformControls.reset();
+    transformControls.pointerUp(null);
+    cancelling = false;
+  }
+  window.addEventListener('blur', cancel);
+  window.addEventListener('pointercancel', cancel);
+  window.addEventListener('keydown', event => { if (event.key === 'Escape') cancel(); });
 }

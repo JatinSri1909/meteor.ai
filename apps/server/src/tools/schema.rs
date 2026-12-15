@@ -452,11 +452,11 @@ pub fn mcp_tool_definitions() -> Value {
         }),
         json!({
             "name": "import_file",
-            "description": "Import a Wavefront .obj mesh or saved .json scene file.",
+            "description": "Import a Wavefront OBJ, binary glTF GLB, or saved JSON scene.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "format": { "type": "string", "enum": ["obj", "json"] },
+                    "format": { "type": "string", "enum": ["obj", "glb", "json"] },
                     "path": { "type": "string" }
                 },
                 "required": ["format", "path"]

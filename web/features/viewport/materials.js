@@ -55,9 +55,27 @@ function voronoiF12D(x, y, randomness, seed) {
 
 const texCache = new Map();
 
-export function getProceduralTexture(matDef) {
+export function releaseUnusedTextures(group) {
+  const used = new Set();
+  group.traverse(object => {
+    const materials = Array.isArray(object.material) ? object.material : [object.material];
+    for (const material of materials) {
+      if (!material) continue;
+      for (const texture of [material.map, material.normalMap, material.bumpMap]) {
+        if (texture) used.add(texture);
+      }
+    }
+  });
+  for (const [key, texture] of texCache) {
+    if (used.has(texture)) continue;
+    texture.dispose();
+    texCache.delete(key);
+  }
+}
+
+export function getProceduralTexture(matDef, size = 256) {
   if (!matDef || !matDef.texture) return null;
-  const key = JSON.stringify({ c: matDef.base_color, t: matDef.texture });
+  const key = JSON.stringify({ c: matDef.base_color, t: matDef.texture, size });
   if (texCache.has(key)) return texCache.get(key);
 
   if (matDef.texture.kind === 'image') {
@@ -70,7 +88,6 @@ export function getProceduralTexture(matDef) {
     return map;
   }
 
-  const size = 256;
   const cvs = document.createElement('canvas');
   cvs.width = size;
   cvs.height = size;
@@ -147,7 +164,7 @@ export function buildSurfaceGeoAndMat(obj, rm) {
   const colors = new Float32Array(pos.length);
 
   const texturedMat = (obj.materials || []).find((m) => m && m.texture);
-  const texMap = texturedMat ? getProceduralTexture(texturedMat) : null;
+  const texMap = texturedMat ? getProceduralTexture(texturedMat, obj.previewTextureSize) : null;
 
   const triCount = rm.indices.length / 3;
   const vertColorSet = new Uint8Array(pos.length / 3);
@@ -156,9 +173,10 @@ export function buildSurfaceGeoAndMat(obj, rm) {
     const m = obj.materials[mi] || { base_color: [0.76, 0.78, 0.82, 1.0] };
     const sel = obj.is_edit_target && rm.face_selected[t];
     const useTex = Boolean(m.texture && texMap);
-    const baseR = useTex ? 1.0 : m.base_color[0];
-    const baseG = useTex ? 1.0 : m.base_color[1];
-    const baseB = useTex ? 1.0 : m.base_color[2];
+    const bakedColor = useTex && m.texture.kind !== 'image';
+    const baseR = bakedColor ? 1.0 : m.base_color[0];
+    const baseG = bakedColor ? 1.0 : m.base_color[1];
+    const baseB = bakedColor ? 1.0 : m.base_color[2];
     const r = sel ? baseR * 0.4 + 0.6 : baseR;
     const g = sel ? baseG * 0.4 + 0.36 : baseG;
     const b = sel ? baseB * 0.4 + 0.04 : baseB;
@@ -187,16 +205,16 @@ export function buildSurfaceGeoAndMat(obj, rm) {
 
   const firstMat = texturedMat || obj.materials[rm.material_indices[0]] || obj.materials[0] || { metallic: 0.0, roughness: 0.5 };
   const normalTex = firstMat.normal_map
-    ? getProceduralTexture({ base_color: [0.5, 0.5, 1.0, 1.0], texture: firstMat.normal_map })
+    ? getProceduralTexture({ base_color: [0.5, 0.5, 1.0, 1.0], texture: firstMat.normal_map }, obj.previewTextureSize)
     : null;
   const bumpTex = firstMat.bump_map
-    ? getProceduralTexture({ base_color: [1.0, 1.0, 1.0, 1.0], texture: firstMat.bump_map })
+    ? getProceduralTexture({ base_color: [1.0, 1.0, 1.0, 1.0], texture: firstMat.bump_map }, obj.previewTextureSize)
     : null;
-  const alphaMode = firstMat.alpha_mode || { kind: 'opaque' };
+  const alphaMode = firstMat.alpha_mode || { mode: 'opaque' };
   const baseAlpha = firstMat.base_color ? (firstMat.base_color[3] ?? 1.0) : 1.0;
   const transmission = firstMat.transmission ?? 0.0;
-  const isBlend = alphaMode.kind === 'blend' || (alphaMode.kind === 'opaque' && baseAlpha < 0.999);
-  const isMask = alphaMode.kind === 'mask';
+  const isBlend = (alphaMode.mode || alphaMode.kind) === 'blend' || ((alphaMode.mode || alphaMode.kind) === 'opaque' && baseAlpha < 0.999);
+  const isMask = (alphaMode.mode || alphaMode.kind) === 'mask';
 
   const physical = transmission > 0 || firstMat.subsurface > 0;
   const Material = physical ? THREE.MeshPhysicalMaterial : THREE.MeshStandardMaterial;

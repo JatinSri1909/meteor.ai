@@ -31,6 +31,52 @@
         </span>
         <span class="brand-title">Meteor<span> Studio</span></span>
       </div>
+      <div class="project-menu-wrap">
+        <button id="project-menu" class="menu-trigger" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="project-dropdown">
+          <span>Project</span>
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="6 9 12 15 18 9"/>
+          </svg>
+        </button>
+        <div id="project-dropdown" class="menu-dropdown" role="menu" aria-labelledby="project-menu" hidden>
+          <button class="menu-item" type="button" role="menuitem" data-menu-action="new">
+            <span>New Project…</span>
+          </button>
+          <button class="menu-item" type="button" role="menuitem" data-menu-action="open">
+            <span>Open Project…</span>
+          </button>
+          <button class="menu-item" type="button" role="menuitem" data-menu-action="import">
+            <span>Open File…</span>
+          </button>
+          <div class="menu-sep" role="separator"></div>
+          <button class="menu-item" type="button" role="menuitem" data-menu-action="save">
+            <span>Save</span>
+            <kbd class="menu-kbd">Ctrl+S</kbd>
+          </button>
+          <button class="menu-item" type="button" role="menuitem" data-menu-action="save_as">
+            <span>Save As…</span>
+            <kbd class="menu-kbd">Ctrl+Shift+S</kbd>
+          </button>
+          <div class="menu-sep" role="separator"></div>
+          <button class="menu-item" type="button" role="menuitem" data-menu-action="rename">
+            <span>Rename…</span>
+          </button>
+          <button class="menu-item" type="button" role="menuitem" data-menu-action="duplicate">
+            <span>Duplicate…</span>
+          </button>
+          <button class="menu-item" type="button" role="menuitem" data-menu-action="recover" hidden>
+            <span>Recover Autosave</span>
+          </button>
+          <div class="menu-sep" role="separator"></div>
+          <button class="menu-item" type="button" role="menuitem" data-menu-action="browse">
+            <span>Manage Projects…</span>
+          </button>
+        </div>
+      </div>
+      <span id="header-project-name" class="header-project-name is-unnamed" title="Untitled">Untitled</span>
+      <button id="import-model" class="tb-btn">Import</button>
+      <button id="cancel-import" class="tb-btn" hidden>Cancel upload</button>
+      <input id="model-file" type="file" accept=".obj,.glb,.json" hidden />
       <div id="ws-status" class="live-badge off" role="status">
         <span class="live-dot"></span>
         <span class="live-text">Offline</span>
@@ -38,6 +84,9 @@
     </div>
 
     <div class="topbar-center">
+      <button id="view-mode" class="tb-btn" aria-pressed="false">View</button>
+      <button id="view-fullscreen" class="tb-btn view-control">Fullscreen</button>
+      <select id="view-camera" class="cmd-select view-control" aria-label="Scene cameras"></select>
       <div class="segmented" role="group" aria-label="Interaction mode">
         <button id="mode-object" class="seg-btn active" data-mode="object">Object</button>
         <button id="mode-edit" class="seg-btn" data-mode="edit">Edit</button>
@@ -87,6 +136,12 @@
         </svg>
         <span>Quad view</span>
       </button>
+      <a class="tb-btn" href="/api/export.json" download="scene.json" aria-label="Export JSON">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
+        </svg>
+        <span>JSON</span>
+      </a>
       <a class="tb-btn" href="/api/export.obj" download="model.obj" aria-label="Export OBJ">
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
@@ -236,6 +291,9 @@
         <button id="anim-play-btn" class="tl-play-btn" title="Play or pause animation" aria-label="Play Animation">▶</button>
         <input id="anim-frame-slider" class="tl-slider" type="range" min="0" max="120" step="1" value="0" aria-label="Timeline frame" />
         <span id="anim-frame-readout" class="tl-readout">Frame 0 / 120</span>
+        <select id="anim-clip" aria-label="Animation clip" hidden></select>
+        <select id="anim-speed" aria-label="Playback speed"><option value="0.5">0.5?</option><option value="1" selected>1?</option><option value="2">2?</option></select>
+        <label class="view-control"><input id="anim-loop" type="checkbox" checked /> Loop</label>
         <span id="anim-fps-badge" class="tl-fps">24 fps</span>
       </div>
 
@@ -394,5 +452,29 @@
   </main>
 
   <script type="module" src="/main.js"></script>
+  <dialog id="project-dialog" aria-labelledby="project-title">
+    <h2 id="project-title">Projects</h2>
+    <p id="project-status" role="status"></p>
+    <label>Project name <input id="project-name" maxlength="80" /></label>
+    <div class="project-filters">
+      <input id="project-search" type="search" placeholder="Search projects" aria-label="Search projects" />
+      <select id="project-scope" aria-label="Project collection"><option value="all">All projects</option><option value="recent">Recent projects</option></select>
+      <select id="project-sort" aria-label="Sort projects"><option value="recent">Recently opened</option><option value="modified">Last modified</option><option value="name">Name</option></select>
+    </div>
+    <div id="project-list" role="group" aria-label="Saved projects"></div>
+    <div id="project-actions">
+      <button class="tb-btn" type="button" data-project="new">New</button>
+      <button class="tb-btn" type="button" data-project="open">Open</button>
+      <button class="tb-btn" type="button" data-project="save">Save</button>
+      <button class="tb-btn" type="button" data-project="save_as">Save As</button>
+      <button class="tb-btn" type="button" data-project="rename">Rename</button>
+      <button class="tb-btn" type="button" data-project="duplicate">Duplicate</button>
+      <button class="tb-btn" type="button" data-project="delete">Delete</button>
+      <button class="tb-btn" type="button" data-project="recover" hidden>Recover</button>
+      <button class="tb-btn" type="button" data-project="import">Open file</button>
+      <button class="tb-btn" type="button" data-project="cancel_upload" hidden>Cancel upload</button>
+      <button class="tb-btn" type="button" data-project="close">Close</button>
+    </div>
+  </dialog>
 </body>
 </html>

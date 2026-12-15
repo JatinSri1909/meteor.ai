@@ -9,9 +9,11 @@ description.workspace = true
 workspace = true
 
 [dependencies]
+gltf = { version = "1.4", default-features = false, features = ["utils", "names", "extensions"] }
 math.workspace = true
 assets.workspace = true
 mesh.workspace = true
 animation.workspace = true
 scene.workspace = true
 serde_json.workspace = true
+image.workspace = true

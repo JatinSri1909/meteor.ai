@@ -18,8 +18,11 @@ import { hasHdrEnv } from './features/viewport/lighting.js';
 import { rebuildThreeScene } from './features/viewport/scene-sync.js';
 import { initInteractions, syncModeAndGizmoUI } from './features/viewport/interactions.js';
 
-function syncScene(payload) {
-  rebuildThreeScene(payload, { syncModeAndGizmoUI });
+import { initProjects } from './features/projects/projects.js';
+import { initViewMode } from './features/viewport/view-mode.js';
+
+function syncScene(payload, partial = false) {
+  rebuildThreeScene(payload, { syncModeAndGizmoUI, partial });
 }
 
 initShell();
@@ -33,10 +36,12 @@ initRenderPanel();
 initTimeline();
 initQuadModal();
 initInteractions({ onShadingChange: syncScene });
+initProjects();
+initViewMode(syncScene);
 
 connectWS({
-  onSceneUpdate: (msg) => {
-    syncScene(msg.scene);
-    if (msg.tool_log) emit('tool_log:updated', msg.tool_log);
+  onSceneUpdate: (msg, partial) => {
+    syncScene(msg.scene, partial);
+    if (!partial && msg.tool_log) emit('tool_log:updated', msg.tool_log);
   },
 });

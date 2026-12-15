@@ -75,7 +75,11 @@ pub fn apply_armature_skinning(
     let skin_mats = armature.skinning_matrices();
     let arm_inv = armature_world.inverse().unwrap_or(Mat4::IDENTITY);
     let mesh_inv = mesh_world.inverse().unwrap_or(Mat4::IDENTITY);
-    let mesh_to_arm = arm_inv * *mesh_world;
+    let mesh_to_arm = if armature.imported_inverse_binds.is_empty() {
+        arm_inv * *mesh_world
+    } else {
+        Mat4::IDENTITY
+    };
     let arm_to_mesh = mesh_inv * *armature_world;
 
     let mut changed = false;

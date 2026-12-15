@@ -37,7 +37,7 @@ For agent onboarding and the sculpting workflow, see [AGENTS.md](AGENTS.md) and 
 Open `http://127.0.0.1:8765` in your browser. When testing local source changes, use `cargo run --release -p server -- serve --port 8765` so Cargo rebuilds if needed.
 
 #### Loading a scene at startup
-Load a saved scene (`.json`), modeling script (`[{ "name", "arguments" }, ...]`), or mesh (`.obj`) directly at startup with `--load` (aliases `--file`, `--model`):
+Load a saved scene (`.json`), modeling script (`[{ "name", "arguments" }, ...]`), or mesh (`.obj`, `.glb`) directly at startup with `--load` (aliases `--file`, `--model`):
 ```powershell
 cargo run --release -p server -- serve --port 8765 --load examples/sculpt_workflow.json
 ```
@@ -59,6 +59,20 @@ Open `http://127.0.0.1:8765` in your browser to use the live viewport.
    }
    ```
 3. **Drive the viewport from an MCP client** with `mcp --viewport-port 8765` (see Run Mode 2 below).
+
+### Editor files and projects
+
+Use **Import** or drop a file on the viewport to add an OBJ or GLB. **Projects ? Open file** opens a standalone model or Meteor JSON scene. Browser uploads support files up to 256 MiB. GLB import supports editable triangle meshes, hierarchy, transforms, and embedded base color and normal textures. GLB import also creates editable armatures, skin weights, shape keys, and named timeline clips. Rotation and cubic spline channels are sampled into native tracks. The timeline lets you select a clip, change playback speed, loop, and scrub.
+
+Use **Projects** to create, open, rename, or save local scenes. Meteor writes projects to `projects/` by default. Set `METEOR_PROJECT_DIR` before starting the server to use another directory. The editor periodically saves a recovery copy of unsaved changes. Save and Save As capture a thumbnail of the current camera without editing overlays. The project dialog includes search, sorting, and duplication.
+
+Use **View** or **V** to hide editing overlays. Orbit and zoom remain available. Animated Meteor scenes also show playback and scrubbing controls. Press **Escape** to return to the editor.
+
+Interactive loading of recipes skips render and export commands and keeps the most recent self-contained recipe in memory for repeat opens during the session. Use `meteor exec <steps.json> --fast` when you want the recipe to perform its render and export steps.
+
+Run `python tests/viewport-benchmark.py --chrome "<path-to-chrome>"` with Playwright installed to measure Solstice on hardware WebGL in Windows. Use `--software` for a separately labeled SwiftShader run.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development conventions and the [Code of Conduct](CODE_OF_CONDUCT.md) for community expectations. Meteor is licensed under [MIT](LICENSE).
 
 ### 2. MCP Server (with optional Live Viewport!)
 ```powershell

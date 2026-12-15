@@ -1,0 +1,10 @@
+name: Feature request
+description: Feature request for Meteor
+body:
+  - type: textarea
+    id: details
+    attributes:
+      label: Details
+      description: Describe the workflow, desired behavior, and a situation where it would help.
+    validations:
+      required: true

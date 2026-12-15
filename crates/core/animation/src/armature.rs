@@ -148,11 +148,17 @@ pub struct EvaluatedBone {
 pub struct Armature {
     #[serde(default)]
     pub bones: Vec<Bone>,
+    /// GLB inverse binds map directly from mesh coordinates into joint coordinates.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub imported_inverse_binds: HashMap<String, [[f32; 4]; 4]>,
 }
 
 impl Armature {
     pub fn new(bones: Vec<Bone>) -> Self {
-        Self { bones }
+        Self {
+            bones,
+            ..Self::default()
+        }
     }
 
     pub fn find_bone(&self, name: &str) -> Option<&Bone> {
@@ -276,7 +282,16 @@ impl Armature {
     pub fn evaluate_rest_matrices(&self) -> HashMap<String, Mat4> {
         self.bones
             .iter()
-            .map(|b| (b.name.clone(), b.rest_matrix()))
+            .map(|b| {
+                (
+                    b.name.clone(),
+                    if self.imported_inverse_binds.is_empty() {
+                        b.rest_matrix()
+                    } else {
+                        Mat4::IDENTITY
+                    },
+                )
+            })
             .collect()
     }
 
@@ -290,6 +305,11 @@ impl Armature {
                 .get(&b.name)
                 .and_then(|m| m.inverse())
                 .unwrap_or(Mat4::IDENTITY);
+            let r_inv = self
+                .imported_inverse_binds
+                .get(&b.name)
+                .map(|c| Mat4::from_cols(c[0], c[1], c[2], c[3]))
+                .unwrap_or(r_inv);
             let p = pose.get(&b.name).copied().unwrap_or(Mat4::IDENTITY);
             out.insert(b.name.clone(), p * r_inv);
         }

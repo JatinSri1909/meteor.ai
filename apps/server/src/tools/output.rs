@@ -401,31 +401,59 @@ pub(super) fn dispatch(scene: &mut Scene, name: &str, args: Value) -> Result<Too
                 .get("path")
                 .and_then(|v| v.as_str())
                 .ok_or("Missing import 'path'")?;
-            let content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-            match format {
-                "obj" => {
-                    let names = import_obj_into_scene(scene, &content, "ImportedObj")?;
-                    Ok(ToolOutput::ok(
-                        format!("Imported {} object(s) from {}", names.len(), path),
-                        json!({ "objects": names }),
-                        true,
-                    ))
-                }
-                "json" => {
-                    let data: SceneData = meteor::io::json_scene::decode(&content)?;
-                    data.render.validate()?;
-                    scene.push_undo("load_scene");
-                    scene.data = data;
-                    Ok(ToolOutput::ok(
-                        format!("Loaded scene JSON from {}", path),
-                        json!({ "object_count": scene.data.objects.len() }),
-                        true,
-                    ))
-                }
-                _ => Err(format!("Unsupported import format '{}'", format)),
-            }
+            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+            import_bytes(scene, format, &bytes)
         }
 
         _ => Err(format!("Unknown tool {name}")),
     }
+}
+
+pub(crate) fn import_bytes(
+    scene: &mut Scene,
+    format: &str,
+    bytes: &[u8],
+) -> Result<ToolOutput, String> {
+    if format == "json" {
+        let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+        let data = meteor::io::json_scene::decode(text)?;
+        scene.push_undo("import_json");
+        scene.data = data;
+        return Ok(ToolOutput::ok(
+            "Opened scene",
+            json!({"object_count": scene.data.objects.len()}),
+            true,
+        ));
+    }
+
+    let mut imported = Scene::new();
+    imported.data = scene.data.clone();
+    let (names, warnings) = match format {
+        "obj" => {
+            let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+            (
+                import_obj_into_scene(&mut imported, text, "ImportedObj")?,
+                Vec::new(),
+            )
+        }
+        "glb" => meteor::io::import_glb_into_scene(&mut imported, bytes)?,
+        _ => return Err(format!("Unsupported import format '{format}'")),
+    };
+    if names.is_empty() {
+        return Err("The file contains no importable geometry".into());
+    }
+    imported.data.mode = InteractionMode::Object;
+    imported.data.selected_objects = imported.data.active_object.iter().cloned().collect();
+    scene.push_undo(format!("import_{format}"));
+    scene.data = imported.data;
+    let mut message = format!("Imported {} object(s)", names.len());
+    if !warnings.is_empty() {
+        message.push_str(". ");
+        message.push_str(&warnings.join(" "));
+    }
+    Ok(ToolOutput::ok(
+        message,
+        json!({"objects": names, "warnings": warnings}),
+        true,
+    ))
 }

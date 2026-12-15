@@ -17,6 +17,7 @@ import { frameScene, setCameraView } from './camera.js';
 
 import { initGizmo, syncModeAndGizmoUI } from './gizmo.js';
 import { collectPickableMeshes, ndcFromEvent } from './picking.js';
+import { geometryGesture } from './gesture-preview.js';
 import { queueDab, flushDab } from './sculpt-brush.js';
 export { syncModeAndGizmoUI };
 let pointerOp = null;
@@ -83,6 +84,7 @@ export function initInteractions({ onShadingChange }) {
 
   window.addEventListener('keydown', (e) => {
     if (e.defaultPrevented || ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
+    if (appState.viewMode) return;
     const k = e.key.toLowerCase();
     if (k === 'g' || k === 'r' || k === 's') {
       const mode = k === 'g' ? 'translate' : k === 'r' ? 'rotate' : 'scale';
@@ -99,9 +101,35 @@ export function initInteractions({ onShadingChange }) {
   });
 
   const marqueeEl = document.getElementById('marquee-box');
+  function sculptArgs(op) {
+    return {
+      object: op.object,
+      brush: document.getElementById('sculpt-brush-select')?.value || 'draw',
+      points: op.points,
+      radius: parseFloat(sculptRadiusEl?.value || '0.35') || 0.35,
+      strength: parseFloat(sculptStrengthEl?.value || '0.5') || 0.5,
+      invert: Boolean(document.getElementById('sculpt-invert')?.checked) || op.ctrl,
+      symmetry_x: Boolean(document.getElementById('sculpt-symx')?.checked),
+      dyntopo: Boolean(document.getElementById('sculpt-dyntopo')?.checked),
+      world_space: true,
+    };
+  }
+
+  function cancelPointerOperation() {
+    if (!pointerOp) return;
+    const op = pointerOp;
+    flushDab();
+    pointerOp = null;
+    op.geometry?.stop();
+    controls.enabled = true;
+    marqueeEl?.classList.add('hidden');
+  }
+  renderer.domElement.addEventListener('pointercancel', cancelPointerOperation);
+  window.addEventListener('blur', cancelPointerOperation);
+  window.addEventListener('keydown', event => { if (event.key === 'Escape') cancelPointerOperation(); });
 
   renderer.domElement.addEventListener('pointerdown', (ev) => {
-    if (ev.button !== 0 || appState.gizmoDragging || ev.altKey) return;
+    if (appState.viewMode || ev.button !== 0 || appState.gizmoDragging || ev.altKey) return;
     const coords = ndcFromEvent(ev);
     const activeCamera = getActiveCamera();
     if (appState.interactionMode === 'sculpt' && appState.latestState?.active_object) {
@@ -110,7 +138,14 @@ export function initInteractions({ onShadingChange }) {
       if (hits.length > 0) {
         controls.enabled = false;
         const p = hits[0].point;
-        pointerOp = { kind: 'sculpt', startX: coords.px, startY: coords.py, points: [[p.x, p.y, p.z]], ctrl: ev.ctrlKey };
+        const payload = appState.latestState;
+        const object = payload.active_object;
+        const geometry = geometryGesture(payload, object, 'sculpt_stroke', syncModeAndGizmoUI);
+        pointerOp = { kind: 'sculpt', startX: coords.px, startY: coords.py,
+          points: [[p.x, p.y, p.z]], ctrl: ev.ctrlKey, object, geometry };
+        pointerOp.onDab = () => geometry.update(sculptArgs(pointerOp));
+        renderer.domElement.setPointerCapture(ev.pointerId);
+        pointerOp.onDab();
       }
       return;
     }
@@ -162,19 +197,7 @@ export function initInteractions({ onShadingChange }) {
     const activeCamera = getActiveCamera();
 
     if (op.kind === 'sculpt') {
-      if (op.points.length > 0 && latestState?.active_object) {
-        callTool('sculpt_stroke', {
-          object: latestState.active_object,
-          brush: document.getElementById('sculpt-brush-select')?.value || 'draw',
-          points: op.points,
-          radius: parseFloat(sculptRadiusEl?.value || '0.35') || 0.35,
-          strength: parseFloat(sculptStrengthEl?.value || '0.5') || 0.5,
-          invert: Boolean(document.getElementById('sculpt-invert')?.checked) || op.ctrl,
-          symmetry_x: Boolean(document.getElementById('sculpt-symx')?.checked),
-          dyntopo: Boolean(document.getElementById('sculpt-dyntopo')?.checked),
-          world_space: true,
-        });
-      }
+      if (op.geometry.stop()) callTool('sculpt_stroke', sculptArgs(op));
       return;
     }
 
@@ -242,7 +265,7 @@ export function initInteractions({ onShadingChange }) {
         if (hits.length > 0) {
           const h = hits[0];
           const objName = h.object.userData.instanceNames
-            ? h.object.userData.instanceNames[h.instanceId]
+            ? h.object.userData.instanceNames[h.instanceId ?? h.batchId]
             : h.object.userData.objectName;
           if (objName && objName !== latestState?.active_object) {
             callTool('object_ops', { operation: 'select_active', object: objName });

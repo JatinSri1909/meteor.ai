@@ -149,7 +149,16 @@ impl AnimationTrack {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnimationClip {
+    pub name: String,
+    pub start: f32,
+    pub end: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnimationData {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clips: Vec<AnimationClip>,
     #[serde(default = "default_frame_start")]
     pub current_frame: f32,
     #[serde(default = "default_frame_start")]
@@ -180,6 +189,7 @@ impl Default for AnimationData {
             frame_end: 60.0,
             fps: 24.0,
             tracks: Vec::new(),
+            clips: Vec::new(),
         }
     }
 }

@@ -99,3 +99,16 @@ Use pixel coordinates from that image at its original resolution. Set `camera.vi
 The returned `points` array contains world-space coordinates in input order. A miss is `null`. Replace missed pixels before constructing a brush path. The picker intersects the requested object's evaluated mesh, even if a different object is in front of it. Apply shape-changing modifiers before using those points on the base sculpt mesh. For a local region such as an eyelid or ear fold, render and pick again after changes that move the surface or alter the framing.
 
 Pass the picked coordinates as `sculpt_stroke.points` with `world_space: true`. Set `symmetry_x: false` for independent edits on each side. For Grab, use the picked point as the start and set the end to the start plus the intended displacement.
+
+## Agent workflow
+
+Use the native modeling tools for geometry, sculpting, rendering, and export. Tool calls can run through MCP, the HTTP API, or a JSON command sequence with `meteor exec`.
+
+1. Read the running server's schemas with MCP `tools/list`, HTTP `GET /api/tools`, or `meteor tools [name]` from the CLI.
+2. Call `get_scene_info` before editing an existing scene. Name the target object explicitly in modeling calls.
+3. Use the [native modeling guide](docs/native-modeling.md) for coordinates, camera settings, organic blockout, and how to take a sculpt point from a render.
+4. Render the result from relevant angles, then export with `export_model`.
+
+When testing local source changes, use `cargo run --release -p server -- tools` to build and discover the current tools. For large linear recipes run `cargo run --release -p server -- exec <steps.json> --fast`. In interactive sessions group scene changes with `execute_batch` and render after the transaction.
+
+Use `set_camera` and `view: "camera"` for reproducible framing. Prefer `add_instance` and `scatter_objects` for repeated objects. Use modeling tools to build the source geometry. The [roadmap](docs/architecture-and-roadmap.md) lists supported features and known limits.

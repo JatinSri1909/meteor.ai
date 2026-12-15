@@ -22,3 +22,5 @@ Thumbs.db
 *.patch.txt
 *.zip
 *_patch.txt
+# Local Meteor projects
+/projects/

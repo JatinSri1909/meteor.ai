@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 
 const source = await readFile(new URL('../web/features/viewport/mesh-cache.js', import.meta.url));
-const { createMeshLoader, decodeMesh } = await import('data:text/javascript;base64,' + source.toString('base64'));
+const { createMeshLoader, createProgressiveMeshLoader, decodeMesh } = await import('data:text/javascript;base64,' + source.toString('base64'));
 
 function fixture() {
   const buffer = new ArrayBuffer(85);
@@ -57,5 +57,49 @@ test('only fetch changed revisions and discard removed sources', async () => {
     assert.equal(requests.length, 3);
   } finally {
     globalThis.fetch = original;
+  }
+});
+
+test('progressive loading batches visible meshes and reuses unchanged revisions', async () => {
+  const oldFetch = globalThis.fetch;
+  const oldRAF = globalThis.requestAnimationFrame;
+  const calls = [];
+  globalThis.requestAnimationFrame = (callback) => setTimeout(callback, 0);
+  globalThis.fetch = async (url, options) => {
+    assert.equal(url, '/api/meshes');
+    const paths = JSON.parse(options.body);
+    calls.push(paths);
+    const model = new Uint8Array(fixture());
+    const output = new Uint8Array(paths.length * (model.length + 4));
+    const view = new DataView(output.buffer);
+    paths.forEach((_, i) => {
+      const offset = i * (model.length + 4);
+      view.setUint32(offset, model.length, true);
+      output.set(model, offset + 4);
+    });
+    return new Response(output);
+  };
+  try {
+    const load = createProgressiveMeshLoader();
+    const newScene = () => ({
+      objects: [
+        ...Array.from({ length: 27 }, (_, i) => ({ name: `Box ${i}`, visible: true, mesh_rev: '1' })),
+        { name: 'Unused', visible: false, mesh_rev: '2' },
+        { name: 'Source', visible: false, mesh_rev: '3' },
+        { name: 'Instance', visible: true, instance_source: 'Source' },
+      ],
+    });
+    const first = newScene();
+    await load(first, () => {});
+    assert.deepEqual(calls.map(paths => paths.length), [24, 4]);
+    assert.ok(first.objects[28].render_mesh);
+    assert.equal(first.objects[27].render_mesh, undefined);
+    const second = newScene();
+    await load(second, () => {});
+    assert.equal(calls.length, 2);
+    assert.equal(first.objects[28].render_mesh, second.objects[28].render_mesh);
+  } finally {
+    globalThis.fetch = oldFetch;
+    globalThis.requestAnimationFrame = oldRAF;
   }
 });

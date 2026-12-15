@@ -143,3 +143,10 @@ All core architecture and workflow items (`Editing and geometry`, `Sculpting & R
 ### H. Live Browser & Viewport QA
 - **End-to-End WebGL Verification:** Add automated headless-browser (Playwright/WebGL) test suites that render and inspect live Three.js viewport output against the CPU renderer.
 - **Interactive Tool Parity Checks:** Continuously verify interactive `Sculpt` strokes (`sculpt_stroke`), `TransformControls` gizmos (`object_transform`, `transform_selection`), `Edit`-mode click/box picking (`closest_to`, `box`), camera switching, and animation timeline scrubbing in a real browser environment.
+
+
+## Animated GLB interop
+
+The native importer maps GLB nodes to editable scene objects and creates armatures for skin bindings. Imported inverse binds use mesh-local input coordinates, while authored Meteor rigs retain their rest-pose skinning path. Imported morph positions become editable shape keys. Clip ranges and animation keys are serialized with scene data. GLB export writes named animations and preserves imported inverse binds.
+
+Viewport mesh buffers are decoded in workers for large scenes. The browser reuses unchanged revisions, renders a partial scene during loading, and batches compatible geometry for navigation.

@@ -1,12 +1,14 @@
 mod binary;
 mod edit_ops;
 mod modifiers;
-mod output;
+pub(crate) mod output;
 mod primitives_curves;
 mod scene_ops;
 mod schema;
 mod sculpt;
 use crate::base64::encode_base64;
+#[cfg(test)]
+use meteor::scene::SceneData;
 pub use schema::mcp_tool_definitions;
 mod production;
 mod rigging;
@@ -29,7 +31,7 @@ use meteor::modifiers::{
 };
 use meteor::primitives::PrimitiveSpec;
 use meteor::renderer::{pick_viewport_surface, render_scene_png, RenderOptions};
-use meteor::scene::{InteractionMode, LightKind, ObjectData, Scene, SceneData};
+use meteor::scene::{InteractionMode, LightKind, ObjectData, Scene};
 use meteor::sculpt::{
     apply_mask_operation, apply_sculpt_stroke, shrinkwrap_to_mesh, symmetrize_x,
     voxel_remesh_with_options, MaskOperation, SculptStrokeParams,
@@ -79,6 +81,8 @@ impl ToolOutput {
 
 pub struct EngineState {
     pub scene: Mutex<Scene>,
+    pub projects: Mutex<crate::projects::Library>,
+    pub revision: std::sync::atomic::AtomicU64,
     pub log: Mutex<Vec<ToolLogEntry>>,
     ws_clients: Mutex<Vec<(Sender<String>, bool)>>,
     meshes: Mutex<binary::MeshStore>,
@@ -94,10 +98,46 @@ impl EngineState {
     pub fn new() -> Self {
         Self {
             scene: Mutex::new(Scene::new()),
+            projects: Default::default(),
+            revision: Default::default(),
             log: Mutex::new(Vec::new()),
             meshes: Default::default(),
             ws_clients: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn mark_changed(&self) {
+        self.revision
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn import_upload(&self, format: &str, bytes: &[u8]) -> Result<ToolOutput, String> {
+        let output = {
+            let mut scene = self.scene.lock().unwrap();
+            let result = output::import_bytes(&mut scene, format, bytes)?;
+            self.mark_changed();
+            result
+        };
+        self.broadcast_scene();
+        Ok(output)
+    }
+
+    pub fn preview_geometry(&self, name: &str, args: Value) -> Result<Vec<u8>, String> {
+        if !matches!(name, "transform_selection" | "sculpt_stroke") {
+            return Err("Unsupported geometry preview".into());
+        }
+        let mut preview = Scene::new();
+        preview.data = self.scene.lock().unwrap().data.clone();
+        preview.disable_history();
+        let target = resolve_object_name(&preview, &args)?;
+        if name == "transform_selection" && preview.data.active_object.as_deref() != Some(&target) {
+            return Err("Edit target changed".into());
+        }
+        dispatch_tool(&mut preview, name, args)?;
+        let mesh = preview
+            .render_mesh(&target)
+            .ok_or("Preview mesh not available")?;
+        Ok(binary::encode(&mesh))
     }
 
     pub fn register_ws(&self, tx: Sender<String>, binary: bool) -> String {
@@ -147,9 +187,16 @@ impl EngineState {
     }
 
     pub fn execute_tool(&self, name: &str, args: Value) -> Result<ToolOutput, String> {
+        let frame_only = args["operation"] == "set_frame";
         let result = {
             let mut scene = self.scene.lock().unwrap();
-            dispatch_tool(&mut scene, name, args)
+            let outcome = dispatch_tool(&mut scene, name, args);
+            if outcome.as_ref().is_ok_and(|out| out.mutated)
+                && !(name == "animation_ops" && frame_only)
+            {
+                self.mark_changed();
+            }
+            outcome
         };
 
         let mut log = self.log.lock().unwrap();
@@ -183,7 +230,11 @@ impl EngineState {
     }
 }
 
-fn dispatch_tool(scene: &mut Scene, name: &str, args: Value) -> Result<ToolOutput, String> {
+pub(crate) fn dispatch_tool(
+    scene: &mut Scene,
+    name: &str,
+    args: Value,
+) -> Result<ToolOutput, String> {
     match name {
         "execute_batch" => production::batch(scene, &args),
         "set_shader" => dispatch_tool(scene, "set_material", args),

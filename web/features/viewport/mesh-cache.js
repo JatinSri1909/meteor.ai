@@ -49,3 +49,100 @@ export function createMeshLoader() {
     await Promise.all(jobs);
   };
 }
+
+export function decodeMeshBatch(bytes, count) {
+  const view = new DataView(bytes);
+  const meshes = [];
+  let offset = 0;
+  for (let index = 0; index < count; index++) {
+    const size = view.getUint32(offset, true);
+    offset += 4;
+    if (!size || offset + size > bytes.byteLength) throw new Error('Mesh revision unavailable');
+    meshes.push(decodeMesh(bytes.slice(offset, offset + size)));
+    offset += size;
+  }
+  if (offset !== bytes.byteLength) throw new Error('Invalid mesh batch length');
+  return meshes;
+}
+
+function decodeInWorker(worker, bytes, count, signal) {
+  if (!worker) return Promise.resolve(decodeMeshBatch(bytes, count));
+  return new Promise((resolve, reject) => {
+    function finish(callback, value) {
+      signal.removeEventListener('abort', abort);
+      worker.onmessage = null;
+      worker.onerror = null;
+      callback(value);
+    }
+    function abort() { finish(reject, new DOMException('Mesh load cancelled', 'AbortError')); }
+    signal.addEventListener('abort', abort, { once: true });
+    if (signal.aborted) { abort(); return; }
+    worker.onmessage = ({ data }) => data.error ? finish(reject, new Error(data.error)) : finish(resolve, data.meshes);
+    worker.onerror = event => finish(reject, new Error(event.message));
+    worker.postMessage({ bytes, count }, [bytes]);
+  });
+}
+
+export function createProgressiveMeshLoader() {
+  const cache = new Map();
+  let controller;
+  return async (scene, publish) => {
+    controller?.abort();
+    controller = new AbortController();
+    const { signal } = controller;
+    const live = new Set();
+    const work = [];
+    const needed = new Set(scene.objects.filter(o => o.visible && o.instance_source).map(o => o.instance_source));
+    for (const object of scene.objects) {
+      if (!object.mesh_rev || !(object.visible || needed.has(object.name))) continue;
+      const path = encodeURIComponent(object.name) + '/' + object.mesh_rev + '.bin';
+      live.add(path);
+      if (cache.has(path)) object.render_mesh = cache.get(path);
+      else work.push({ object, path });
+    }
+    for (const key of cache.keys()) if (!live.has(key)) cache.delete(key);
+    let cursor = 0;
+    let scheduled = false;
+    let presented = false;
+    let complete = false;
+    const progress = () => {
+      if (scheduled || presented || signal.aborted) return;
+      scheduled = true;
+      requestAnimationFrame(() => {
+        scheduled = false;
+        if (!signal.aborted && !complete) { presented = true; publish(); }
+      });
+    };
+    async function download() {
+      const worker = typeof Worker !== 'undefined' && work.length > 24
+        ? new Worker(new URL('./mesh-worker.js', import.meta.url), { type: 'module' }) : null;
+      try {
+        while (cursor < work.length && !signal.aborted) {
+          const batch = work.slice(cursor, cursor + 24);
+          cursor += batch.length;
+          const response = await fetch('/api/meshes', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(batch.map(item => item.path)),
+            signal,
+          });
+          if (!response.ok) throw new Error('Mesh batch unavailable');
+          const bytes = await response.arrayBuffer();
+          const meshes = work.length > 24
+            ? await decodeInWorker(worker, bytes, batch.length, signal)
+            : decodeMeshBatch(bytes, batch.length);
+          if (signal.aborted) return;
+          batch.forEach(({ object, path }, index) => {
+            object.render_mesh = meshes[index];
+            cache.set(path, meshes[index]);
+          });
+          if (work.length > 24) progress();
+        }
+      } finally {
+        worker?.terminate();
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(4, Math.ceil(work.length / 24)) }, download));
+    complete = true;
+  };
+}

@@ -1,7 +1,7 @@
 @media (max-width: 1180px) {
   .workspace { --scene-track: 170px; --inspector-track: 255px; }
-  .topbar-left { gap: 9px; }
-  .topbar { gap: 10px; }
+  .topbar-left { gap: 8px; }
+  .topbar { flex-wrap: wrap; gap: 8px 10px; }
   .viewport-selection { max-width: 90px; }
   .viewport-heading { gap: 5px; }
   .viewport-header { flex-wrap: wrap; gap: 4px; }
@@ -59,7 +59,9 @@
   .topbar-center { order: 3; width: 100%; flex-wrap: wrap; gap: 4px 6px; }
   .brand-title { font-size: 16px; }
   .brand-title > span { display: none; }
+  .header-project-name { max-width: 96px; }
   .live-badge { font-size: 10px; }
+  .menu-trigger { min-height: 44px; padding-inline: 6px; }
   .tb-btn, .tb-icon-btn, .tb-select, .seg-btn, .tl-play-btn, .vis-btn, .outliner-left, .cmd-select, .cmd-exec-btn, .mini-btn { min-height: 44px; }
   .tb-icon-btn, .tl-play-btn, .vis-btn { width: 44px; }
   .viewport-header { padding: 5px 9px; }
