@@ -10,7 +10,7 @@ AI-Native Blender is a lightweight, standalone 3D modeling engine built in Rust 
 | --- | --- | --- |
 | **Core Geometry & Render Kernel** | `crates/blend_core/src/` | Pure Rust mesh data structures, operators, sculpting, modifiers, materials, software renderer, and exporters. |
 | **Server & Tool Runtime** | `crates/blend_server/src/` | Unified tool dispatcher (`tools.rs`), MCP JSON-RPC 2.0 stdio transport (`mcp.rs`), HTTP + RFC 6455 WebSocket server (`http_ws.rs`), and CLI entrypoint (`main.rs`). |
-| **Live Web Viewport** | `web/` | Browser-based Three.js viewport (`app.js`, `index.html`, `style.css`) with GPU `InstancedMesh` batching for linked instances, scene outliner, history timeline, transform/material/modifier inspectors, quad snapshot modal, and AI command console. |
+| **Live Web Viewport** | `web/` | Browser-based Three.js viewport (`app.js`, `index.html`, `style.css`) with GPU `InstancedMesh` batching for linked instances, `EffectComposer` post-processing (perspective/orthographic SSAO, `UnrealBloomPass`, pixelation), HDR `PMREMGenerator` IBL, selectable camera snapping, Render & Post-FX panel, scene outliner, history timeline, transform/material/modifier inspectors, quad snapshot modal, and AI command console. |
 | **Examples & Guides** | `examples/`, `docs/` | Declarative JSON tool-call modeling recipes and technical guides (`docs/native-modeling.md`). |
 
 ### Core Modules (`crates/blend_core/src/`)
@@ -21,14 +21,14 @@ AI-Native Blender is a lightweight, standalone 3D modeling engine built in Rust 
 - **`edit_ops.rs`** — Edit-mode operators: `transform_selection` (with pivots and proportional falloff), `extrude_region` (collective or `individual`), `inset_faces`, `bevel` (multi-segment edges/verts), `loop_cut`, `subdivide`, `bridge_edge_loops`, `spin` (lathe), `make_face`, `merge_vertices`, `delete_selected` (`Vertices`, `Edges`, `Faces`, `OnlyFaces`, `Dissolve`), `smooth_vertices`, `to_sphere`, `flatten`, `triangulate_selected`, `poke_faces`, `bisect_mesh`, `knife_cut_with_options` (view-projected cuts, occlusion control, interior endpoints), `edge_slide`, `vert_slide`, `grid_fill`, `mark_seam`, `unwrap_uvs_with_options` (`Lscm` / `Abf`), `diagnose_uv_overlaps`, `box_project_uvs`, `set_shade_smooth`, `assign_material_to_selected`, `assign_face_group`, `set_edge_crease`.
 - **`sculpt.rs`** — Sculpt brushes (`Draw`, `Clay`, `Crease`, `Grab`, `SnakeHook`, `Inflate`, `Flatten`, `Pinch`, `Smooth`, `Mask`) with X-symmetry, surface-ray snapping (`snap_to_surface` + `ray_origin`), Dyntopo local edge split/collapse, sliver edge flipping, and fold-guarded relaxation (`mesh_sliver_stats`), `sculpt_mask` (`Clear`, `Invert`, `Fill`, `Smooth`), `voxel_remesh_with_options` (narrow-band spatial-grid signed-winding SDF up to `256` resolution + Surface Nets all-quad extraction + Taubin smoothing), `shrinkwrap_to_mesh`, and `symmetrize_x`.
 - **`modifiers.rs`** — Non-destructive modifier stack: `Mirror`, `SubdivisionSurface` (Catmull-Clark), `Solidify`, `Array` (linear/radial), `Bevel`, `Boolean` (`Union`, `Difference`, `Intersection`), and `Multires` (hierarchical sculpt subdivision levels `0..=4` with per-level tangent-space displacements and sculpt masks).
-- **`material.rs`** samples embedded PNG/JPEG image data and procedural wood/checker textures, and stores PBR parameters.
-- **`scene.rs`** manages mesh, curve, text, linked instance, light, camera and empty objects, hierarchical collections (`collection_parents`), parenting, edit selection, undo/redo, checkpoints, and viewport payloads.
-- **`renderer.rs`** rasterizes CPU views, projects viewport picks, and renders a saved orthographic or perspective camera.
-- **`studio.rs`** stores scene render settings and implements scene lights, shadow maps, radial backgrounds, ambient occlusion, bloom, and pixelation.
+- **`material.rs`** samples embedded PNG/JPEG image data and procedural `Wood`, `Checker`, `Noise` (2D FBM), and `Voronoi` (2D Worley F1) textures, normal/bump maps (`sample_normal_tangent`, `bake_normal_png`), `AlphaMode` (`Opaque`, `Blend`, `Mask`), `transmission`/`ior`, and `subsurface`/`subsurface_color`.
+- **`scene.rs`** manages mesh, curve, text, linked instance, light (with area `size`/`size_y`), selectable camera (`ObjectData::Camera`, `active_camera`), and empty objects, hierarchical collections (`collection_parents`), parenting, edit selection, undo/redo, checkpoints, and viewport payloads (including downsampled HDR environment previews).
+- **`renderer.rs`** rasterizes CPU views (with per-triangle tangent-bitangent normal/bump mapping, sorted transparency/transmission pass, HDR IBL, and ACES Filmic tone mapping), projects viewport picks, and renders saved or selectable orthographic/perspective camera objects (`camera_object`).
+- **`studio.rs`** stores scene render settings and implements 6-face omnidirectional `CubeShadowMap` point shadows, 3×3 per-sample rectangular area light integration & shadows, alpha-tested cutout shadows, `HdrEnvironment` (procedural physical sky dome + Radiance `.hdr` RGBE / PNG / JPEG equirectangular loader), radial backgrounds, ambient occlusion, bloom, and pixelation.
 - **`placement.rs`** creates linked instances and samples surfaces for scattering.
 - **`text.rs`** builds extruded 3D lettering from supplied strings using bitmap or proportional outline fonts with kerning, letter spacing, stroke width, alignment, and live editable `Text` objects.
 - **`blend_server/src/tools/production.rs`** registers and dispatches batch, generation, material, camera, render settings, and comparison tools.
-- **`export.rs`** — Binary glTF 2.0 (`.glb` with baked PNG textures), Wavefront `.obj`, and `.json` scene/OBJ import/export.
+- **`export.rs`** — Binary glTF 2.0 (`.glb` with baked color/normal PNGs, `alphaMode`/`alphaCutoff`, `KHR_materials_transmission`, `KHR_materials_ior`, `cameras[]`, and `KHR_lights_punctual`), Wavefront `.obj`, and `.json` scene/OBJ import/export.
 
 ---
 
@@ -58,24 +58,20 @@ AI-Native Blender is a lightweight, standalone 3D modeling engine built in Rust 
 
 ### Materials, lighting and rendering
 
-- `load_texture` embeds PNG or JPEG data in a scene material. `set_shader` and `set_material` edit the same material properties. GLB export embeds color maps.
-- `set_camera` saves a scene camera for rendering and picking via `view: "camera"`. `set_environment` controls a radial RGB background.
-- `set_render_settings` controls scene lighting, filtered shadow maps, screen-space ambient occlusion, bloom, and pixel size. The CPU preview uses a metallic and roughness approximation plus emissive color.
+- `load_texture` embeds PNG or JPEG data into `color`, `normal`, or `bump` slots. `set_shader` and `set_material` configure `Noise`/`Voronoi`/`Wood`/`Checker` procedural textures, `normal_strength`/`bump_strength`, `alpha_mode` (`opaque`/`blend`/`mask` with `alpha_cutoff`), `transmission`/`ior`, and `subsurface`/`subsurface_color`.
+- CPU rasterization renders per-triangle tangent-space normal/bump detail, a back-to-front sorted transparency & Fresnel transmission pass, 6-face omnidirectional point shadows, 3×3 per-sample rectangular area light lighting & shadows (`add_light` with `size`/`size_y`), and alpha-tested cutout shadows.
+- `add_camera`, `set_active_camera`, and `set_camera` manage selectable perspective/orthographic camera objects (`camera_object` override on `render_viewport` and `pick_surface`).
+- `set_environment` and `set_render_settings` control radial RGB backgrounds, `HdrEnvironment` (procedural physical sky dome or Radiance `.hdr` RGBE / PNG / JPEG equirectangular maps with diffuse/specular IBL and ACES Filmic exposure), filtered shadow maps, SSAO, bloom, and pixel size.
+- GLB export emits `normalTexture`, `alphaMode`/`alphaCutoff`, `KHR_materials_transmission`, `KHR_materials_ior`, `cameras[]`, and `KHR_lights_punctual`, and the Three.js web UI provides matching Render & Post-FX controls (perspective/orthographic camera snapping, WebGL SSAO, `UnrealBloomPass`, pixelation, HDR IBL, and **Sync to CPU Renderer**).
 - `compare_reference` returns normalized RGB mean absolute error and can write an absolute-difference image.
 
 See the [agent guide](native-modeling.md) for usage and the [Lilac Square recipe](../examples/lilac_square/studio.json) for a complete camera and lighting setup.
 
 ## 3. What is left to implement
 
-### A. Materials, lighting and rendering
-
-- Add procedural noise and Voronoi maps, normal and bump maps, alpha blending, transmission, and subsurface scattering.
-- Extend the single shadow projection per light to omnidirectional point shadows, physically sampled area lights, and HDR environments.
-- Add multiple selectable camera objects, camera and light export, and matching real-time web preview controls for CPU post-processing effects.
-
-### B. Rigging, Skinning & Animation
+### A. Rigging, Skinning & Animation
 - Not yet started: **Armatures / Bones** (`ObjectData::Armature`), vertex weight groups / skinning, IK/FK constraints, **Shape Keys / Blendshapes**, timeline/keyframe interpolation, and animated `.glb` export.
 
-### C. Interactive Web Viewport (`web/`)
+### B. Interactive Web Viewport (`web/`)
 - **Interactive Sculpting & Direct Canvas Manipulation:** `web/index.html` currently toggles only `Object` and `Edit` modes (no `Sculpt` mode tab or mouse-driven brush strokes), lacks interactive 3D Move/Rotate/Scale gizmos, and lacks direct viewport click/box picking for vertices, edges, and faces.
 - **Full Tool Panel Parity:** The Web UI's `AI Command` dropdown exposes only 8 basic modeling operators directly (`add_primitive`, `extrude_region`, `inset_faces`, `bevel`, `loop_cut`, `subdivide`, `select_elements`, `set_material`), requiring `Custom JSON…` for `sculpt_stroke`, `voxel_remesh`, `sculpt_mask`, `add_curve_mesh`, `shrinkwrap`, and `bridge_edge_loops`.
