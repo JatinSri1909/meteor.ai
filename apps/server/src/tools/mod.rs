@@ -1,0 +1,272 @@
+mod binary;
+mod edit_ops;
+mod modifiers;
+mod output;
+mod primitives_curves;
+mod scene_ops;
+mod schema;
+mod sculpt;
+use crate::base64::encode_base64;
+pub use schema::mcp_tool_definitions;
+mod production;
+mod rigging;
+#[cfg(test)]
+mod tests;
+use meteor::bmesh::SelectMode;
+use meteor::curves::{BevelProfile, BezierPoint, CurveObject, CurveSweepSpec};
+use meteor::edit_ops::{
+    self as edit, assign_face_group, assign_material_to_selected, bisect_mesh, box_project_uvs,
+    diagnose_uv_overlaps, edge_slide, grid_fill, knife_cut_with_options, mark_seam,
+    set_edge_crease, set_shade_smooth, unwrap_uvs_with_options, vert_slide, DeleteTarget,
+    KnifeCutOptions, MergeMode, PivotMode, ProportionalEdit, UvUnwrapMethod,
+};
+use meteor::export::{export_glb_bytes, export_obj_string, import_obj_into_scene};
+use meteor::material::{AlphaMode, ProceduralTexture};
+use meteor::math::{Axis, Mat4, Vec3};
+use meteor::modifiers::{
+    encode_multires_displacements, evaluate_modifiers, evaluate_multires_sculpt_target,
+    multires_apply_base, Modifier,
+};
+use meteor::primitives::PrimitiveSpec;
+use meteor::renderer::{pick_viewport_surface, render_scene_png, RenderOptions};
+use meteor::scene::{InteractionMode, LightKind, ObjectData, Scene, SceneData};
+use meteor::sculpt::{
+    apply_mask_operation, apply_sculpt_stroke, shrinkwrap_to_mesh, symmetrize_x,
+    voxel_remesh_with_options, MaskOperation, SculptStrokeParams,
+};
+use meteor::selection::{
+    apply_selection_query, set_select_mode, summarize_selection, SelectAction, SelectionQuery,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::sync::mpsc::Sender;
+use std::sync::Mutex;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolLogEntry {
+    pub seq: usize,
+    pub tool: String,
+    pub ok: bool,
+    pub message: String,
+}
+
+pub struct ToolOutput {
+    pub text: String,
+    pub data: Value,
+    pub image_png: Option<Vec<u8>>,
+    pub mutated: bool,
+}
+
+impl ToolOutput {
+    pub fn ok(msg: impl Into<String>, data: Value, mutated: bool) -> Self {
+        Self {
+            text: msg.into(),
+            data,
+            image_png: None,
+            mutated,
+        }
+    }
+
+    pub fn with_image(msg: impl Into<String>, data: Value, png: Vec<u8>) -> Self {
+        Self {
+            text: msg.into(),
+            data,
+            image_png: Some(png),
+            mutated: false,
+        }
+    }
+}
+
+pub struct EngineState {
+    pub scene: Mutex<Scene>,
+    pub log: Mutex<Vec<ToolLogEntry>>,
+    ws_clients: Mutex<Vec<(Sender<String>, bool)>>,
+    meshes: Mutex<binary::MeshStore>,
+}
+
+impl Default for EngineState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EngineState {
+    pub fn new() -> Self {
+        Self {
+            scene: Mutex::new(Scene::new()),
+            log: Mutex::new(Vec::new()),
+            meshes: Default::default(),
+            ws_clients: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn register_ws(&self, tx: Sender<String>, binary: bool) -> String {
+        let mut clients = self.ws_clients.lock().unwrap();
+        clients.push((tx, binary));
+        self.snapshot(binary)
+    }
+
+    pub fn mesh_bytes(&self, path: &str) -> Option<std::sync::Arc<[u8]>> {
+        let chunk = self.meshes.lock().unwrap().lookup(path)?;
+        Some(chunk.bytes())
+    }
+
+    pub fn viewport_snapshot_json(&self) -> String {
+        self.snapshot(false)
+    }
+
+    fn snapshot(&self, binary: bool) -> String {
+        #[derive(Serialize)]
+        struct Update<'a> {
+            r#type: &'static str,
+            scene: meteor::scene::ViewportScenePayload,
+            tool_log: Vec<&'a ToolLogEntry>,
+        }
+        let scene = self.scene.lock().unwrap();
+        let mut payload = scene.to_viewport_payload();
+        if binary {
+            self.meshes.lock().unwrap().publish(&mut payload);
+        }
+        drop(scene);
+        let log = self.log.lock().unwrap();
+        serde_json::to_string(&Update {
+            r#type: "scene_update",
+            scene: payload,
+            tool_log: log.iter().rev().take(40).collect(),
+        })
+        .unwrap()
+    }
+
+    pub fn broadcast_scene(&self) {
+        let mut clients = self.ws_clients.lock().unwrap();
+        let mut messages = [None, None];
+        clients.retain(|(tx, binary)| {
+            let msg = messages[*binary as usize].get_or_insert_with(|| self.snapshot(*binary));
+            tx.send(msg.clone()).is_ok()
+        });
+    }
+
+    pub fn execute_tool(&self, name: &str, args: Value) -> Result<ToolOutput, String> {
+        let result = {
+            let mut scene = self.scene.lock().unwrap();
+            dispatch_tool(&mut scene, name, args)
+        };
+
+        let mut log = self.log.lock().unwrap();
+        let seq = log.len() + 1;
+        match &result {
+            Ok(out) => {
+                log.push(ToolLogEntry {
+                    seq,
+                    tool: name.to_string(),
+                    ok: true,
+                    message: out.text.clone(),
+                });
+            }
+            Err(err) => {
+                log.push(ToolLogEntry {
+                    seq,
+                    tool: name.to_string(),
+                    ok: false,
+                    message: err.clone(),
+                });
+            }
+        }
+        drop(log);
+
+        if let Ok(out) = &result {
+            if out.mutated {
+                self.broadcast_scene();
+            }
+        }
+        result
+    }
+}
+
+fn dispatch_tool(scene: &mut Scene, name: &str, args: Value) -> Result<ToolOutput, String> {
+    match name {
+        "execute_batch" => production::batch(scene, &args),
+        "set_shader" => dispatch_tool(scene, "set_material", args),
+        "get_scene_info" | "add_empty" | "object_transform" | "object_ops" | "undo" | "redo"
+        | "checkpoint" => scene_ops::dispatch(scene, name, args),
+        "set_mode"
+        | "select_elements"
+        | "get_selection_info"
+        | "extrude_region"
+        | "inset_faces"
+        | "bevel"
+        | "loop_cut"
+        | "subdivide"
+        | "bridge_edge_loops"
+        | "transform_selection"
+        | "mesh_ops"
+        | "bisect_mesh"
+        | "knife_cut" => edit_ops::dispatch(scene, name, args),
+        "add_primitive"
+        | "add_curve_mesh"
+        | "add_curve"
+        | "edit_curve"
+        | "convert_curve_to_mesh" => primitives_curves::dispatch(scene, name, args),
+        "add_light" | "add_camera" | "set_active_camera" | "set_material" | "pick_surface"
+        | "render_viewport" | "export_model" | "import_file" => output::dispatch(scene, name, args),
+        "sculpt_stroke" | "voxel_remesh" | "sculpt_mask" | "shrinkwrap" => {
+            sculpt::dispatch(scene, name, args)
+        }
+        "add_modifier" | "modifier_ops" => modifiers::dispatch(scene, name, args),
+        "add_armature" | "edit_armature" | "pose_bone" | "skin_mesh" | "shape_key_ops"
+        | "animation_ops" => rigging::dispatch(scene, name, args),
+        _ => production::dispatch(scene, name, args),
+    }
+}
+
+fn resolve_object_name(scene: &Scene, args: &Value) -> Result<String, String> {
+    if let Some(n) = args.get("object").and_then(|v| v.as_str()) {
+        Ok(n.to_string())
+    } else if let Some(a) = &scene.data.active_object {
+        Ok(a.clone())
+    } else {
+        Err("No 'object' specified and no active object selected".into())
+    }
+}
+
+fn ensure_edit_mode(scene: &mut Scene, args: &Value) -> Result<(), String> {
+    if let Some(target) = args.get("object").and_then(|v| v.as_str()) {
+        if scene.data.active_object.as_deref() != Some(target)
+            || scene.data.mode != InteractionMode::Edit
+        {
+            scene.set_mode(InteractionMode::Edit, Some(target))?;
+        }
+    } else if scene.data.mode != InteractionMode::Edit {
+        scene.set_mode(InteractionMode::Edit, None)?;
+    }
+    Ok(())
+}
+
+fn parse_field<T: for<'de> Deserialize<'de>>(args: &Value, key: &str) -> Result<T, String> {
+    let val = args
+        .get(key)
+        .ok_or_else(|| format!("Missing field '{}'", key))?;
+    serde_json::from_value(val.clone()).map_err(|e| format!("Invalid '{}': {}", key, e))
+}
+
+fn parse_field_or<T: for<'de> Deserialize<'de>>(
+    args: &Value,
+    key: &str,
+    default: T,
+) -> Result<T, String> {
+    match args.get(key) {
+        None => Ok(default),
+        Some(v) => {
+            serde_json::from_value(v.clone()).map_err(|e| format!("Invalid '{}': {}", key, e))
+        }
+    }
+}
+
+fn parse_vec3_opt(args: &Value, key: &str, default: [f32; 3]) -> Result<[f32; 3], String> {
+    match args.get(key) {
+        None => Ok(default),
+        Some(v) => {
+            serde_json::from_value(v.clone()).map_err(|e| format!("Invalid '{}': {}", key, e))
+        }
+    }
+}

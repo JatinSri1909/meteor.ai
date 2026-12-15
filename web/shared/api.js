@@ -1,3 +1,4 @@
+import { createMeshLoader } from '../features/viewport/mesh-cache.js';
 /**
  * HTTP API client and WebSocket live-sync connection.
  */
@@ -53,8 +54,10 @@ export function connectWS({ onSceneUpdate }) {
   const label = badge?.querySelector('.live-text');
   const startBtn = document.getElementById('btn-start-mesh');
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const ws = new WebSocket(`${proto}//${location.host}/ws`);
+  const ws = new WebSocket(`${proto}//${location.host}/ws?mesh=1`);
 
+  let generation = 0;
+  const loadMeshes = createMeshLoader();
   ws.onopen = () => {
     if (label) label.textContent = 'Live';
     if (badge) badge.className = 'live-badge';
@@ -62,16 +65,24 @@ export function connectWS({ onSceneUpdate }) {
   };
 
   ws.onclose = () => {
+    generation++;
     if (label) label.textContent = 'Offline';
     if (badge) badge.className = 'live-badge off';
     if (startBtn) startBtn.disabled = true;
     setTimeout(() => connectWS({ onSceneUpdate }), 1500);
   };
 
-  ws.onmessage = (ev) => {
+  ws.onmessage = async (ev) => {
     const msg = JSON.parse(ev.data);
     if (msg.type === 'scene_update') {
-      onSceneUpdate(msg);
+      const current = ++generation;
+      try {
+        await loadMeshes(msg.scene);
+      } catch (error) {
+        if (current === generation) ws.close();
+        return;
+      }
+      if (current === generation) onSceneUpdate(msg);
     }
   };
 }

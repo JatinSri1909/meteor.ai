@@ -57,7 +57,7 @@ export function setCameraFlight(flight) {
   cameraFlight = flight;
 }
 
-export const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+export const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: false });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
 renderer.setSize(host.clientWidth, host.clientHeight, false);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -217,7 +217,7 @@ function resizeViewportBuffers() {
   const scale = pixelated ? currentPixelSize : 1;
   const width = Math.max(1, Math.floor(host.clientWidth / scale));
   const height = Math.max(1, Math.floor(host.clientHeight / scale));
-  const dpr = pixelated ? 1 : Math.min(window.devicePixelRatio || 1, 2);
+  const dpr = pixelated ? 1 : Math.min(window.devicePixelRatio || 1, 2, Math.max(1, Math.sqrt(3000000 / (width * height))));
   const key = `${width}:${height}:${dpr}`;
   if (key !== viewportBufferSize) {
     viewportBufferSize = key;

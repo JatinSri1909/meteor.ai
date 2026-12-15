@@ -141,16 +141,16 @@ export function getProceduralTexture(matDef) {
 
 export function buildSurfaceGeoAndMat(obj, rm) {
   const geo = new THREE.BufferGeometry();
-  const pos = new Float32Array(rm.positions.flat());
-  const norm = new Float32Array(rm.normals.flat());
-  const uvs = new Float32Array((rm.uvs || []).flat());
-  const colors = new Float32Array(rm.positions.length * 3);
+  const pos = rm.positions;
+  const norm = rm.normals;
+  const uvs = rm.uvs;
+  const colors = new Float32Array(pos.length);
 
   const texturedMat = (obj.materials || []).find((m) => m && m.texture);
   const texMap = texturedMat ? getProceduralTexture(texturedMat) : null;
 
   const triCount = rm.indices.length / 3;
-  const vertColorSet = new Uint8Array(rm.positions.length);
+  const vertColorSet = new Uint8Array(pos.length / 3);
   for (let t = 0; t < triCount; t++) {
     const mi = rm.material_indices[t] ?? 0;
     const m = obj.materials[mi] || { base_color: [0.76, 0.78, 0.82, 1.0] };
@@ -177,11 +177,13 @@ export function buildSurfaceGeoAndMat(obj, rm) {
 
   geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   geo.setAttribute('normal', new THREE.BufferAttribute(norm, 3));
-  if (uvs.length === rm.positions.length * 2) {
+  if (uvs.length === pos.length / 3 * 2) {
     geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
   }
   geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-  geo.setIndex(rm.indices);
+  geo.setIndex(new THREE.BufferAttribute(rm.indices, 1));
+  geo.computeBoundingBox();
+  geo.computeBoundingSphere();
 
   const firstMat = texturedMat || obj.materials[rm.material_indices[0]] || obj.materials[0] || { metallic: 0.0, roughness: 0.5 };
   const normalTex = firstMat.normal_map
@@ -196,7 +198,9 @@ export function buildSurfaceGeoAndMat(obj, rm) {
   const isBlend = alphaMode.kind === 'blend' || (alphaMode.kind === 'opaque' && baseAlpha < 0.999);
   const isMask = alphaMode.kind === 'mask';
 
-  const mat = new THREE.MeshPhysicalMaterial({
+  const physical = transmission > 0 || firstMat.subsurface > 0;
+  const Material = physical ? THREE.MeshPhysicalMaterial : THREE.MeshStandardMaterial;
+  const mat = new Material({
     vertexColors: true,
     map: texMap,
     normalMap: normalTex,
@@ -206,16 +210,19 @@ export function buildSurfaceGeoAndMat(obj, rm) {
     emissive: new THREE.Color().fromArray(firstMat.emissive || [0, 0, 0]),
     metalness: firstMat.metallic ?? 0.0,
     roughness: firstMat.roughness ?? 0.5,
-    transmission,
-    ior: firstMat.ior ?? 1.5,
-    thickness: transmission > 0 ? 0.5 : 0.0,
     transparent: isBlend || transmission > 0,
     opacity: isBlend ? baseAlpha : 1.0,
     alphaTest: isMask ? (alphaMode.cutoff ?? 0.5) : 0.0,
-    sheen: firstMat.subsurface ?? 0.0,
-    sheenColor: new THREE.Color().fromArray(firstMat.subsurface_color || [1.0, 0.35, 0.2]),
-    side: THREE.DoubleSide,
-    polygonOffset: true,
+    ...(physical && {
+      transmission,
+      ior: firstMat.ior ?? 1.5,
+      thickness: transmission > 0 ? 0.5 : 0.0,
+      sheen: firstMat.subsurface ?? 0.0,
+      sheenColor: new THREE.Color().fromArray(firstMat.subsurface_color || [1.0, 0.35, 0.2]),
+    }),
+    side: physical || isBlend || isMask || obj.is_edit_target || !rm.closed
+      ? THREE.DoubleSide : THREE.FrontSide,
+    polygonOffset: obj.is_edit_target,
     polygonOffsetFactor: 1,
     polygonOffsetUnits: 1,
   });

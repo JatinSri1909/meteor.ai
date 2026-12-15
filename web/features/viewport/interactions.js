@@ -9,173 +9,20 @@ import { appState } from '../../shared/state.js';
 import {
   controls,
   getActiveCamera,
-  gizmoTarget,
   raycaster,
   renderer,
-  requestViewportRender,
-  sceneGroup,
-  transformControls,
 } from './engine.js';
 import { getAxisGizmoCanvas } from './axis-gizmo.js';
 import { frameScene, setCameraView } from './camera.js';
 
-let gizmoStartPos = new THREE.Vector3();
-let editSelectionCenter = null;
+import { initGizmo, syncModeAndGizmoUI } from './gizmo.js';
+import { collectPickableMeshes, ndcFromEvent } from './picking.js';
+import { queueDab, flushDab } from './sculpt-brush.js';
+export { syncModeAndGizmoUI };
 let pointerOp = null;
 
-export function syncModeAndGizmoUI(payload) {
-  requestViewportRender();
-  const isEdit = appState.interactionMode === 'edit' && payload?.mode === 'edit';
-  const isSculpt = appState.interactionMode === 'sculpt' && payload?.mode !== 'edit';
-  const isObj = !isEdit && !isSculpt;
-
-  document.getElementById('mode-object')?.classList.toggle('active', isObj);
-  const btnEdit = document.getElementById('mode-edit');
-  if (btnEdit) {
-    btnEdit.classList.toggle('active', isEdit);
-    btnEdit.classList.toggle('edit-active', isEdit);
-  }
-  const btnSculpt = document.getElementById('mode-sculpt');
-  if (btnSculpt) {
-    btnSculpt.classList.toggle('active', isSculpt);
-    btnSculpt.classList.toggle('sculpt-active', isSculpt);
-  }
-  const hudMode = document.getElementById('hud-mode');
-  if (hudMode) {
-    hudMode.textContent = isEdit ? 'Edit mode' : isSculpt ? 'Sculpt mode' : 'Object mode';
-    hudMode.classList.toggle('is-edit', isEdit);
-  }
-
-  document.getElementById('sculpt-toolbar')?.classList.toggle('hidden', !isSculpt);
-  document.getElementById('edit-select-divider')?.classList.toggle('hidden', !isEdit);
-  document.getElementById('edit-select-group')?.classList.toggle('hidden', !isEdit);
-  document.getElementById('btn-box-select')?.classList.toggle('hidden', !isEdit);
-
-  if (!payload || isSculpt || appState.gizmoMode === 'off') {
-    transformControls.detach();
-    return;
-  }
-  transformControls.setMode(appState.gizmoMode);
-
-  if (isEdit) {
-    const active = payload.objects?.find((o) => o.is_edit_target && o.render_mesh);
-    if (!active) {
-      editSelectionCenter = null;
-      transformControls.detach();
-      return;
-    }
-    const rm = active.render_mesh;
-    const wm = new THREE.Matrix4().fromArray(active.world_matrix.flat());
-    const sum = new THREE.Vector3();
-    let cnt = 0;
-    for (let i = 0; i < rm.vert_positions.length; i++) {
-      if (rm.vert_selected && rm.vert_selected[i]) {
-        sum.add(new THREE.Vector3(...rm.vert_positions[i]).applyMatrix4(wm));
-        cnt++;
-      }
-    }
-    if (cnt === 0) {
-      editSelectionCenter = null;
-      transformControls.detach();
-      return;
-    }
-    editSelectionCenter = sum.multiplyScalar(1 / cnt);
-    gizmoTarget.position.copy(editSelectionCenter);
-    gizmoTarget.rotation.set(0, 0, 0);
-    gizmoTarget.scale.set(1, 1, 1);
-    transformControls.attach(gizmoTarget);
-  } else {
-    const active = payload.objects?.find((o) => o.name === payload.active_object);
-    if (!active) {
-      transformControls.detach();
-      return;
-    }
-    const loc = active.location || [0, 0, 0];
-    const rot = active.rotation_deg || [0, 0, 0];
-    const scl = active.scale || [1, 1, 1];
-    gizmoTarget.position.set(loc[0], loc[1], loc[2]);
-    gizmoTarget.rotation.set(
-      (rot[0] * Math.PI) / 180,
-      (rot[1] * Math.PI) / 180,
-      (rot[2] * Math.PI) / 180,
-      'XYZ'
-    );
-    gizmoTarget.scale.set(scl[0], scl[1], scl[2]);
-    transformControls.attach(gizmoTarget);
-  }
-}
-
-function ndcFromEvent(ev) {
-  const rect = renderer.domElement.getBoundingClientRect();
-  return {
-    x: ((ev.clientX - rect.left) / Math.max(rect.width, 1)) * 2 - 1,
-    y: -((ev.clientY - rect.top) / Math.max(rect.height, 1)) * 2 + 1,
-    px: ev.clientX - rect.left,
-    py: ev.clientY - rect.top,
-    w: Math.max(rect.width, 1),
-    h: Math.max(rect.height, 1),
-  };
-}
-
-function collectPickableMeshes(onlyActive) {
-  const targets = [];
-  sceneGroup.traverse((child) => {
-    if (!child.isMesh) return;
-    if (onlyActive && appState.latestState?.active_object && child.userData.objectName !== appState.latestState.active_object) {
-      return;
-    }
-    if (child.userData.objectName || child.userData.instanceNames) {
-      targets.push(child);
-    }
-  });
-  return targets;
-}
-
 export function initInteractions({ onShadingChange }) {
-  transformControls.addEventListener('dragging-changed', (ev) => {
-    appState.gizmoDragging = Boolean(ev.value);
-    controls.enabled = !appState.gizmoDragging;
-    if (appState.gizmoDragging) {
-      gizmoStartPos.copy(gizmoTarget.position);
-      return;
-    }
-    const latestState = appState.latestState;
-    if (!latestState) return;
-    if (appState.interactionMode === 'edit' && latestState.mode === 'edit' && editSelectionCenter) {
-      const dx = gizmoTarget.position.x - gizmoStartPos.x;
-      const dy = gizmoTarget.position.y - gizmoStartPos.y;
-      const dz = gizmoTarget.position.z - gizmoStartPos.z;
-      const rx = (gizmoTarget.rotation.x * 180) / Math.PI;
-      const ry = (gizmoTarget.rotation.y * 180) / Math.PI;
-      const rz = (gizmoTarget.rotation.z * 180) / Math.PI;
-      const sx = gizmoTarget.scale.x;
-      const sy = gizmoTarget.scale.y;
-      const sz = gizmoTarget.scale.z;
-      if (
-        Math.hypot(dx, dy, dz) > 1e-4 ||
-        Math.hypot(rx, ry, rz) > 1e-3 ||
-        Math.hypot(sx - 1, sy - 1, sz - 1) > 1e-4
-      ) {
-        callTool('transform_selection', {
-          translate: [dx, dy, dz],
-          rotate_deg: [rx, ry, rz],
-          scale: [sx, sy, sz],
-        });
-      }
-    } else if (appState.interactionMode === 'object' && latestState.active_object) {
-      callTool('object_transform', {
-        object: latestState.active_object,
-        location: [gizmoTarget.position.x, gizmoTarget.position.y, gizmoTarget.position.z],
-        rotation_deg: [
-          (gizmoTarget.rotation.x * 180) / Math.PI,
-          (gizmoTarget.rotation.y * 180) / Math.PI,
-          (gizmoTarget.rotation.z * 180) / Math.PI,
-        ],
-        scale: [gizmoTarget.scale.x, gizmoTarget.scale.y, gizmoTarget.scale.z],
-      });
-    }
-  });
-
+  initGizmo();
   document.getElementById('mode-object')?.addEventListener('click', () => {
     appState.interactionMode = 'object';
     if (appState.latestState?.mode === 'edit') {
@@ -280,16 +127,7 @@ export function initInteractions({ onShadingChange }) {
     const coords = ndcFromEvent(ev);
     const activeCamera = getActiveCamera();
     if (pointerOp.kind === 'sculpt') {
-      raycaster.setFromCamera(new THREE.Vector2(coords.x, coords.y), activeCamera);
-      const hits = raycaster.intersectObjects(collectPickableMeshes(true), false);
-      if (hits.length > 0) {
-        const p = hits[0].point;
-        const last = pointerOp.points[pointerOp.points.length - 1];
-        const rad = parseFloat(sculptRadiusEl?.value || '0.35') || 0.35;
-        if (Math.hypot(p.x - last[0], p.y - last[1], p.z - last[2]) >= rad * 0.15) {
-          pointerOp.points.push([p.x, p.y, p.z]);
-        }
-      }
+      queueDab(pointerOp, coords, activeCamera, sculptRadiusEl);
     } else if (pointerOp.kind === 'box') {
       const dist = Math.hypot(coords.px - pointerOp.startX, coords.py - pointerOp.startY);
       if (dist > 6 || appState.boxSelectMode) {
@@ -312,6 +150,7 @@ export function initInteractions({ onShadingChange }) {
 
   renderer.domElement.addEventListener('pointerup', (ev) => {
     if (!pointerOp) return;
+    flushDab();
     const op = pointerOp;
     pointerOp = null;
     controls.enabled = true;
@@ -351,9 +190,10 @@ export function initInteractions({ onShadingChange }) {
       const bmin = [Infinity, Infinity, Infinity];
       const bmax = [-Infinity, -Infinity, -Infinity];
       let hitCount = 0;
-      for (const vp of rm.vert_positions) {
-        const worldP = new THREE.Vector3(...vp).applyMatrix4(wm);
-        const proj = worldP.clone().project(activeCamera);
+      const worldP = new THREE.Vector3(), proj = new THREE.Vector3();
+      for (let i = 0; i < rm.vert_positions.length; i += 3) {
+        worldP.fromArray(rm.vert_positions, i).applyMatrix4(wm);
+        proj.copy(worldP).project(activeCamera);
         const sx = (proj.x * 0.5 + 0.5) * coords.w;
         const sy = (0.5 - proj.y * 0.5) * coords.h;
         if (proj.z >= -1 && proj.z <= 1 && sx >= minX && sx <= maxX && sy >= minY && sy <= maxY) {

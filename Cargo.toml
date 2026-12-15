@@ -1,12 +1,41 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/blend_core",
-    "crates/blend_server",
+    "crates/foundation/math",
+    "crates/foundation/assets",
+    "crates/core/mesh",
+    "crates/core/animation",
+    "crates/core/scene",
+    "crates/core/render",
+    "crates/foundation/io",
+    "crates/modeling/ops",
+    "crates/meteor",
+    "apps/server",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Lightweight AI-native Blender engine with BMesh edit-mode modeling, modifiers, software viewport rendering, MCP server, and live Web 3D viewport"
+description = "Lightweight Meteor engine with BMesh edit-mode modeling, modifiers, software viewport rendering, MCP server, and live Web 3D viewport"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+codegen-units = 8
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive","rc"] }
+serde_json = "1.0"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+font8x8 = "0.3"
+math = { path = "crates/foundation/math" }
+assets = { path = "crates/foundation/assets" }
+mesh = { path = "crates/core/mesh" }
+animation = { path = "crates/core/animation" }
+scene = { path = "crates/core/scene" }
+render = { path = "crates/core/render" }
+io = { path = "crates/foundation/io" }
+ops = { path = "crates/modeling/ops" }
+meteor = { path = "crates/meteor" }

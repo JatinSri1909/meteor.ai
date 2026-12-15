@@ -1,11 +1,12 @@
 /**
- * Rebuilds the Three.js scene graph from server state snapshots and notifies features.
+ * Updates the Three.js scene graph from server state snapshots and notifies features.
  */
 
 import * as THREE from 'three';
+import { acceleratePicking } from './picking.js';
 import { emit } from '../../shared/events.js';
 import { appState } from '../../shared/state.js';
-import { cursorRing, sceneGroup } from './engine.js';
+import { cursorRing, sceneGroup, renderer } from './engine.js';
 import { buildSurfaceGeoAndMat } from './materials.js';
 import { syncSceneLightsAndEnv } from './lighting.js';
 import { frameScene } from './camera.js';
@@ -14,7 +15,6 @@ function disposeGroup(group) {
   const disposedGeo = new Set();
   const disposedMat = new Set();
   group.traverse((child) => {
-    if (child === group) return;
     if (child.isInstancedMesh && typeof child.dispose === 'function') {
       child.dispose();
     }
@@ -32,9 +32,7 @@ function disposeGroup(group) {
       }
     }
   });
-  while (group.children.length > 0) {
-    group.children.pop();
-  }
+  group.removeFromParent();
 }
 
 function matrixFromColumns(c) {
@@ -81,111 +79,158 @@ function buildArmatureGroup(obj) {
   return armGroup;
 }
 
+const nodes = new Map();
+
+function wire(root, obj, rm) {
+  const edges = rm.wire_edges;
+  if (!edges.length || appState.currentShading === 'solid') return;
+  const full = obj.is_edit_target || appState.currentShading === 'wireframe';
+  const stride = full ? 1 : Math.max(1, Math.ceil(edges.length / 80000));
+  const position = new THREE.BufferAttribute(rm.wire_positions, 3);
+  const indices = stride === 1 ? edges : new Uint32Array(2 * Math.ceil(edges.length / (2 * stride)));
+  if (stride > 1) {
+    for (let i = 0; i < indices.length; i += 2) {
+      indices[i] = edges[i * stride];
+      indices[i + 1] = edges[i * stride + 1];
+    }
+  }
+  function lines(index, selected) {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', position);
+    geo.setIndex(new THREE.BufferAttribute(index, 1));
+    const line = new THREE.LineSegments(geo, new THREE.LineBasicMaterial());
+    if (selected) {
+      line.material.color.setRGB(1, 0.62, 0.04);
+      line.renderOrder = 2;
+    } else root.userData.wireColor = line.material.color;
+    root.add(line);
+  }
+  lines(indices, false);
+  if (obj.is_edit_target) {
+    const selected = new Uint32Array(2 * rm.wire_selected.reduce((n, x) => n + x, 0));
+    let j = 0;
+    rm.wire_selected.forEach((flag, i) => {
+      if (flag) {
+        selected[j++] = edges[i * 2];
+        selected[j++] = edges[i * 2 + 1];
+      }
+    });
+    if (j) lines(selected, true);
+  }
+}
+
+function buildRoot(obj, rm, surface) {
+  const root = new THREE.Group();
+  if (surface) {
+    const { geo, mat } = buildSurfaceGeoAndMat(obj, rm);
+    const mesh = new THREE.Mesh(geo, mat);
+    acceleratePicking(mesh);
+    mesh.castShadow = mesh.receiveShadow = true;
+    mesh.userData.objectName = obj.name;
+    root.add(mesh);
+  }
+  if (obj.is_edit_target && rm.vert_positions.length) {
+    const colors = new Float32Array(rm.vert_positions.length);
+    const selected = [1, 0.62, 0.04], idle = [0.42, 0.45, 0.52];
+    rm.vert_selected.forEach((flag, i) => colors.set(flag ? selected : idle, 3 * i));
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(rm.vert_positions, 3));
+    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    root.add(new THREE.Points(geo, new THREE.PointsMaterial({
+      size: 5.5, sizeAttenuation: false, vertexColors: true,
+    })));
+  }
+  wire(root, obj, rm);
+  return root;
+}
+
 export function rebuildThreeScene(payload, { syncModeAndGizmoUI }) {
   const hadGeometry = sceneGroup.children.length > 0;
   appState.latestState = payload;
-  disposeGroup(sceneGroup);
   cursorRing.position.set(...payload.cursor_location);
+  let totalVerts = 0, totalTris = 0;
+  const sources = new Map(payload.objects.map(obj => [obj.name, obj]));
+  const batches = new Map();
+  const live = new Set();
+  const shading = appState.currentShading;
 
-  let totalVerts = 0;
-  let totalTris = 0;
-
-  const sources = new Map(payload.objects.map((obj) => [obj.name, obj]));
-  const instancedBatches = new Map();
+  function retain(id, rm, key, build) {
+    live.add(id);
+    let node = nodes.get(id);
+    if (node?.rm !== rm || node?.key !== key) {
+      if (node) disposeGroup(node.root);
+      node = { rm, key, root: build() };
+      nodes.set(id, node);
+      sceneGroup.add(node.root);
+      renderer.shadowMap.needsUpdate = true;
+    }
+    return node.root;
+  }
 
   for (const obj of payload.objects) {
     if (obj.instance_source) obj.render_mesh = sources.get(obj.instance_source)?.render_mesh;
     if (!obj.visible) continue;
-
-    if (obj.armature && obj.armature.length > 0) {
-      sceneGroup.add(buildArmatureGroup(obj));
+    if (obj.armature?.length) {
+      retain('bones:' + obj.name, null, JSON.stringify([obj.armature, obj.world_matrix, obj.is_active]),
+        () => buildArmatureGroup(obj));
     }
-    if (!obj.render_mesh) continue;
-
-    obj.materials = obj.materials.map((m) => payload.materials[m.name] || m);
     const rm = obj.render_mesh;
-    totalVerts += rm.vert_positions.length;
+    if (!rm) continue;
+    obj.materials = obj.materials.map(m => payload.materials[m.name] || m);
+    totalVerts += rm.vert_positions.length / 3;
     totalTris += rm.indices.length / 3;
-
-    const mat4 = matrixFromColumns(obj.world_matrix);
-    const sharedKey =
-      obj.instance_source && !obj.is_edit_target
-        ? JSON.stringify([obj.instance_source, obj.materials.map((m) => m.name)])
-        : null;
-
-    if (sharedKey && appState.currentShading !== 'wireframe' && rm.indices.length > 0) {
-      let batch = instancedBatches.get(sharedKey);
-      if (!batch) {
-        batch = { sampleObj: obj, rm, matrices: [], names: [] };
-        instancedBatches.set(sharedKey, batch);
-      }
-      batch.matrices.push(mat4);
+    const matrix = matrixFromColumns(obj.world_matrix);
+    const surface = shading !== 'wireframe' && rm.indices.length > 0;
+    const batchable = surface && obj.instance_source && !obj.is_edit_target;
+    if (batchable) {
+      const id = 'batch:' + JSON.stringify([obj.instance_source, obj.materials.map(m => m.name)]);
+      if (!batches.has(id)) batches.set(id, { obj, rm, matrices: [], names: [] });
+      const batch = batches.get(id);
+      batch.matrices.push(matrix);
       batch.names.push(obj.name);
-      if (appState.currentShading === 'solid') continue;
+      if (shading === 'solid') continue;
     }
-
-    const objRoot = new THREE.Group();
-    objRoot.applyMatrix4(mat4);
-
-    if (!sharedKey && appState.currentShading !== 'wireframe' && rm.indices.length > 0) {
-      const { geo, mat } = buildSurfaceGeoAndMat(obj, rm);
-      const mesh = new THREE.Mesh(geo, mat);
-      mesh.castShadow = true;
-      mesh.receiveShadow = true;
-      mesh.userData.objectName = obj.name;
-      objRoot.add(mesh);
+    const key = JSON.stringify([shading, obj.is_edit_target, obj.materials, !!batchable]);
+    const root = retain('object:' + obj.name, rm, key, () => buildRoot(obj, rm, surface && !batchable));
+    const color = root.userData.wireColor;
+    if (color) obj.is_active ? color.setRGB(0.09, 0.1, 0.12) : color.setRGB(0.22, 0.24, 0.28);
+    if (!root.matrix.equals(matrix)) {
+      root.matrixAutoUpdate = false;
+      root.matrix.copy(matrix);
+      root.matrixWorldNeedsUpdate = true;
+      renderer.shadowMap.needsUpdate = true;
     }
-
-    if (obj.is_edit_target && payload.mode === 'edit' && rm.vert_positions.length > 0) {
-      const vPos = [];
-      const vCol = [];
-      for (let vi = 0; vi < rm.vert_positions.length; vi++) {
-        const vp = rm.vert_positions[vi];
-        vPos.push(vp[0], vp[1], vp[2]);
-        const sel = Boolean(rm.vert_selected && rm.vert_selected[vi]);
-        if (sel) vCol.push(1.0, 0.62, 0.04);
-        else vCol.push(0.42, 0.45, 0.52);
-      }
-      const ptsGeo = new THREE.BufferGeometry();
-      ptsGeo.setAttribute('position', new THREE.Float32BufferAttribute(vPos, 3));
-      ptsGeo.setAttribute('color', new THREE.Float32BufferAttribute(vCol, 3));
-      const ptsMat = new THREE.PointsMaterial({ size: 5.5, sizeAttenuation: false, vertexColors: true });
-      objRoot.add(new THREE.Points(ptsGeo, ptsMat));
-    }
-
-    if (appState.currentShading !== 'solid' && rm.wire_edges.length > 0) {
-      const linePos = [];
-      const lineCol = [];
-      for (let ei = 0; ei < rm.wire_edges.length; ei++) {
-        const [a, b] = rm.wire_edges[ei];
-        const pa = rm.wire_positions[a];
-        const pb = rm.wire_positions[b];
-        linePos.push(pa[0], pa[1], pa[2], pb[0], pb[1], pb[2]);
-        const sel = obj.is_edit_target && rm.wire_selected[ei];
-        const col = sel ? [1.0, 0.62, 0.04] : obj.is_active ? [0.09, 0.1, 0.12] : [0.22, 0.24, 0.28];
-        lineCol.push(...col, ...col);
-      }
-      const lineGeo = new THREE.BufferGeometry();
-      lineGeo.setAttribute('position', new THREE.Float32BufferAttribute(linePos, 3));
-      lineGeo.setAttribute('color', new THREE.Float32BufferAttribute(lineCol, 3));
-      const lineMat = new THREE.LineBasicMaterial({ vertexColors: true });
-      objRoot.add(new THREE.LineSegments(lineGeo, lineMat));
-    }
-
-    sceneGroup.add(objRoot);
   }
 
-  for (const batch of instancedBatches.values()) {
-    const { geo, mat } = buildSurfaceGeoAndMat(batch.sampleObj, batch.rm);
-    const instMesh = new THREE.InstancedMesh(geo, mat, batch.matrices.length);
-    for (let i = 0; i < batch.matrices.length; i++) {
-      instMesh.setMatrixAt(i, batch.matrices[i]);
+  for (const [id, { obj, rm, names, matrices }] of batches) {
+    const mesh = retain(id, rm, JSON.stringify([names.length, obj.materials]), () => {
+      const { geo, mat } = buildSurfaceGeoAndMat(obj, rm);
+      const batch = new THREE.InstancedMesh(geo, mat, names.length);
+      batch.userData.instanceSource = obj.instance_source;
+      return batch;
+    });
+    mesh.userData.instanceNames = names;
+    const old = new THREE.Matrix4();
+    let dirty = !mesh.boundingSphere;
+    matrices.forEach((matrix, i) => {
+      mesh.getMatrixAt(i, old);
+      if (!old.equals(matrix)) {
+        mesh.setMatrixAt(i, matrix);
+        dirty = true;
+      }
+    });
+    if (dirty) {
+      mesh.instanceMatrix.needsUpdate = true;
+      mesh.computeBoundingSphere();
+      mesh.computeBoundingBox();
+      renderer.shadowMap.needsUpdate = true;
     }
-    instMesh.instanceMatrix.needsUpdate = true;
-    instMesh.userData.instanceSource = batch.sampleObj.instance_source;
-    instMesh.userData.instanceNames = batch.names;
-    instMesh.computeBoundingSphere();
-    sceneGroup.add(instMesh);
+  }
+  for (const [id, node] of nodes) {
+    if (live.has(id)) continue;
+    disposeGroup(node.root);
+    nodes.delete(id);
+    renderer.shadowMap.needsUpdate = true;
   }
 
   if (payload.mode === 'edit') {

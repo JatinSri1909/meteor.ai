@@ -116,35 +116,43 @@ function buildHdrEnvTexture(env) {
   return tex;
 }
 
+let lightKey;
 export function syncSceneLightsAndEnv(payload) {
-  renderer.shadowMap.needsUpdate = true;
-  while (sceneLightGroup.children.length > 0) {
-    sceneLightGroup.remove(sceneLightGroup.children[0]);
-  }
-  let lightCount = 0;
-  for (const obj of payload.objects || []) {
-    if (!obj.visible || !obj.light) continue;
-    const ld = obj.light;
-    const col = new THREE.Color().fromArray(ld.color || [1, 1, 1]);
-    const energy = ld.energy ?? 2.0;
-    const pos = obj.location || [0, 0, 4];
-    if (ld.light_kind === 'sun') {
-      const dl = new THREE.DirectionalLight(col, energy * 0.9);
-      dl.position.set(pos[0], pos[1], pos[2]);
-      dl.castShadow = true;
-      sceneLightGroup.add(dl);
-      lightCount++;
-    } else {
-      const pl = new THREE.PointLight(col, energy * 4.0, 40, 1.6);
-      pl.position.set(pos[0], pos[1], pos[2]);
-      pl.castShadow = true;
-      sceneLightGroup.add(pl);
-      lightCount++;
+  const lights = payload.objects.filter(o => o.visible && o.light);
+  const key = JSON.stringify([payload.render?.lighting, lights.map(o => [o.light, o.location])]);
+  if (key !== lightKey) {
+    lightKey = key;
+    renderer.shadowMap.needsUpdate = true;
+    while (sceneLightGroup.children.length > 0) {
+      sceneLightGroup.children[0].dispose?.();
+      sceneLightGroup.remove(sceneLightGroup.children[0]);
     }
+    let lightCount = 0;
+    for (const obj of payload.objects || []) {
+      if (!obj.visible || !obj.light) continue;
+      const ld = obj.light;
+      const col = new THREE.Color().fromArray(ld.color || [1, 1, 1]);
+      const energy = ld.energy ?? 2.0;
+      const pos = obj.location || [0, 0, 4];
+      if (ld.light_kind === 'sun') {
+        const dl = new THREE.DirectionalLight(col, energy * 0.9);
+        dl.position.set(pos[0], pos[1], pos[2]);
+        dl.castShadow = true;
+        sceneLightGroup.add(dl);
+        lightCount++;
+      } else {
+        const pl = new THREE.PointLight(col, energy * 4.0, 40, 1.6);
+        pl.position.set(pos[0], pos[1], pos[2]);
+        pl.castShadow = true;
+        sceneLightGroup.add(pl);
+        lightCount++;
+      }
+    }
+    const useSceneLights = Boolean(payload.render?.lighting) && lightCount > 0;
+    sceneLightGroup.visible = useSceneLights;
+    studioLightGroup.visible = !useSceneLights;
+
   }
-  const useSceneLights = Boolean(payload.render?.lighting) && lightCount > 0;
-  sceneLightGroup.visible = useSceneLights;
-  studioLightGroup.visible = !useSceneLights;
 
   if (payload.render?.hdr_environment) {
     const env = payload.render.hdr_environment;

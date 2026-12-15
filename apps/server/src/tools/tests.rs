@@ -1,0 +1,866 @@
+use super::*;
+#[test]
+fn failed_curve_operations_preserve_objects_and_history() {
+    let mut scene = Scene::new();
+    dispatch_tool(
+        &mut scene,
+        "add_curve",
+        json!({"name":"Stem","points":[[0,0,0],[0,0,1]],"location":[3,1,2]}),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "add_primitive",
+        json!({"name":"Petal","type":"cube"}),
+    )
+    .unwrap();
+    let original = serde_json::to_value(&scene.data).unwrap();
+    let depth = scene.summary().undo_depth;
+    for (name, args) in [
+        ("edit_curve", json!({"object":"Stem","bezier_points":[]})),
+        (
+            "edit_curve",
+            json!({"object":"Stem","update_point":{"index":0,"co":[1,2,3],"handle_left":"bad"}}),
+        ),
+        (
+            "object_transform",
+            json!({"object":"Stem","apply_transforms":true}),
+        ),
+        (
+            "object_ops",
+            json!({"object":"Stem","operation":"join","sources":["Petal"]}),
+        ),
+        (
+            "execute_batch",
+            json!({"steps":[{"name":"add_primitive","arguments":{"type":"cube"}},{"name":"missing"}]}),
+        ),
+    ] {
+        assert!(dispatch_tool(&mut scene, name, args).is_err());
+        assert_eq!(original, serde_json::to_value(&scene.data).unwrap());
+        assert_eq!(scene.summary().undo_depth, depth);
+    }
+}
+#[test]
+fn scatter_export_and_atomic_undo() {
+    let mut scene = Scene::new();
+    let steps = json!({"steps":[
+    {"name":"add_primitive","arguments":{"name":"Ground","type":"plane"}},
+    {"name":"add_primitive","arguments":{"name":"Seed","type":"cube","size":0.1}},
+    {"name":"scatter_objects","arguments":{"name":"Plants","target":"Ground","source":"Seed","seed":14,"count":12}},
+    {"name":"collection_ops","arguments":{"name":"Plants","offset":[0,0,1]}}
+    ]});
+    dispatch_tool(&mut scene, "execute_batch", steps.clone()).unwrap();
+    let location = scene.data.objects[2].location;
+    assert_eq!(location[2], 1.);
+    assert_eq!(scene.data.collections["Plants"].len(), 12);
+    assert!(scene.delete_object("Seed").is_err());
+    let glb = export_glb_bytes(&scene).unwrap();
+    let len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+    let doc: Value = serde_json::from_slice(&glb[20..20 + len]).unwrap();
+    assert_eq!(doc["nodes"].as_array().unwrap().len(), 14);
+    assert_eq!(doc["meshes"].as_array().unwrap().len(), 2);
+    scene.undo().unwrap();
+    assert!(scene.data.objects.is_empty());
+    dispatch_tool(&mut scene, "execute_batch", steps).unwrap();
+    assert_eq!(scene.data.objects[2].location, location);
+}
+#[test]
+fn studio_render_and_texture_round_trip() {
+    let mut scene = Scene::new();
+    for (name, args) in [
+        (
+            "add_primitive",
+            json!({"name":"Backdrop","type":"cube","location":[0,1,1]}),
+        ),
+        ("add_text", json!({"name":"Label","text":"5K"})),
+        (
+            "set_camera",
+            json!({"eye":[4,-4,3],"target":[0,0,1],"ortho_height":5}),
+        ),
+        ("add_light", json!({"light_kind":"sun"})),
+        ("set_environment", json!({"background":[[1,0,1],[0,0,1]]})),
+        (
+            "set_render_settings",
+            json!({"lighting":true,"shadows":true,"ao":0.4,"bloom":0.25,"pixel_size":2}),
+        ),
+        ("uv_project", json!({"object":"Label","mode":"xz"})),
+    ] {
+        dispatch_tool(&mut scene, name, args).unwrap();
+    }
+    let camera = json!({"view":"camera","width":144,"height":144,"shading":"solid","show_grid":false,"show_axes":false});
+    let path = std::env::temp_dir().join(format!("blend-render-{}.png", std::process::id()));
+    let png = dispatch_tool(&mut scene, "render_viewport", camera.clone())
+        .unwrap()
+        .image_png
+        .unwrap();
+    std::fs::write(&path, png).unwrap();
+    let output = dispatch_tool(
+        &mut scene,
+        "compare_reference",
+        json!({"path":path,"camera":camera}),
+    )
+    .unwrap();
+    assert_eq!(output.data["mae"], 0.);
+    dispatch_tool(
+        &mut scene,
+        "load_texture",
+        json!({"path":path,"material_name":"Photo"}),
+    )
+    .unwrap();
+    std::fs::remove_file(path).unwrap();
+    dispatch_tool(
+        &mut scene,
+        "set_shader",
+        json!({"assign_to_object":"Label","material_name":"Photo"}),
+    )
+    .unwrap();
+    let encoded = serde_json::to_vec(&scene.data).unwrap();
+    let loaded: SceneData = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(loaded.render.camera.unwrap().ortho_height, Some(5.));
+    assert!(loaded.materials["Photo"].texture.is_some());
+}
+
+#[test]
+fn editing_and_geometry_mcp_tools_round_trip() {
+    let mut scene = Scene::new();
+
+    // 1. Live editable outline text -> edit_text -> convert_text_to_mesh
+    let add_out = dispatch_tool(
+        &mut scene,
+        "add_text",
+        json!({
+            "name": "HeroSign",
+            "text": "AV",
+            "font_mode": "outline",
+            "kerning": true,
+            "align": "center",
+            "editable": true
+        }),
+    )
+    .unwrap();
+    assert_eq!(add_out.data["kind"], "text");
+
+    let edit_out = dispatch_tool(
+        &mut scene,
+        "edit_text",
+        json!({ "object": "HeroSign", "text": "METEOR", "size": 1.5 }),
+    )
+    .unwrap();
+    assert_eq!(edit_out.data["text"]["text"], "METEOR");
+
+    let bake_out = dispatch_tool(
+        &mut scene,
+        "convert_text_to_mesh",
+        json!({ "object": "HeroSign" }),
+    )
+    .unwrap();
+    assert!(bake_out.data["stats"]["faces"].as_u64().unwrap() > 0);
+
+    // 2. Hierarchical collections + recursive collection_ops + get_scene_info
+    dispatch_tool(
+        &mut scene,
+        "add_primitive",
+        json!({"type": "cube", "name": "PropA"}),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "add_primitive",
+        json!({"type": "cube", "name": "PropB", "location": [2.0, 0.0, 0.0]}),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "create_collection",
+        json!({"name": "Env", "objects": ["PropA"]}),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "create_collection",
+        json!({"name": "Props", "objects": ["PropB"], "parent": "Env"}),
+    )
+    .unwrap();
+
+    // Cycle should be rejected
+    assert!(
+        dispatch_tool(
+            &mut scene,
+            "collection_ops",
+            json!({"name": "Env", "parent": "Props"})
+        )
+        .is_err(),
+        "Cyclic collection reparenting must fail"
+    );
+
+    // Recursive offset moves both PropA and PropB
+    dispatch_tool(
+        &mut scene,
+        "collection_ops",
+        json!({"name": "Env", "offset": [0.0, 0.0, 3.0], "recursive": true}),
+    )
+    .unwrap();
+    assert!((scene.find_object("PropA").unwrap().location[2] - 3.0).abs() < 1e-4);
+    assert!((scene.find_object("PropB").unwrap().location[2] - 3.0).abs() < 1e-4);
+
+    let info = dispatch_tool(&mut scene, "get_scene_info", json!({})).unwrap();
+    assert_eq!(info.data["collection_parents"]["Props"], "Env");
+
+    // 3. View-projected knife_cut + ABF unwrap_uvs + uv_overlap_check
+    let kc = dispatch_tool(
+        &mut scene,
+        "knife_cut",
+        json!({
+            "object": "PropA",
+            "points": [[-1.2, -2.0, 3.0], [1.2, -2.0, 3.0]],
+            "view_dir": [0.0, 1.0, 0.0],
+            "occlude_geometry": true
+        }),
+    )
+    .unwrap();
+    assert!(kc.data["selection"]["selected_edges"].as_u64().unwrap() >= 1);
+
+    let abf = dispatch_tool(
+        &mut scene,
+        "mesh_ops",
+        json!({ "object": "PropA", "operation": "unwrap_uvs", "method": "abf", "margin": 0.02 }),
+    )
+    .unwrap();
+    assert_eq!(abf.data["method"], "abf");
+    assert!(abf.data["uv_diagnostics"]["total_tris"].as_u64().unwrap() > 0);
+
+    let diag = dispatch_tool(
+        &mut scene,
+        "mesh_ops",
+        json!({ "object": "PropA", "operation": "uv_overlap_check" }),
+    )
+    .unwrap();
+    assert!(diag.data["uv_diagnostics"]["total_tris"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn uv_overlap_check_reports_folded_face_without_changing_scene_or_history() {
+    let mut scene = Scene::new();
+    import_obj_into_scene(&mut scene, "o Folded\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nvt 1 1\nf 1/1 2/2 3/3 4/4", "Folded").unwrap();
+    let before = serde_json::to_value(&scene.data).unwrap();
+    let result = dispatch_tool(
+        &mut scene,
+        "mesh_ops",
+        json!({"object": "Folded", "operation": "uv_overlap_check"}),
+    )
+    .unwrap();
+    assert_eq!(result.data["uv_diagnostics"]["overlapping_pairs"], 1);
+    assert!(!result.mutated);
+    assert_eq!(serde_json::to_value(&scene.data).unwrap(), before);
+    assert_eq!(scene.undo().unwrap(), "import_obj");
+}
+
+#[test]
+fn collection_changes_preserve_atomic_undo_and_redo() {
+    let mut scene = Scene::new();
+    for (tool, args) in [
+        ("add_primitive", json!({"type": "cube", "name": "Prop"})),
+        ("create_collection", json!({"name": "Parent"})),
+        (
+            "create_collection",
+            json!({"name": "Child", "objects": ["Prop"]}),
+        ),
+    ] {
+        dispatch_tool(&mut scene, tool, args).unwrap();
+    }
+    let before = serde_json::to_value(&scene.data).unwrap();
+    dispatch_tool(
+        &mut scene,
+        "collection_ops",
+        json!({"name": "Child", "parent": "Parent", "offset": [0, 0, 3]}),
+    )
+    .unwrap();
+    let after = serde_json::to_value(&scene.data).unwrap();
+    assert_eq!(scene.undo().unwrap(), "collection_ops");
+    assert_eq!(serde_json::to_value(&scene.data).unwrap(), before);
+
+    // The two requested links form a cycle even though the collections are
+    // unparented in the current scene.
+    let invalid = json!({"name": "Parent", "parent": "Child", "children": ["Child"],
+        "objects": ["Prop"], "visible": false});
+    assert!(dispatch_tool(&mut scene, "create_collection", invalid.clone()).is_err());
+    assert_eq!(serde_json::to_value(&scene.data).unwrap(), before);
+    assert_eq!(scene.redo().unwrap(), "collection_ops");
+    assert_eq!(serde_json::to_value(&scene.data).unwrap(), after);
+
+    scene.disable_history();
+    assert!(dispatch_tool(&mut scene, "create_collection", invalid).is_err());
+    assert_eq!(serde_json::to_value(&scene.data).unwrap(), after);
+}
+
+#[test]
+fn multires_and_high_res_voxel_remesh_mcp_round_trip() {
+    let mut scene = Scene::new();
+    dispatch_tool(
+        &mut scene,
+        "add_primitive",
+        json!({ "type": "cube", "name": "Head", "size": 2.0 }),
+    )
+    .unwrap();
+
+    // Add Multires level 1 and subdivide to level 2
+    let add_mr = dispatch_tool(
+        &mut scene,
+        "add_modifier",
+        json!({ "object": "Head", "type": "multires", "levels": 1 }),
+    )
+    .unwrap();
+    assert_eq!(add_mr.data["modifier_index"], 0);
+
+    let sub = dispatch_tool(
+        &mut scene,
+        "modifier_ops",
+        json!({ "object": "Head", "operation": "subdivide", "index": 0 }),
+    )
+    .unwrap();
+    assert_eq!(sub.data["levels"], 2);
+    assert_eq!(sub.data["sculpt_level"], 2);
+
+    // Dyntopo on active Multires level > 0 must error without mutating undo history
+    let depth_before = scene.summary().undo_depth;
+    assert!(dispatch_tool(
+        &mut scene,
+        "sculpt_stroke",
+        json!({
+            "object": "Head",
+            "brush": "draw",
+            "points": [[0.0, 0.0, 1.0]],
+            "radius": 0.4,
+            "dyntopo": true
+        })
+    )
+    .is_err());
+    assert_eq!(scene.summary().undo_depth, depth_before);
+
+    // Sculpt high-frequency detail on level 2
+    let sc2 = dispatch_tool(
+        &mut scene,
+        "sculpt_stroke",
+        json!({
+            "object": "Head",
+            "brush": "draw",
+            "points": [[0.0, 0.0, 0.9]],
+            "radius": 0.5,
+            "strength": 0.8,
+            "symmetry_x": false
+        }),
+    )
+    .unwrap();
+    assert_eq!(sc2.data["multires_level"], 2);
+    assert!(sc2.data["affected"].as_u64().unwrap() > 0);
+
+    // Drop to level 0, verify base cage still has 6 faces, then return to level 2
+    dispatch_tool(
+        &mut scene,
+        "modifier_ops",
+        json!({ "object": "Head", "operation": "set_level", "index": 0, "level": 0 }),
+    )
+    .unwrap();
+    assert_eq!(scene.evaluated_mesh("Head").unwrap().face_ids().len(), 6);
+
+    dispatch_tool(
+        &mut scene,
+        "modifier_ops",
+        json!({ "object": "Head", "operation": "set_level", "index": 0, "level": 2 }),
+    )
+    .unwrap();
+    assert_eq!(scene.evaluated_mesh("Head").unwrap().face_ids().len(), 96);
+
+    // apply_base + delete_higher + apply
+    dispatch_tool(
+        &mut scene,
+        "modifier_ops",
+        json!({ "object": "Head", "operation": "apply_base", "index": 0 }),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "modifier_ops",
+        json!({ "object": "Head", "operation": "set_level", "index": 0, "level": 1 }),
+    )
+    .unwrap();
+    let del_hi = dispatch_tool(
+        &mut scene,
+        "modifier_ops",
+        json!({ "object": "Head", "operation": "delete_higher", "index": 0 }),
+    )
+    .unwrap();
+    assert_eq!(del_hi.data["levels"], 1);
+
+    dispatch_tool(
+        &mut scene,
+        "modifier_ops",
+        json!({ "object": "Head", "operation": "apply", "index": 0 }),
+    )
+    .unwrap();
+    assert!(scene.find_object("Head").unwrap().modifiers.is_empty());
+
+    // High-res voxel_remesh parameter validation + execution
+    assert!(dispatch_tool(
+        &mut scene,
+        "voxel_remesh",
+        json!({ "object": "Head", "voxel_size": 0.05, "max_resolution": 512 })
+    )
+    .is_err());
+    let vr = dispatch_tool(
+        &mut scene,
+        "voxel_remesh",
+        json!({ "object": "Head", "voxel_size": 0.08, "max_resolution": 160 }),
+    )
+    .unwrap();
+    assert_eq!(vr.data["max_resolution"], 160);
+    assert!(vr.data["stats"]["faces"].as_u64().unwrap() > 100);
+}
+
+#[test]
+fn voxel_remesh_preserves_multires_detail_and_multires_mask_protects_strokes() {
+    let mut scene = Scene::new();
+    dispatch_tool(
+        &mut scene,
+        "add_primitive",
+        json!({ "type": "cube", "name": "SculptObj", "size": 2.0 }),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "add_modifier",
+        json!({ "object": "SculptObj", "type": "multires", "levels": 2, "sculpt_level": 2 }),
+    )
+    .unwrap();
+
+    // 1. Mask the +Z pole on Multires level 2, then Draw at +Z: masked center should move much less than unmasked control
+    let eval_before = scene.evaluated_mesh("SculptObj").unwrap();
+    let max_z_before = eval_before.aabb().max.z;
+
+    dispatch_tool(
+        &mut scene,
+        "sculpt_stroke",
+        json!({
+            "object": "SculptObj",
+            "brush": "mask",
+            "points": [[0.0, 0.0, max_z_before]],
+            "radius": 0.8,
+            "strength": 1.0
+        }),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "sculpt_stroke",
+        json!({
+            "object": "SculptObj",
+            "brush": "draw",
+            "points": [[0.0, 0.0, max_z_before]],
+            "radius": 0.45,
+            "strength": 0.9
+        }),
+    )
+    .unwrap();
+    let max_z_masked = scene.evaluated_mesh("SculptObj").unwrap().aabb().max.z;
+    assert!(
+        (max_z_masked - max_z_before).abs() < 0.05,
+        "Multires Mask stroke must protect subsequent Draw stroke (before={}, after={})",
+        max_z_before,
+        max_z_masked
+    );
+
+    // 1b. sculpt_mask clear must clear the active Multires level-2 mask
+    dispatch_tool(
+        &mut scene,
+        "sculpt_mask",
+        json!({ "object": "SculptObj", "operation": "clear" }),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "sculpt_stroke",
+        json!({
+            "object": "SculptObj",
+            "brush": "draw",
+            "points": [[0.0, 0.0, max_z_before]],
+            "radius": 0.45,
+            "strength": 0.9
+        }),
+    )
+    .unwrap();
+    let max_z_unmasked = scene.evaluated_mesh("SculptObj").unwrap().aabb().max.z;
+    assert!(
+        max_z_unmasked > max_z_before + 0.08,
+        "sculpt_mask clear must clear Multires mask so Draw displaces +Z (before={}, after={})",
+        max_z_before,
+        max_z_unmasked
+    );
+
+    // 1c. set_level: 256 must be rejected rather than wrapping to u8(0)
+    assert!(
+        dispatch_tool(
+            &mut scene,
+            "modifier_ops",
+            json!({ "object": "SculptObj", "operation": "set_level", "index": 0, "level": 256 })
+        )
+        .is_err(),
+        "set_level: 256 must return an out-of-range error"
+    );
+
+    // 2. Sculpt an unmasked bump at -Z on Multires level 2, switch down to level 1, then voxel_remesh
+    let min_z_before = eval_before.aabb().min.z;
+    dispatch_tool(
+        &mut scene,
+        "sculpt_stroke",
+        json!({
+            "object": "SculptObj",
+            "brush": "draw",
+            "points": [[0.0, 0.0, min_z_before]],
+            "radius": 0.5,
+            "strength": 1.0
+        }),
+    )
+    .unwrap();
+    let min_z_sculpted = scene.evaluated_mesh("SculptObj").unwrap().aabb().min.z;
+    assert!(
+        min_z_sculpted < min_z_before - 0.1,
+        "Unmasked Multires Draw stroke should push -Z outward"
+    );
+    dispatch_tool(
+        &mut scene,
+        "modifier_ops",
+        json!({ "object": "SculptObj", "operation": "set_level", "index": 0, "level": 1 }),
+    )
+    .unwrap();
+
+    dispatch_tool(
+        &mut scene,
+        "voxel_remesh",
+        json!({ "object": "SculptObj", "voxel_size": 0.08 }),
+    )
+    .unwrap();
+    let min_z_remeshed = scene.evaluated_mesh("SculptObj").unwrap().aabb().min.z;
+    assert!(
+        min_z_remeshed < min_z_before - 0.08,
+        "voxel_remesh must bake and preserve Multires sculpted detail (before={}, sculpted={}, remeshed={})",
+        min_z_before,
+        min_z_sculpted,
+        min_z_remeshed
+    );
+    assert!(
+        scene.find_object("SculptObj").unwrap().modifiers.is_empty(),
+        "Baked Multires modifier should be removed after voxel_remesh"
+    );
+}
+
+#[test]
+fn materials_lighting_hdr_cameras_and_export_mcp_round_trip() {
+    let mut scene = Scene::new();
+    dispatch_tool(
+        &mut scene,
+        "add_primitive",
+        json!({ "type": "uv_sphere", "name": "Orb", "radius": 1.0 }),
+    )
+    .unwrap();
+
+    let mat_res = dispatch_tool(
+        &mut scene,
+        "set_material",
+        json!({
+            "material_name": "JadeGlass",
+            "base_color": [0.3, 0.85, 0.65, 0.75],
+            "metallic": 0.05,
+            "roughness": 0.2,
+            "texture": { "kind": "noise", "secondary_color": [0.1, 0.45, 0.35], "scale": 5.0, "octaves": 4 },
+            "bump_map": { "kind": "voronoi", "scale": 7.0, "randomness": 0.85 },
+            "bump_strength": 0.8,
+            "alpha_mode": "blend",
+            "transmission": 0.6,
+            "ior": 1.54,
+            "subsurface": 0.45,
+            "subsurface_color": [0.4, 1.0, 0.6],
+            "assign_to_object": "Orb"
+        }),
+    )
+    .unwrap();
+    assert!((mat_res.data["material"]["ior"].as_f64().unwrap() - 1.54).abs() < 1e-4);
+
+    dispatch_tool(
+        &mut scene,
+        "add_light",
+        json!({ "name": "StudioArea", "light_kind": "area", "location": [2.0, -3.0, 4.0], "energy": 5.0, "size": 2.5, "size_y": 1.5 }),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "add_light",
+        json!({ "name": "RimBulb", "light_kind": "point", "location": [-2.5, 2.0, 2.5], "energy": 6.0 }),
+    )
+    .unwrap();
+
+    dispatch_tool(
+        &mut scene,
+        "add_camera",
+        json!({ "name": "MainCam", "location": [0.0, -4.5, 1.2], "target": [0.0, 0.0, 0.0], "fov_deg": 40.0, "set_active": true }),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "add_camera",
+        json!({ "name": "SideCam", "location": [4.5, 0.0, 1.0], "target": [0.0, 0.0, 0.0], "ortho_height": 3.5, "set_active": false }),
+    )
+    .unwrap();
+
+    dispatch_tool(
+        &mut scene,
+        "set_environment",
+        json!({
+            "hdr": {
+                "zenith_color": [0.2, 0.45, 0.9],
+                "horizon_color": [0.85, 0.88, 0.95],
+                "intensity": 1.2,
+                "exposure": 1.15
+            }
+        }),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "set_render_settings",
+        json!({ "lighting": true, "shadows": true, "ao": 0.25, "bloom": 0.4, "exposure": 1.2 }),
+    )
+    .unwrap();
+
+    let render_main = dispatch_tool(
+        &mut scene,
+        "render_viewport",
+        json!({ "view": "camera", "shading": "solid", "width": 128, "height": 128, "show_grid": false }),
+    )
+    .unwrap();
+    assert!(render_main.image_png.is_some());
+
+    dispatch_tool(
+        &mut scene,
+        "set_active_camera",
+        json!({ "camera": "SideCam" }),
+    )
+    .unwrap();
+    assert_eq!(scene.data.active_camera.as_deref(), Some("SideCam"));
+
+    let render_explicit = dispatch_tool(
+        &mut scene,
+        "render_viewport",
+        json!({ "view": "camera", "camera_object": "MainCam", "shading": "solid", "width": 128, "height": 128 }),
+    )
+    .unwrap();
+    assert!(render_explicit.image_png.is_some());
+
+    // Verify GLB export includes cameras & lights via MCP tool
+    let out_path = std::env::temp_dir().join("meteor_render_mcp_test.glb");
+    let exp = dispatch_tool(
+        &mut scene,
+        "export_model",
+        json!({ "format": "glb", "path": out_path.to_str().unwrap() }),
+    )
+    .unwrap();
+    assert!(exp.data["bytes"].as_u64().unwrap() > 500);
+    let _ = std::fs::remove_file(&out_path);
+}
+
+#[test]
+fn rigging_skinning_shape_keys_and_animation_mcp_round_trip() {
+    let mut scene = Scene::new();
+    dispatch_tool(
+        &mut scene,
+        "add_primitive",
+        json!({ "type": "cylinder", "name": "Body", "radius": 0.3, "depth": 2.0, "location": [0.0, 0.0, 1.0] }),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "add_armature",
+        json!({
+            "name": "CharRig",
+            "bones": [
+                { "name": "Spine", "head": [0.0, 0.0, 0.0], "tail": [0.0, 0.0, 1.0] },
+                { "name": "Chest", "parent": "Spine", "head": [0.0, 0.0, 1.0], "tail": [0.0, 0.0, 2.0] }
+            ]
+        }),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "edit_armature",
+        json!({
+            "operation": "add_bone",
+            "armature": "CharRig",
+            "bone": "Head",
+            "parent": "Chest",
+            "head": [0.0, 0.0, 2.0],
+            "tail": [0.0, 0.0, 2.5]
+        }),
+    )
+    .unwrap();
+    let skin = dispatch_tool(
+        &mut scene,
+        "skin_mesh",
+        json!({ "operation": "bind_auto", "mesh": "Body", "armature": "CharRig" }),
+    )
+    .unwrap();
+    assert!(skin.data["weighted_vertices"].as_u64().unwrap() > 0);
+
+    dispatch_tool(
+        &mut scene,
+        "edit_armature",
+        json!({
+            "operation": "set_constraint",
+            "armature": "CharRig",
+            "bone": "Chest",
+            "constraint": { "type": "limit_rotation", "min_deg": [-90.0, -60.0, -90.0], "max_deg": [90.0, 60.0, 90.0] }
+        }),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "pose_bone",
+        json!({
+            "armature": "CharRig",
+            "bone": "Chest",
+            "rotation_deg": [35.0, 0.0, 0.0]
+        }),
+    )
+    .unwrap();
+
+    dispatch_tool(
+        &mut scene,
+        "shape_key_ops",
+        json!({ "operation": "add", "object": "Body", "name": "Breathe", "offset": [0.1, 0.0, 0.0], "value": 0.5 }),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "shape_key_ops",
+        json!({ "operation": "set_value", "object": "Body", "name": "Breathe", "value": 0.75 }),
+    )
+    .unwrap();
+
+    dispatch_tool(
+        &mut scene,
+        "animation_ops",
+        json!({ "operation": "set_range", "frame_start": 0, "frame_end": 24, "fps": 24 }),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "animation_ops",
+        json!({
+            "operation": "insert_keyframe",
+            "target": { "kind": "bone_rotation", "armature": "CharRig", "bone": "Chest" },
+            "frame": 0,
+            "value": [0.0, 0.0, 0.0],
+            "interpolation": "linear"
+        }),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "animation_ops",
+        json!({
+            "operation": "insert_keyframe",
+            "target": { "kind": "bone_rotation", "armature": "CharRig", "bone": "Chest" },
+            "frame": 24,
+            "value": [0.0, 40.0, 0.0],
+            "interpolation": "linear"
+        }),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "animation_ops",
+        json!({ "operation": "set_frame", "frame": 12 }),
+    )
+    .unwrap();
+
+    // Render CPU viewport with visible armature overlay
+    let render = dispatch_tool(
+        &mut scene,
+        "render_viewport",
+        json!({ "view": "front", "shading": "solid", "width": 128, "height": 128 }),
+    )
+    .unwrap();
+    assert!(render.image_png.is_some());
+
+    // Export animated GLB and verify skins + animations exist
+    let out_path = std::env::temp_dir().join("meteor_rig_mcp_test.glb");
+    let exp = dispatch_tool(
+        &mut scene,
+        "export_model",
+        json!({ "format": "glb", "path": out_path.to_str().unwrap() }),
+    )
+    .unwrap();
+    assert!(exp.data["bytes"].as_u64().unwrap() > 500);
+    let bytes = std::fs::read(&out_path).unwrap();
+    let json_len = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+    let gltf: serde_json::Value = serde_json::from_slice(&bytes[20..20 + json_len]).unwrap();
+    assert!(gltf["skins"].as_array().is_some_and(|s| !s.is_empty()));
+    assert!(gltf["animations"].as_array().is_some_and(|a| !a.is_empty()));
+    let _ = std::fs::remove_file(&out_path);
+
+    // Reject scalar value on 3-component ObjectLocation keyframe
+    assert!(dispatch_tool(
+        &mut scene,
+        "animation_ops",
+        json!({
+            "operation": "insert_keyframe",
+            "frame": 0,
+            "target": { "kind": "object_location", "object": "LimbMesh" },
+            "value": 2.0
+        })
+    )
+    .is_err());
+}
+
+#[test]
+fn binary_updates_reuse_geometry_and_reject_obsolete_revisions() {
+    let state = EngineState::new();
+    state
+        .execute_tool("add_primitive", json!({"name":"A / B","type":"cube"}))
+        .unwrap();
+    let get = || {
+        serde_json::from_str::<Value>(&state.snapshot(true)).unwrap()["scene"]["objects"][0].clone()
+    };
+    let first = get();
+    assert!(first["render_mesh"].is_null());
+    let rev = first["mesh_rev"].as_str().unwrap();
+    let path = format!("A%20%2F%20B/{rev}.bin");
+    let bytes = state.mesh_bytes(&path).unwrap();
+    assert_eq!(&bytes[..4], b"MET1");
+    let word = |i: usize| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
+    assert_eq!(word(1), 1);
+    assert_eq!(word(8), 36);
+    let legacy: Value = serde_json::from_str(&state.viewport_snapshot_json()).unwrap();
+    let obj = &legacy["scene"]["objects"][0];
+    assert!(obj.get("mesh_rev").is_none());
+    assert_eq!(obj["render_mesh"]["indices"].as_array().unwrap().len(), 36);
+    state
+        .execute_tool(
+            "object_transform",
+            json!({"object":"A / B","location":[1,2,3]}),
+        )
+        .unwrap();
+    assert_eq!(get()["mesh_rev"], rev);
+    assert!(std::sync::Arc::ptr_eq(
+        &bytes,
+        &state.mesh_bytes(&path).unwrap()
+    ));
+    {
+        let mut scene = state.scene.lock().unwrap();
+        let ObjectData::Mesh { mesh } = &mut scene.data.objects[0].data else {
+            panic!()
+        };
+        mesh.verts[0].as_mut().unwrap().mask = 1.0;
+    }
+    assert_ne!(get()["mesh_rev"], rev);
+    assert!(state.mesh_bytes(&path).is_none());
+    assert!(state.mesh_bytes("%GG/1.bin").is_none());
+}

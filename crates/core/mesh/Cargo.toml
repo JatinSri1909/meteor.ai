@@ -1,0 +1,14 @@
+[package]
+name = "mesh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+math.workspace = true
+serde.workspace = true
+font8x8.workspace = true

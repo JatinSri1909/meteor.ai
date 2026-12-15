@@ -6,18 +6,18 @@
 | --- | --- | --- |
 | MCP | `tools/list` | `tools/call` with `name` and `arguments` |
 | HTTP | `GET /api/tools` | `POST /api/tool` with `name` and `arguments` |
-| CLI | `blend_server tools` or `blend_server tools sculpt_stroke` | `blend_server exec <steps.json> [--json]` |
+| CLI | `meteor tools` or `meteor tools sculpt_stroke` | `meteor exec <steps.json> [--json]` |
 
 All three return schemas from the same source. From the repository root, run the CLI through Cargo to pick up source changes. On Windows with MSVC, run these commands in a Visual Studio Developer PowerShell.
 
 ```powershell
-cargo run --release -p blend_server -- tools voxel_remesh
-cargo run --release -p blend_server -- exec examples/sculpt_workflow.json --json
+cargo run --release -p server -- tools voxel_remesh
+cargo run --release -p server -- exec examples/sculpt_workflow.json --json
 ```
 
 Each `exec` run starts an empty scene and executes the array in order. With `--json`, standard output carries one JSON object per completed step. A failure emits a final object with an `error` field and exits with status 1. A tool failure also includes its step number and tool name. Use a persistent MCP or HTTP session for interactive edits.
 
-If an expected tool is missing, relaunch the server from a current build and query the schemas again. On Windows, stop any server running from `target/release/blend_server.exe` if the rebuild cannot replace that file.
+If an expected tool is missing, relaunch the server from a current build and query the schemas again. On Windows, stop any server running from `target/release/meteor.exe` if the rebuild cannot replace that file.
 
 ## Large recipes
 
@@ -63,7 +63,7 @@ Planar, box and cylindrical projections cover the entire mesh. Use `mesh_ops` wi
 
 ## Camera and reference checks
 
-Run `cargo run --release -p blend_server -- exec examples/lilac_square/studio.json --fast` from the repository root. The recipe reads the saved scene and writes `target/LilacStudio.png`. It uses the CPU renderer.
+The `examples/sculpt_workflow.json` recipe renders a front view and uses matching pixel coordinates with `pick_surface`.
 
 Use `set_camera` with world-space `eye` and `target`. Supply `ortho_height` for the vertical field in world units, or omit it and use `fov_deg` for perspective. Set `view` to `camera` in both renders and picks. Use `set_environment.background` for center and edge RGB triples in [0, 1]. Enable `lighting` in `set_render_settings` to use scene lights and `shadows` for filtered shadow maps. The sun shines along its local negative Z axis.
 
