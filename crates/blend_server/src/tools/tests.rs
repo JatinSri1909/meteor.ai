@@ -637,3 +637,158 @@ fn materials_lighting_hdr_cameras_and_export_mcp_round_trip() {
     assert!(exp.data["bytes"].as_u64().unwrap() > 500);
     let _ = std::fs::remove_file(&out_path);
 }
+
+#[test]
+fn rigging_skinning_shape_keys_and_animation_mcp_round_trip() {
+    let mut scene = Scene::new();
+    dispatch_tool(
+        &mut scene,
+        "add_primitive",
+        json!({ "type": "cylinder", "name": "Body", "radius": 0.3, "depth": 2.0, "location": [0.0, 0.0, 1.0] }),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "add_armature",
+        json!({
+            "name": "CharRig",
+            "bones": [
+                { "name": "Spine", "head": [0.0, 0.0, 0.0], "tail": [0.0, 0.0, 1.0] },
+                { "name": "Chest", "parent": "Spine", "head": [0.0, 0.0, 1.0], "tail": [0.0, 0.0, 2.0] }
+            ]
+        }),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "edit_armature",
+        json!({
+            "operation": "add_bone",
+            "armature": "CharRig",
+            "bone": "Head",
+            "parent": "Chest",
+            "head": [0.0, 0.0, 2.0],
+            "tail": [0.0, 0.0, 2.5]
+        }),
+    )
+    .unwrap();
+    let skin = dispatch_tool(
+        &mut scene,
+        "skin_mesh",
+        json!({ "operation": "bind_auto", "mesh": "Body", "armature": "CharRig" }),
+    )
+    .unwrap();
+    assert!(skin.data["weighted_vertices"].as_u64().unwrap() > 0);
+
+    dispatch_tool(
+        &mut scene,
+        "edit_armature",
+        json!({
+            "operation": "set_constraint",
+            "armature": "CharRig",
+            "bone": "Chest",
+            "constraint": { "type": "limit_rotation", "min_deg": [-90.0, -60.0, -90.0], "max_deg": [90.0, 60.0, 90.0] }
+        }),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "pose_bone",
+        json!({
+            "armature": "CharRig",
+            "bone": "Chest",
+            "rotation_deg": [35.0, 0.0, 0.0]
+        }),
+    )
+    .unwrap();
+
+    dispatch_tool(
+        &mut scene,
+        "shape_key_ops",
+        json!({ "operation": "add", "object": "Body", "name": "Breathe", "offset": [0.1, 0.0, 0.0], "value": 0.5 }),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "shape_key_ops",
+        json!({ "operation": "set_value", "object": "Body", "name": "Breathe", "value": 0.75 }),
+    )
+    .unwrap();
+
+    dispatch_tool(
+        &mut scene,
+        "animation_ops",
+        json!({ "operation": "set_range", "frame_start": 0, "frame_end": 24, "fps": 24 }),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "animation_ops",
+        json!({
+            "operation": "insert_keyframe",
+            "target": { "kind": "bone_rotation", "armature": "CharRig", "bone": "Chest" },
+            "frame": 0,
+            "value": [0.0, 0.0, 0.0],
+            "interpolation": "linear"
+        }),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "animation_ops",
+        json!({
+            "operation": "insert_keyframe",
+            "target": { "kind": "bone_rotation", "armature": "CharRig", "bone": "Chest" },
+            "frame": 24,
+            "value": [0.0, 40.0, 0.0],
+            "interpolation": "linear"
+        }),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "animation_ops",
+        json!({ "operation": "set_frame", "frame": 12 }),
+    )
+    .unwrap();
+
+    // Render CPU viewport with visible armature overlay
+    let render = dispatch_tool(
+        &mut scene,
+        "render_viewport",
+        json!({ "view": "front", "shading": "solid", "width": 128, "height": 128 }),
+    )
+    .unwrap();
+    assert!(render.image_png.is_some());
+
+    // Export animated GLB and verify skins + animations exist
+    let out_path = std::env::temp_dir().join("meteor_rig_mcp_test.glb");
+    let exp = dispatch_tool(
+        &mut scene,
+        "export_model",
+        json!({ "format": "glb", "path": out_path.to_str().unwrap() }),
+    )
+    .unwrap();
+    assert!(exp.data["bytes"].as_u64().unwrap() > 500);
+    let bytes = std::fs::read(&out_path).unwrap();
+    let json_len = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+    let gltf: serde_json::Value = serde_json::from_slice(&bytes[20..20 + json_len]).unwrap();
+    assert!(gltf["skins"].as_array().is_some_and(|s| !s.is_empty()));
+    assert!(gltf["animations"].as_array().is_some_and(|a| !a.is_empty()));
+    let _ = std::fs::remove_file(&out_path);
+
+    // Reject scalar value on 3-component ObjectLocation keyframe
+    assert!(
+        dispatch_tool(
+            &mut scene,
+            "animation_ops",
+            json!({
+                "operation": "insert_keyframe",
+                "frame": 0,
+                "target": { "kind": "object_location", "object": "LimbMesh" },
+                "value": 2.0
+            })
+        )
+        .is_err()
+    );
+}

@@ -136,6 +136,14 @@
         <div id="gizmo-label" class="gizmo-label">Perspective</div>
       </div>
 
+      <!-- Floating Animation Timeline Bar -->
+      <div id="timeline-bar" class="timeline-bar">
+        <button id="anim-play-btn" class="tl-play-btn" title="Play / Pause Animation" aria-label="Play Animation">▶</button>
+        <input id="anim-frame-slider" class="tl-slider" type="range" min="0" max="120" step="1" value="0" aria-label="Timeline Frame" />
+        <span id="anim-frame-readout" class="tl-readout">F 0 / 120</span>
+        <span id="anim-fps-badge" class="tl-fps">24 fps</span>
+      </div>
+
       <!-- Bottom-Center Floating Controls Dock -->
       <div class="viewport-dock">
         <div class="segmented" role="group" aria-label="Viewport Shading">
@@ -202,6 +210,13 @@
       <div class="sep-h"></div>
 
       <section class="insp-block">
+        <div class="insp-head">Shape Keys</div>
+        <div id="shape-keys-body" class="insp-body muted-text">No shape keys</div>
+      </section>
+
+      <div class="sep-h"></div>
+
+      <section class="insp-block">
         <div class="insp-head">Render &amp; Post-FX</div>
         <div class="fx-panel">
           <div class="fx-row">
@@ -257,6 +272,12 @@
             <option value="set_active_camera">set_active_camera</option>
             <option value="set_environment">set_environment</option>
             <option value="set_render_settings">set_render_settings</option>
+            <option value="add_armature">add_armature</option>
+            <option value="edit_armature">edit_armature</option>
+            <option value="pose_bone">pose_bone</option>
+            <option value="skin_mesh">skin_mesh</option>
+            <option value="shape_key_ops">shape_key_ops</option>
+            <option value="animation_ops">animation_ops</option>
             <option value="custom_json">Custom JSON…</option>
           </select>
 

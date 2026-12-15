@@ -539,7 +539,46 @@ function rebuildThreeScene(payload) {
   const instancedBatches = new Map();
   for (const obj of payload.objects) {
     if (obj.instance_source) obj.render_mesh = sources.get(obj.instance_source)?.render_mesh;
-    if (!obj.visible || !obj.render_mesh) continue;
+    if (!obj.visible) continue;
+    if (obj.armature && obj.armature.length > 0) {
+      const armMat4 = new THREE.Matrix4();
+      const ac = obj.world_matrix;
+      armMat4.set(
+        ac[0][0], ac[1][0], ac[2][0], ac[3][0],
+        ac[0][1], ac[1][1], ac[2][1], ac[3][1],
+        ac[0][2], ac[1][2], ac[2][2], ac[3][2],
+        ac[0][3], ac[1][3], ac[2][3], ac[3][3]
+      );
+      const armGroup = new THREE.Group();
+      armGroup.applyMatrix4(armMat4);
+      const boneLinePos = [];
+      const headGeo = new THREE.SphereGeometry(0.035, 10, 8);
+      const headMat = new THREE.MeshBasicMaterial({ color: obj.is_active ? 0xffb020 : 0x46e5ff, depthTest: false });
+      const tailGeo = new THREE.SphereGeometry(0.022, 8, 6);
+      const tailMat = new THREE.MeshBasicMaterial({ color: 0x46e5ff, depthTest: false });
+      for (const b of obj.armature) {
+        boneLinePos.push(b.head[0], b.head[1], b.head[2], b.tail[0], b.tail[1], b.tail[2]);
+        const hs = new THREE.Mesh(headGeo, headMat);
+        hs.position.set(b.head[0], b.head[1], b.head[2]);
+        hs.renderOrder = 11;
+        armGroup.add(hs);
+        const ts = new THREE.Mesh(tailGeo, tailMat);
+        ts.position.set(b.tail[0], b.tail[1], b.tail[2]);
+        ts.renderOrder = 11;
+        armGroup.add(ts);
+      }
+      const boneGeo = new THREE.BufferGeometry();
+      boneGeo.setAttribute('position', new THREE.Float32BufferAttribute(boneLinePos, 3));
+      const boneMat = new THREE.LineBasicMaterial({
+        color: obj.is_active ? 0x50e8ff : 0x2ba8c8,
+        depthTest: false,
+      });
+      const boneLines = new THREE.LineSegments(boneGeo, boneMat);
+      boneLines.renderOrder = 10;
+      armGroup.add(boneLines);
+      sceneGroup.add(armGroup);
+    }
+    if (!obj.render_mesh) continue;
     obj.materials = obj.materials.map(m => payload.materials[m.name] || m);
     const rm = obj.render_mesh;
     totalVerts += rm.vert_positions.length;
@@ -630,6 +669,7 @@ function rebuildThreeScene(payload) {
 
   syncSceneLightsAndEnv(payload);
   syncRenderPanel(payload);
+  syncTimelineBar(payload);
   renderOutliner(payload);
   renderProperties(payload);
 }
@@ -966,6 +1006,11 @@ function renderProperties(payload) {
     matsEl.textContent = 'None';
     mods.className = 'insp-body muted-text';
     mods.textContent = 'No modifiers';
+    const skElEmpty = document.getElementById('shape-keys-body');
+    if (skElEmpty) {
+      skElEmpty.className = 'insp-body muted-text';
+      skElEmpty.textContent = 'No shape keys';
+    }
     return;
   }
 
@@ -1037,6 +1082,43 @@ function renderProperties(payload) {
       );
       mods.appendChild(el);
     });
+  }
+
+  const skEl = document.getElementById('shape-keys-body');
+  if (skEl) {
+    const sks = active.shape_keys || [];
+    if (sks.length === 0) {
+      skEl.className = 'insp-body muted-text';
+      skEl.textContent = 'No shape keys';
+    } else {
+      skEl.className = 'insp-body';
+      skEl.innerHTML = '';
+      for (const sk of sks) {
+        const row = document.createElement('div');
+        row.className = 'sk-row';
+        row.innerHTML = `
+          <div class="sk-head">
+            <span>${sk.name}</span>
+            <span class="sk-val">${Number(sk.value).toFixed(2)}</span>
+          </div>
+          <input class="fx-slider" type="range" min="${sk.min ?? 0}" max="${sk.max ?? 1}" step="0.01" value="${sk.value}" />
+        `;
+        const slider = row.querySelector('input');
+        const valSpan = row.querySelector('.sk-val');
+        slider.addEventListener('input', () => {
+          valSpan.textContent = Number(slider.value).toFixed(2);
+        });
+        slider.addEventListener('change', () => {
+          callTool('shape_key_ops', {
+            operation: 'set_value',
+            object: active.name,
+            name: sk.name,
+            value: parseFloat(slider.value) || 0,
+          });
+        });
+        skEl.appendChild(row);
+      }
+    }
   }
 }
 
@@ -1193,6 +1275,18 @@ function renderCommandForm() {
     consoleArgs.value = JSON.stringify({ query: 'by_normal', direction: [0, 0, 1] });
   } else if (tool === 'set_material') {
     consoleArgs.value = JSON.stringify({ material_name: 'OakWood', base_color: [0.62, 0.42, 0.24, 1.0], roughness: 0.45 });
+  } else if (tool === 'add_armature') {
+    consoleArgs.value = JSON.stringify({ name: 'Rig', bones: [{ name: 'Root', head: [0, 0, 0], tail: [0, 0, 1] }, { name: 'Upper', parent: 'Root', head: [0, 0, 1], tail: [0, 0, 2] }] });
+  } else if (tool === 'edit_armature') {
+    consoleArgs.value = JSON.stringify({ operation: 'add_bone', armature: 'Rig', bone: 'Tip', parent: 'Upper', head: [0, 0, 2], tail: [0, 0, 2.8] });
+  } else if (tool === 'pose_bone') {
+    consoleArgs.value = JSON.stringify({ armature: 'Rig', bone: 'Upper', rotation_deg: [0, 45, 0] });
+  } else if (tool === 'skin_mesh') {
+    consoleArgs.value = JSON.stringify({ operation: 'bind_auto', mesh: 'Cylinder', armature: 'Rig' });
+  } else if (tool === 'shape_key_ops') {
+    consoleArgs.value = JSON.stringify({ operation: 'add', object: 'Cube', name: 'Lift', offset: [0, 0, 0.3], value: 0.5 });
+  } else if (tool === 'animation_ops') {
+    consoleArgs.value = JSON.stringify({ operation: 'set_frame', frame: 12 });
   }
 }
 cmdToolSelect.addEventListener('change', renderCommandForm);
@@ -1442,5 +1536,94 @@ if (btnSyncRender) {
       pixel_size: fxState.pixel_size,
       exposure: fxState.exposure,
     });
+  });
+}
+
+// ============================================================================
+// Animation Timeline Sync & Playback
+// ============================================================================
+const animState = {
+  current_frame: 0,
+  frame_start: 0,
+  frame_end: 120,
+  fps: 24,
+  playing: false,
+  timer: null,
+  inFlight: false,
+};
+
+function syncTimelineBar(payload) {
+  const anim = payload.animation || {};
+  animState.current_frame = anim.current_frame ?? 0;
+  animState.frame_start = anim.frame_start ?? 0;
+  animState.frame_end = anim.frame_end ?? 120;
+  animState.fps = anim.fps ?? 24;
+
+  const slider = document.getElementById('anim-frame-slider');
+  const readout = document.getElementById('anim-frame-readout');
+  const fpsBadge = document.getElementById('anim-fps-badge');
+  if (slider) {
+    slider.min = String(animState.frame_start);
+    slider.max = String(animState.frame_end);
+    slider.value = String(animState.current_frame);
+  }
+  if (readout) {
+    readout.textContent = `F ${Math.round(animState.current_frame)} / ${Math.round(animState.frame_end)}`;
+  }
+  if (fpsBadge) {
+    fpsBadge.textContent = `${Math.round(animState.fps)} fps`;
+  }
+}
+
+const animPlayBtn = document.getElementById('anim-play-btn');
+const animSlider = document.getElementById('anim-frame-slider');
+
+function stopPlayback() {
+  animState.playing = false;
+  if (animState.timer) {
+    clearInterval(animState.timer);
+    animState.timer = null;
+  }
+  if (animPlayBtn) {
+    animPlayBtn.textContent = '▶';
+    animPlayBtn.classList.remove('playing');
+  }
+}
+
+if (animPlayBtn) {
+  animPlayBtn.addEventListener('click', () => {
+    if (animState.playing) {
+      stopPlayback();
+      return;
+    }
+    animState.playing = true;
+    animPlayBtn.textContent = '❚❚';
+    animPlayBtn.classList.add('playing');
+    const stepMs = Math.max(40, Math.round(1000 / Math.max(1, animState.fps || 24)));
+    animState.timer = setInterval(async () => {
+      if (animState.inFlight) return;
+      animState.inFlight = true;
+      try {
+        let next = Math.round(animState.current_frame) + 1;
+        if (next > animState.frame_end) next = animState.frame_start;
+        animState.current_frame = next;
+        await callTool('animation_ops', { operation: 'set_frame', frame: next });
+      } finally {
+        animState.inFlight = false;
+      }
+    }, stepMs);
+  });
+}
+
+if (animSlider) {
+  animSlider.addEventListener('input', () => {
+    const f = parseFloat(animSlider.value) || 0;
+    const readout = document.getElementById('anim-frame-readout');
+    if (readout) readout.textContent = `F ${Math.round(f)} / ${Math.round(animState.frame_end)}`;
+  });
+  animSlider.addEventListener('change', () => {
+    stopPlayback();
+    const f = parseFloat(animSlider.value) || 0;
+    callTool('animation_ops', { operation: 'set_frame', frame: f });
   });
 }

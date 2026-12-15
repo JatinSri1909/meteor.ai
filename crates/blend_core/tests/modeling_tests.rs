@@ -2078,3 +2078,713 @@ fn test_glb_camera_light_orientation_procedural_alpha_and_shadow_fixes() {
         full
     );
 }
+
+#[test]
+fn test_armature_fk_ik_constraints_and_skinning() {
+    use blend_core::rigging::{Bone, BoneConstraint};
+
+    let mut scene = Scene::new();
+    let bones = vec![
+        Bone::new("Upper", [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], None),
+        Bone::new("Lower", [0.0, 0.0, 1.0], [0.0, 0.0, 2.0], Some("Upper".into())),
+    ];
+    scene
+        .add_armature(Some("Arm"), bones, [0.0; 3], [0.0; 3], [1.0; 3])
+        .unwrap();
+
+    // 1. FK hierarchy: local +Y runs along the bone, so rotating 90 deg around local X swings Lower tail to radius ~2.0 in XY plane
+    scene
+        .pose_bone("Arm", "Upper", None, Some([90.0, 0.0, 0.0]), None, false)
+        .unwrap();
+    if let blend_core::scene::ObjectData::Armature { armature } = &scene.find_object("Arm").unwrap().data {
+        let eval = armature.evaluated_bones();
+        let lower = eval.iter().find(|b| b.name == "Lower").unwrap();
+        let radial = lower.tail[0].hypot(lower.tail[1]);
+        assert!(
+            (radial - 2.0).abs() < 1e-3 && lower.tail[2].abs() < 1e-3,
+            "Expected Lower tail swung 90 deg to radial~2.0, z~0.0, got {:?}",
+            lower.tail
+        );
+    } else {
+        panic!("Arm is not an Armature");
+    }
+
+    // 2. LimitRotation constraint clamps Upper X rotation to <= 45 deg
+    scene
+        .set_bone_constraint(
+            "Arm",
+            "Upper",
+            BoneConstraint::LimitRotation {
+                min_deg: [-45.0, -180.0, -180.0],
+                max_deg: [45.0, 180.0, 180.0],
+                enabled: true,
+            },
+            true,
+        )
+        .unwrap();
+    if let blend_core::scene::ObjectData::Armature { armature } = &scene.find_object("Arm").unwrap().data {
+        let eval = armature.evaluated_bones();
+        let lower = eval.iter().find(|b| b.name == "Lower").unwrap();
+        let radial = lower.tail[0].hypot(lower.tail[1]);
+        let expected = 2.0 * std::f32::consts::FRAC_PI_4.sin();
+        assert!(
+            (radial - expected).abs() < 1e-2,
+            "LimitRotation should clamp tail radial to ~{expected}, got {:?} (radial={radial})",
+            lower.tail
+        );
+    }
+
+    // 3. CopyRotation: add Follower bone copying Upper's clamped 45 deg X rotation
+    scene
+        .add_bone_to_armature(
+            "Arm",
+            Bone::new("Follower", [1.0, 0.0, 0.0], [1.0, 0.0, 1.0], None),
+        )
+        .unwrap();
+    scene
+        .set_bone_constraint(
+            "Arm",
+            "Follower",
+            BoneConstraint::CopyRotation {
+                target_bone: "Upper".into(),
+                influence: 1.0,
+                enabled: true,
+            },
+            true,
+        )
+        .unwrap();
+    if let blend_core::scene::ObjectData::Armature { armature } = &scene.find_object("Arm").unwrap().data {
+        let eval = armature.evaluated_bones();
+        let follower = eval.iter().find(|b| b.name == "Follower").unwrap();
+        assert!(
+            follower.tail[2] < 0.8,
+            "CopyRotation should tilt Follower by 45 deg (z < 0.8), got {:?}",
+            follower.tail
+        );
+    }
+
+    // 4. 2-bone CCD IK solver reaching target with pole_target
+    scene.clear_bone_constraints("Arm", "Upper").unwrap();
+    scene
+        .pose_bone("Arm", "Upper", Some([0.0; 3]), Some([0.0; 3]), Some([1.0; 3]), false)
+        .unwrap();
+    let ik_target = [1.2, 0.0, 1.0];
+    scene
+        .set_bone_constraint(
+            "Arm",
+            "Lower",
+            BoneConstraint::Ik {
+                target: ik_target,
+                chain_length: 2,
+                iterations: 40,
+                pole_target: Some([0.0, 2.0, 1.0]),
+                enabled: true,
+            },
+            true,
+        )
+        .unwrap();
+    if let blend_core::scene::ObjectData::Armature { armature } = &scene.find_object("Arm").unwrap().data {
+        let eval = armature.evaluated_bones();
+        let lower = eval.iter().find(|b| b.name == "Lower").unwrap();
+        let err = (Vec3::from_array(lower.tail) - Vec3::from_array(ik_target)).length();
+        assert!(
+            err < 0.06,
+            "2-bone CCD IK should reach {:?} within 0.06, got {:?} (err={err})",
+            ik_target,
+            lower.tail
+        );
+    }
+
+    // 5. Auto-weighting + LBS skinning deforms a mesh cleanly
+    scene.clear_bone_constraints("Arm", "Lower").unwrap();
+    scene.remove_bone_from_armature("Arm", "Follower").unwrap();
+    scene.add_primitive(
+        Some("Limb"),
+        &PrimitiveSpec::Cylinder {
+            vertices: 12,
+            radius: 0.25,
+            depth: 2.0,
+            cap_ends: true,
+        },
+        [0.0, 0.0, 1.0],
+        [0.0; 3],
+        [1.0; 3],
+    );
+    let weighted = scene.skin_mesh_auto_weights("Limb", "Arm", 4, 2.0, true).unwrap();
+    assert!(weighted > 0);
+
+    let rest_mesh = scene.evaluated_mesh("Limb").unwrap();
+    let rest_max_r = rest_mesh
+        .vert_ids()
+        .iter()
+        .map(|&v| {
+            let p = rest_mesh.vert(v).unwrap().pos;
+            p.x.hypot(p.y)
+        })
+        .fold(0.0_f32, f32::max);
+    assert!(rest_max_r < 0.35);
+
+    // Bend Lower bone 90 deg around local X -> upper half of cylinder bends outward
+    scene
+        .pose_bone("Arm", "Lower", None, Some([90.0, 0.0, 0.0]), None, false)
+        .unwrap();
+    let posed_mesh = scene.evaluated_mesh("Limb").unwrap();
+    let posed_max_r = posed_mesh
+        .vert_ids()
+        .iter()
+        .map(|&v| {
+            let p = posed_mesh.vert(v).unwrap().pos;
+            p.x.hypot(p.y)
+        })
+        .fold(0.0_f32, f32::max);
+    assert!(
+        posed_max_r > 0.75,
+        "Skinned mesh top should bend significantly outward (rest_max_r={rest_max_r}, posed_max_r={posed_max_r})"
+    );
+}
+
+#[test]
+fn test_shape_keys_timeline_interpolation_and_animated_glb_export() {
+    use blend_core::animation::{AnimationTarget, InterpolationMode};
+    use blend_core::rigging::Bone;
+    use std::collections::BTreeMap;
+
+    let mut scene = Scene::new();
+    scene.add_primitive(
+        Some("Box"),
+        &PrimitiveSpec::Cube { size: 1.0 },
+        [0.0, 0.0, 0.5],
+        [0.0; 3],
+        [1.0; 3],
+    );
+    scene
+        .add_armature(
+            Some("Rig"),
+            vec![
+                Bone::new("Root", [0.0, 0.0, 0.0], [0.0, 0.0, 0.5], None),
+                Bone::new("Tip", [0.0, 0.0, 0.5], [0.0, 0.0, 1.0], Some("Root".into())),
+            ],
+            [0.0; 3],
+            [0.0; 3],
+            [1.0; 3],
+        )
+        .unwrap();
+    scene.skin_mesh_auto_weights("Box", "Rig", 4, 2.0, true).unwrap();
+
+    // Add a ShapeKey lifting top vertices (+0.5 Z)
+    let mut deltas = BTreeMap::new();
+    if let blend_core::scene::ObjectData::Mesh { mesh } = &scene.find_object("Box").unwrap().data {
+        for vid in mesh.vert_ids() {
+            if mesh.vert(vid).unwrap().pos.z > 0.0 {
+                deltas.insert(vid.0, [0.0, 0.0, 0.5]);
+            }
+        }
+    }
+    scene.add_shape_key("Box", "Stretch", deltas, 0.0).unwrap();
+
+    // Verify ShapeKey deformation at value=1.0
+    scene.set_shape_key_value("Box", "Stretch", 1.0).unwrap();
+    let stretched = scene.evaluated_mesh("Box").unwrap();
+    let max_z = stretched
+        .vert_ids()
+        .iter()
+        .map(|&v| stretched.vert(v).unwrap().pos.z)
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!((max_z - 1.0).abs() < 1e-3, "Expected top z=1.0 with Stretch=1.0, got {max_z}");
+
+    // Keyframe tracks: Constant (ObjectLocation), Linear (BoneRotation), Bezier (ShapeKeyValue)
+    let loc_target = AnimationTarget::ObjectLocation { object: "Box".into() };
+    scene.insert_keyframe(loc_target.clone(), 0.0, vec![0.0, 0.0, 0.5], InterpolationMode::Constant).unwrap();
+    scene.insert_keyframe(loc_target.clone(), 10.0, vec![2.0, 0.0, 0.5], InterpolationMode::Constant).unwrap();
+
+    let bone_target = AnimationTarget::BoneRotation {
+        armature: "Rig".into(),
+        bone: "Tip".into(),
+    };
+    scene.insert_keyframe(bone_target.clone(), 0.0, vec![0.0, 0.0, 0.0], InterpolationMode::Linear).unwrap();
+    scene.insert_keyframe(bone_target.clone(), 20.0, vec![90.0, 0.0, 0.0], InterpolationMode::Linear).unwrap();
+
+    let sk_target = AnimationTarget::ShapeKeyValue {
+        object: "Box".into(),
+        shape_key: "Stretch".into(),
+    };
+    scene.insert_keyframe(sk_target.clone(), 0.0, vec![0.0], InterpolationMode::Bezier).unwrap();
+    scene.insert_keyframe(sk_target.clone(), 10.0, vec![0.8], InterpolationMode::Bezier).unwrap();
+    scene.insert_keyframe(sk_target.clone(), 20.0, vec![0.2], InterpolationMode::Bezier).unwrap();
+
+    // Evaluate at frame 5: Constant still 0, Linear bone rot = 22.5, Bezier smoothly between 0 and 0.8
+    scene.set_frame(5.0);
+    assert!((scene.find_object("Box").unwrap().location[0] - 0.0).abs() < 1e-4);
+    if let blend_core::scene::ObjectData::Armature { armature } = &scene.find_object("Rig").unwrap().data {
+        let tip = armature.find_bone("Tip").unwrap();
+        assert!((tip.pose_rotation_deg[0] - 22.5).abs() < 1e-3);
+    }
+    if let blend_core::scene::ObjectData::Mesh { mesh } = &scene.find_object("Box").unwrap().data {
+        let sk_val = mesh.shape_keys[0].value;
+        assert!(sk_val > 0.1 && sk_val < 0.75, "Bezier midpoint should be smooth, got {sk_val}");
+    }
+
+    // Evaluate at frame 10: Constant jumps to 2.0, Linear = 45.0, Bezier = 0.8
+    scene.set_frame(10.0);
+    assert!((scene.find_object("Box").unwrap().location[0] - 2.0).abs() < 1e-4);
+    if let blend_core::scene::ObjectData::Mesh { mesh } = &scene.find_object("Box").unwrap().data {
+        assert!((mesh.shape_keys[0].value - 0.8).abs() < 1e-3);
+    }
+
+    // Export animated .glb and inspect JSON chunk
+    let glb = blend_core::export::export_glb_bytes(&scene).unwrap();
+    assert_eq!(&glb[0..4], b"glTF");
+    let json_len = u32::from_le_bytes([glb[12], glb[13], glb[14], glb[15]]) as usize;
+    let gltf: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
+
+    let skins = gltf["skins"].as_array().expect("GLB must contain skins[]");
+    assert_eq!(skins.len(), 1);
+    assert_eq!(skins[0]["joints"].as_array().unwrap().len(), 2);
+    assert!(skins[0]["inverseBindMatrices"].is_number());
+
+    let meshes = gltf["meshes"].as_array().expect("GLB must contain meshes[]");
+    let prim = &meshes[0]["primitives"][0];
+    assert!(prim["attributes"]["JOINTS_0"].is_number(), "Skinned mesh needs JOINTS_0");
+    assert!(prim["attributes"]["WEIGHTS_0"].is_number(), "Skinned mesh needs WEIGHTS_0");
+    assert!(
+        prim["targets"].as_array().is_some_and(|t| !t.is_empty()),
+        "Mesh with ShapeKey must export morph targets[]"
+    );
+    assert!(meshes[0]["weights"].as_array().is_some_and(|w| w.len() == 1));
+
+    let anims = gltf["animations"].as_array().expect("GLB must contain animations[]");
+    assert_eq!(anims.len(), 1);
+    let channels = anims[0]["channels"].as_array().unwrap();
+    let paths: Vec<&str> = channels
+        .iter()
+        .filter_map(|c| c["target"]["path"].as_str())
+        .collect();
+    assert!(paths.contains(&"translation"), "Expected translation channel, got {:?}", paths);
+    assert!(paths.contains(&"rotation"), "Expected rotation channel, got {:?}", paths);
+    assert!(paths.contains(&"weights"), "Expected morph weights channel, got {:?}", paths);
+}
+
+#[test]
+fn test_skinned_mesh_offset_ik_glb_and_constant_interpolation_fixes() {
+    use blend_core::animation::{AnimationTarget, InterpolationMode};
+    use blend_core::export::export_glb_bytes;
+    use blend_core::math::{Mat4, Vec3};
+    use blend_core::rigging::{Bone, BoneConstraint, ShapeKey};
+    use std::collections::BTreeMap;
+
+    // Helper to read f32 accessor from GLB
+    let read_f32_accessor = |glb: &[u8], gltf: &serde_json::Value, acc_idx: usize| -> Vec<f32> {
+        let json_len = u32::from_le_bytes([glb[12], glb[13], glb[14], glb[15]]) as usize;
+        let bin_start = 20 + json_len + 8; // skip BIN chunk header (8 bytes)
+        let acc = &gltf["accessors"][acc_idx];
+        let bv = &gltf["bufferViews"][acc["bufferView"].as_u64().unwrap() as usize];
+        let offset = bv["byteOffset"].as_u64().unwrap() as usize + acc.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let count = acc["count"].as_u64().unwrap() as usize;
+        let comps = match acc["type"].as_str().unwrap() {
+            "SCALAR" => 1,
+            "VEC3" => 3,
+            "VEC4" => 4,
+            "MAT4" => 16,
+            _ => 1,
+        };
+        let mut out = Vec::with_capacity(count * comps);
+        for i in 0..(count * comps) {
+            let p = bin_start + offset + i * 4;
+            out.push(f32::from_le_bytes([glb[p], glb[p + 1], glb[p + 2], glb[p + 3]]));
+        }
+        out
+    };
+
+    // 1. Skinned mesh translated to X=3 must retain X=[2..4] placement via inverseBindMatrices
+    let mut scene = Scene::new();
+    let arm_name = scene
+        .add_armature(
+            Some("Rig"),
+            vec![
+                Bone::new("Root", [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], None),
+                Bone::new("Tip", [0.0, 0.0, 1.0], [0.0, 0.0, 2.0], Some("Root".into())),
+            ],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+        )
+        .unwrap();
+    scene.add_primitive(
+        Some("OffsetBox"),
+        &PrimitiveSpec::Cube { size: 2.0 },
+        [3.0, 0.0, 0.0],
+        [0.0; 3],
+        [1.0; 3],
+    );
+    scene.skin_mesh_auto_weights("OffsetBox", &arm_name, 4, 2.0, true).unwrap();
+
+    let glb_before_ik = export_glb_bytes(&scene).unwrap();
+    let jl0 = u32::from_le_bytes([glb_before_ik[12], glb_before_ik[13], glb_before_ik[14], glb_before_ik[15]]) as usize;
+    let gltf0: serde_json::Value = serde_json::from_slice(&glb_before_ik[20..20 + jl0]).unwrap();
+    let ibm0 = read_f32_accessor(&glb_before_ik, &gltf0, gltf0["skins"][0]["inverseBindMatrices"].as_u64().unwrap() as usize);
+    let ibm_root = Mat4::from_cols(
+        [ibm0[0], ibm0[1], ibm0[2], ibm0[3]],
+        [ibm0[4], ibm0[5], ibm0[6], ibm0[7]],
+        [ibm0[8], ibm0[9], ibm0[10], ibm0[11]],
+        [ibm0[12], ibm0[13], ibm0[14], ibm0[15]],
+    );
+    // Joint 0 global in Y-up is identity (at origin, aligned with Y-up via basis * local_rest * basis_inv)
+    let j0_node = &gltf0["nodes"][gltf0["skins"][0]["joints"][0].as_u64().unwrap() as usize];
+    let jt = j0_node["translation"].as_array().unwrap();
+    let jq = j0_node["rotation"].as_array().unwrap();
+    let rot_m = {
+        let x = jq[0].as_f64().unwrap() as f32;
+        let y = jq[1].as_f64().unwrap() as f32;
+        let z = jq[2].as_f64().unwrap() as f32;
+        let w = jq[3].as_f64().unwrap() as f32;
+        Mat4::from_cols(
+            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + w * z), 2.0 * (x * z - w * y), 0.0],
+            [2.0 * (x * y - w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + w * x), 0.0],
+            [2.0 * (x * z + w * y), 2.0 * (y * z - w * x), 1.0 - 2.0 * (x * x + y * y), 0.0],
+            [jt[0].as_f64().unwrap() as f32, jt[1].as_f64().unwrap() as f32, jt[2].as_f64().unwrap() as f32, 1.0],
+        )
+    };
+    let skin_xform = rot_m * ibm_root;
+    let p_min_x = skin_xform.transform_point(Vec3::new(-1.0, 0.0, 0.0)).x;
+    let p_max_x = skin_xform.transform_point(Vec3::new(1.0, 0.0, 0.0)).x;
+    assert!(
+        (p_min_x - 2.0).abs() < 1e-3 && (p_max_x - 4.0).abs() < 1e-3,
+        "Skinned OffsetBox in GLB must span X=[2, 4], got [{}, {}]",
+        p_min_x,
+        p_max_x
+    );
+
+    // 2. IK pose must update exported GLB joint rotations
+    scene
+        .set_bone_constraint(
+            &arm_name,
+            "Tip",
+            BoneConstraint::Ik {
+                target: [1.3, 1.1, 0.4],
+                chain_length: 2,
+                iterations: 20,
+                pole_target: None,
+                enabled: true,
+            },
+            true,
+        )
+        .unwrap();
+    let glb_after_ik = export_glb_bytes(&scene).unwrap();
+    let jl1 = u32::from_le_bytes([glb_after_ik[12], glb_after_ik[13], glb_after_ik[14], glb_after_ik[15]]) as usize;
+    let gltf1: serde_json::Value = serde_json::from_slice(&glb_after_ik[20..20 + jl1]).unwrap();
+    let j0_rot_before = gltf0["nodes"][gltf0["skins"][0]["joints"][0].as_u64().unwrap() as usize]["rotation"].clone();
+    let j0_rot_after = gltf1["nodes"][gltf1["skins"][0]["joints"][0].as_u64().unwrap() as usize]["rotation"].clone();
+    assert_ne!(
+        j0_rot_before, j0_rot_after,
+        "IK pose must update joint rotation in GLB export"
+    );
+
+    // 3. Scalar value for ObjectLocation must be rejected
+    assert!(
+        scene
+            .insert_keyframe(
+                AnimationTarget::ObjectLocation {
+                    object: "OffsetBox".into(),
+                },
+                0.0,
+                vec![2.0],
+                InterpolationMode::Linear,
+            )
+            .is_err(),
+        "Scalar keyframe value for 3D ObjectLocation must fail validation"
+    );
+
+    // 4. Constant interpolation at frames 0, 12, 24 must evaluate frame 12 accurately & export STEP
+    let mut anim_scene = Scene::new();
+    anim_scene.add_primitive(Some("MorphCube"), &PrimitiveSpec::Cube { size: 1.0 }, [0.0; 3], [0.0; 3], [1.0; 3]);
+    let mut deltas = BTreeMap::new();
+    deltas.insert(0, [0.0, 0.0, 0.5]);
+    anim_scene.add_shape_key("MorphCube", "Lift", deltas, 0.0).unwrap();
+    let _ = ShapeKey::new("UnusedCheck");
+
+    let loc_t = AnimationTarget::ObjectLocation { object: "MorphCube".into() };
+    let sk_t = AnimationTarget::ShapeKeyValue { object: "MorphCube".into(), shape_key: "Lift".into() };
+    anim_scene.insert_keyframe(loc_t.clone(), 0.0, vec![0.0, 0.0, 0.0], InterpolationMode::Constant).unwrap();
+    anim_scene.insert_keyframe(loc_t.clone(), 12.0, vec![5.0, 0.0, 0.0], InterpolationMode::Constant).unwrap();
+    anim_scene.insert_keyframe(loc_t, 24.0, vec![9.0, 0.0, 0.0], InterpolationMode::Constant).unwrap();
+
+    anim_scene.insert_keyframe(sk_t.clone(), 0.0, vec![0.0], InterpolationMode::Constant).unwrap();
+    anim_scene.insert_keyframe(sk_t.clone(), 12.0, vec![0.7], InterpolationMode::Constant).unwrap();
+    anim_scene.insert_keyframe(sk_t, 24.0, vec![1.0], InterpolationMode::Constant).unwrap();
+
+    anim_scene.set_frame(12.0);
+    assert!(
+        (anim_scene.find_object("MorphCube").unwrap().location[0] - 5.0).abs() < 1e-4,
+        "Constant keyframe at frame 12 must hold frame-12 value 5.0"
+    );
+    let ObjectData::Mesh { mesh } = &anim_scene.find_object("MorphCube").unwrap().data else {
+        unreachable!();
+    };
+    assert!(
+        (mesh.shape_keys[0].value - 0.7).abs() < 1e-4,
+        "Constant shape key at frame 12 must hold frame-12 value 0.7"
+    );
+
+    let anim_glb = export_glb_bytes(&anim_scene).unwrap();
+    let jl2 = u32::from_le_bytes([anim_glb[12], anim_glb[13], anim_glb[14], anim_glb[15]]) as usize;
+    let gltf2: serde_json::Value = serde_json::from_slice(&anim_glb[20..20 + jl2]).unwrap();
+    let samplers = gltf2["animations"][0]["samplers"].as_array().unwrap();
+    let channels = gltf2["animations"][0]["channels"].as_array().unwrap();
+
+    let trans_ch = channels.iter().find(|c| c["target"]["path"] == "translation").unwrap();
+    let trans_samp = &samplers[trans_ch["sampler"].as_u64().unwrap() as usize];
+    assert_eq!(trans_samp["interpolation"], "STEP");
+    let trans_vals = read_f32_accessor(&anim_glb, &gltf2, trans_samp["output"].as_u64().unwrap() as usize);
+    assert!(
+        (trans_vals[3] - 5.0).abs() < 1e-4,
+        "GLB translation middle key (frame 12) must be 5.0, got {:?}",
+        trans_vals
+    );
+
+    let weights_ch = channels.iter().find(|c| c["target"]["path"] == "weights").unwrap();
+    let weights_samp = &samplers[weights_ch["sampler"].as_u64().unwrap() as usize];
+    assert_eq!(weights_samp["interpolation"], "STEP");
+    let weight_vals = read_f32_accessor(&anim_glb, &gltf2, weights_samp["output"].as_u64().unwrap() as usize);
+    assert!(
+        (weight_vals[1] - 0.7).abs() < 1e-4,
+        "GLB morph weights middle key (frame 12) must be 0.7, got {:?}",
+        weight_vals
+    );
+}
+
+#[test]
+fn test_glb_animation_constraints_mixed_interp_and_negative_frames() {
+    use blend_core::animation::{AnimationTarget, InterpolationMode};
+    use blend_core::export::export_glb_bytes;
+    use blend_core::rigging::{Bone, BoneConstraint};
+    use std::collections::BTreeMap;
+
+    let read_f32_accessor = |glb: &[u8], gltf: &serde_json::Value, acc_idx: usize| -> Vec<f32> {
+        let json_len = u32::from_le_bytes([glb[12], glb[13], glb[14], glb[15]]) as usize;
+        let bin_start = 20 + json_len + 8;
+        let acc = &gltf["accessors"][acc_idx];
+        let bv = &gltf["bufferViews"][acc["bufferView"].as_u64().unwrap() as usize];
+        let offset = bv["byteOffset"].as_u64().unwrap() as usize
+            + acc.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let count = acc["count"].as_u64().unwrap() as usize;
+        let comps = match acc["type"].as_str().unwrap() {
+            "SCALAR" => 1,
+            "VEC3" => 3,
+            "VEC4" => 4,
+            _ => 1,
+        };
+        let mut out = Vec::with_capacity(count * comps);
+        for i in 0..(count * comps) {
+            let p = bin_start + offset + i * 4;
+            out.push(f32::from_le_bytes([glb[p], glb[p + 1], glb[p + 2], glb[p + 3]]));
+        }
+        out
+    };
+
+    let sample_linear_scalar = |times: &[f32], vals: &[f32], t: f32| -> f32 {
+        for i in 0..times.len() - 1 {
+            if t >= times[i] && t <= times[i + 1] {
+                let u = (t - times[i]) / (times[i + 1] - times[i]).max(1e-6);
+                return vals[i] + (vals[i + 1] - vals[i]) * u;
+            }
+        }
+        *vals.last().unwrap()
+    };
+
+    let sample_linear_vec3 = |times: &[f32], vals: &[f32], t: f32| -> [f32; 3] {
+        for i in 0..times.len() - 1 {
+            if t >= times[i] && t <= times[i + 1] {
+                let u = (t - times[i]) / (times[i + 1] - times[i]).max(1e-6);
+                return [
+                    vals[i * 3] + (vals[(i + 1) * 3] - vals[i * 3]) * u,
+                    vals[i * 3 + 1] + (vals[(i + 1) * 3 + 1] - vals[i * 3 + 1]) * u,
+                    vals[i * 3 + 2] + (vals[(i + 1) * 3 + 2] - vals[i * 3 + 2]) * u,
+                ];
+            }
+        }
+        [vals[vals.len() - 3], vals[vals.len() - 2], vals[vals.len() - 1]]
+    };
+
+    // 1. Bone with LimitRotation [0..0] + raw 90-deg keyframe must stay clamped at 0 deg during GLB playback
+    let mut scene = Scene::new();
+    let arm_name = scene
+        .add_armature(
+            Some("ConstrainedRig"),
+            vec![Bone::new("LockedBone", [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], None)],
+            [0.0; 3],
+            [0.0; 3],
+            [1.0; 3],
+        )
+        .unwrap();
+    scene
+        .set_bone_constraint(
+            &arm_name,
+            "LockedBone",
+            BoneConstraint::LimitRotation {
+                min_deg: [0.0, 0.0, 0.0],
+                max_deg: [0.0, 0.0, 0.0],
+                enabled: true,
+            },
+            true,
+        )
+        .unwrap();
+    let brot = AnimationTarget::BoneRotation {
+        armature: arm_name,
+        bone: "LockedBone".into(),
+    };
+    scene.insert_keyframe(brot.clone(), 0.0, vec![0.0, 0.0, 0.0], InterpolationMode::Linear).unwrap();
+    scene.insert_keyframe(brot, 24.0, vec![90.0, 0.0, 0.0], InterpolationMode::Linear).unwrap();
+
+    // 2. Mixed Constant -> Linear on both ObjectLocation and ShapeKeyValue
+    scene.add_primitive(Some("Box"), &PrimitiveSpec::Cube { size: 1.0 }, [0.0; 3], [0.0; 3], [1.0; 3]);
+    let mut deltas = BTreeMap::new();
+    deltas.insert(0, [0.0, 0.0, 0.5]);
+    scene.add_shape_key("Box", "Morph", deltas, 0.0).unwrap();
+
+    let loc_t = AnimationTarget::ObjectLocation { object: "Box".into() };
+    scene.insert_keyframe(loc_t.clone(), 0.0, vec![0.0, 0.0, 0.0], InterpolationMode::Constant).unwrap();
+    scene.insert_keyframe(loc_t.clone(), 12.0, vec![4.0, 0.0, 0.0], InterpolationMode::Linear).unwrap();
+    scene.insert_keyframe(loc_t, 24.0, vec![8.0, 0.0, 0.0], InterpolationMode::Linear).unwrap();
+
+    let sk_t = AnimationTarget::ShapeKeyValue { object: "Box".into(), shape_key: "Morph".into() };
+    scene.insert_keyframe(sk_t.clone(), 0.0, vec![0.0], InterpolationMode::Constant).unwrap();
+    scene.insert_keyframe(sk_t.clone(), 12.0, vec![0.6], InterpolationMode::Linear).unwrap();
+    scene.insert_keyframe(sk_t, 24.0, vec![1.0], InterpolationMode::Linear).unwrap();
+
+    let glb = export_glb_bytes(&scene).unwrap();
+    let jl = u32::from_le_bytes([glb[12], glb[13], glb[14], glb[15]]) as usize;
+    let gltf: serde_json::Value = serde_json::from_slice(&glb[20..20 + jl]).unwrap();
+    let samplers = gltf["animations"][0]["samplers"].as_array().unwrap();
+    let channels = gltf["animations"][0]["channels"].as_array().unwrap();
+
+    // Verify LimitRotation bone channel holds frame-0 quaternion across the entire clip
+    let rot_ch = channels.iter().find(|c| c["target"]["path"] == "rotation").unwrap();
+    let rot_samp = &samplers[rot_ch["sampler"].as_u64().unwrap() as usize];
+    let rot_vals = read_f32_accessor(&glb, &gltf, rot_samp["output"].as_u64().unwrap() as usize);
+    let q0 = &rot_vals[0..4];
+    for chunk in rot_vals.chunks_exact(4) {
+        for k in 0..4 {
+            assert!(
+                (chunk[k] - q0[k]).abs() < 1e-4,
+                "LimitRotation must hold bone rotation constant in GLB (expected {:?}, got {:?})",
+                q0,
+                chunk
+            );
+        }
+    }
+
+    // Verify mixed Constant -> Linear holds frame-0 value at frame 6 (t = 0.25s) and interpolates after frame 12 (t = 0.75s)
+    let trans_ch = channels.iter().find(|c| c["target"]["path"] == "translation").unwrap();
+    let trans_samp = &samplers[trans_ch["sampler"].as_u64().unwrap() as usize];
+    let trans_t = read_f32_accessor(&glb, &gltf, trans_samp["input"].as_u64().unwrap() as usize);
+    let trans_v = read_f32_accessor(&glb, &gltf, trans_samp["output"].as_u64().unwrap() as usize);
+    assert!(
+        sample_linear_vec3(&trans_t, &trans_v, 0.25)[0].abs() < 1e-3,
+        "Mixed Constant->Linear translation at frame 6 must hold 0.0, got {:?}",
+        sample_linear_vec3(&trans_t, &trans_v, 0.25)
+    );
+    assert!(
+        (sample_linear_vec3(&trans_t, &trans_v, 0.75)[0] - 6.0).abs() < 1e-3,
+        "Mixed Constant->Linear translation at frame 18 must be 6.0"
+    );
+
+    let w_ch = channels.iter().find(|c| c["target"]["path"] == "weights").unwrap();
+    let w_samp = &samplers[w_ch["sampler"].as_u64().unwrap() as usize];
+    let w_t = read_f32_accessor(&glb, &gltf, w_samp["input"].as_u64().unwrap() as usize);
+    let w_v = read_f32_accessor(&glb, &gltf, w_samp["output"].as_u64().unwrap() as usize);
+    assert!(
+        sample_linear_scalar(&w_t, &w_v, 0.25).abs() < 1e-3,
+        "Mixed Constant->Linear morph weight at frame 6 must hold 0.0, got {}",
+        sample_linear_scalar(&w_t, &w_v, 0.25)
+    );
+    assert!(
+        (sample_linear_scalar(&w_t, &w_v, 0.75) - 0.8).abs() < 1e-3,
+        "Mixed Constant->Linear morph weight at frame 18 must be 0.8"
+    );
+
+    // 3. Negative frames (-24, -12, 0) must export strictly increasing timestamps [0.0, 0.5, 1.0]
+    let mut neg_scene = Scene::new();
+    neg_scene.add_primitive(Some("NegBox"), &PrimitiveSpec::Cube { size: 1.0 }, [0.0; 3], [0.0; 3], [1.0; 3]);
+    let neg_t = AnimationTarget::ObjectLocation { object: "NegBox".into() };
+    neg_scene.insert_keyframe(neg_t.clone(), -24.0, vec![0.0, 0.0, 0.0], InterpolationMode::Linear).unwrap();
+    neg_scene.insert_keyframe(neg_t.clone(), -12.0, vec![2.0, 0.0, 0.0], InterpolationMode::Linear).unwrap();
+    neg_scene.insert_keyframe(neg_t, 0.0, vec![4.0, 0.0, 0.0], InterpolationMode::Linear).unwrap();
+    let neg_glb = export_glb_bytes(&neg_scene).unwrap();
+    let jl_neg = u32::from_le_bytes([neg_glb[12], neg_glb[13], neg_glb[14], neg_glb[15]]) as usize;
+    let gltf_neg: serde_json::Value = serde_json::from_slice(&neg_glb[20..20 + jl_neg]).unwrap();
+    let neg_times = read_f32_accessor(
+        &neg_glb,
+        &gltf_neg,
+        gltf_neg["animations"][0]["samplers"][0]["input"].as_u64().unwrap() as usize,
+    );
+    assert_eq!(neg_times.len(), 3);
+    assert!(
+        (neg_times[0] - 0.0).abs() < 1e-5
+            && (neg_times[1] - 0.5).abs() < 1e-5
+            && (neg_times[2] - 1.0).abs() < 1e-5,
+        "Negative frames -24, -12, 0 must export strictly increasing [0.0, 0.5, 1.0], got {:?}",
+        neg_times
+    );
+
+    // 4. Mid-span LimitRotation clamp (0 -> 90 deg clamped at 45 deg) must reach 45 deg halfway at frame 12 (t = 0.5s)
+    let mut lim_scene = Scene::new();
+    let lim_arm = lim_scene
+        .add_armature(
+            Some("LimRig"),
+            vec![Bone::new("LimBone", [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], None)],
+            [0.0; 3],
+            [0.0; 3],
+            [1.0; 3],
+        )
+        .unwrap();
+    lim_scene
+        .set_bone_constraint(
+            &lim_arm,
+            "LimBone",
+            BoneConstraint::LimitRotation {
+                min_deg: [0.0, 0.0, 0.0],
+                max_deg: [45.0, 0.0, 0.0],
+                enabled: true,
+            },
+            true,
+        )
+        .unwrap();
+    let lim_rot = AnimationTarget::BoneRotation {
+        armature: lim_arm.clone(),
+        bone: "LimBone".into(),
+    };
+    lim_scene.insert_keyframe(lim_rot.clone(), 0.0, vec![0.0, 0.0, 0.0], InterpolationMode::Linear).unwrap();
+    lim_scene.insert_keyframe(lim_rot, 24.0, vec![90.0, 0.0, 0.0], InterpolationMode::Linear).unwrap();
+
+    let lim_glb = export_glb_bytes(&lim_scene).unwrap();
+    let jl_lim = u32::from_le_bytes([lim_glb[12], lim_glb[13], lim_glb[14], lim_glb[15]]) as usize;
+    let gltf_lim: serde_json::Value = serde_json::from_slice(&lim_glb[20..20 + jl_lim]).unwrap();
+    let lim_samp = &gltf_lim["animations"][0]["samplers"][0];
+    let lim_t = read_f32_accessor(&lim_glb, &gltf_lim, lim_samp["input"].as_u64().unwrap() as usize);
+    let lim_q = read_f32_accessor(&lim_glb, &gltf_lim, lim_samp["output"].as_u64().unwrap() as usize);
+    // Sample quaternion at t = 0.5s (frame 12) and at t = 1.0s (frame 24): both must match 45 deg!
+    let sample_quat = |times: &[f32], quats: &[f32], t: f32| -> [f32; 4] {
+        for i in 0..times.len() - 1 {
+            if t >= times[i] - 1e-5 && t <= times[i + 1] + 1e-5 {
+                let u = ((t - times[i]) / (times[i + 1] - times[i]).max(1e-6)).clamp(0.0, 1.0);
+                let q = [
+                    quats[i * 4] * (1.0 - u) + quats[(i + 1) * 4] * u,
+                    quats[i * 4 + 1] * (1.0 - u) + quats[(i + 1) * 4 + 1] * u,
+                    quats[i * 4 + 2] * (1.0 - u) + quats[(i + 1) * 4 + 2] * u,
+                    quats[i * 4 + 3] * (1.0 - u) + quats[(i + 1) * 4 + 3] * u,
+                ];
+                let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+                return [q[0] / len, q[1] / len, q[2] / len, q[3] / len];
+            }
+        }
+        [quats[quats.len() - 4], quats[quats.len() - 3], quats[quats.len() - 2], quats[quats.len() - 1]]
+    };
+    let q_mid = sample_quat(&lim_t, &lim_q, 0.5);
+    let q_end = sample_quat(&lim_t, &lim_q, 1.0);
+    let dot_mid_end = (q_mid[0] * q_end[0] + q_mid[1] * q_end[1] + q_mid[2] * q_end[2] + q_mid[3] * q_end[3]).abs();
+    assert!(
+        dot_mid_end > 0.9999,
+        "At frame 12 (t=0.5s), LimitRotation(45 deg) must already reach the clamped 45-deg end pose (dot={})",
+        dot_mid_end
+    );
+}

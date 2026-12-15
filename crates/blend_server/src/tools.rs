@@ -1,5 +1,6 @@
 use crate::base64::encode_base64;
 mod production;
+mod rigging;
 #[cfg(test)]
 mod tests;
 use blend_core::bmesh::SelectMode;
@@ -1956,6 +1957,7 @@ fn dispatch_tool(scene: &mut Scene, name: &str, args: Value) -> Result<ToolOutpu
             }
         }
 
+        "add_armature" | "edit_armature" | "pose_bone" | "skin_mesh" | "shape_key_ops" | "animation_ops" => rigging::dispatch(scene, name, args),
         _ => production::dispatch(scene, name, args),
     }
 }
@@ -2648,5 +2650,6 @@ pub fn mcp_tool_definitions() -> Value {
         }),
     ];
     production::register(&mut definitions);
+    rigging::register(&mut definitions);
     Value::Array(definitions)
 }

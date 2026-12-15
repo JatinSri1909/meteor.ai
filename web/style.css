@@ -1012,3 +1012,90 @@ body {
   accent-color: #4da3ff;
   cursor: pointer;
 }
+
+/* ==========================================================================
+   Animation Timeline Bar & Shape Keys
+   ========================================================================== */
+.timeline-bar {
+  position: absolute;
+  left: 50%;
+  bottom: 62px;
+  transform: translateX(-50%);
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  background: rgba(20, 22, 27, 0.88);
+  backdrop-filter: blur(10px);
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  min-width: 280px;
+  max-width: 520px;
+}
+.tl-play-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-control);
+  color: var(--text-1);
+  font-size: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.tl-play-btn:hover {
+  background: var(--bg-control-hover);
+}
+.tl-play-btn.playing {
+  background: var(--blue);
+  border-color: var(--blue);
+  color: #fff;
+}
+.tl-slider {
+  flex: 1;
+  min-width: 120px;
+  accent-color: var(--blue);
+  cursor: pointer;
+}
+.tl-readout {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-1);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.tl-fps {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-2);
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  white-space: nowrap;
+}
+.sk-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 8px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+}
+.sk-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 11.5px;
+  color: var(--text-1);
+}
+.sk-val {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-2);
+}

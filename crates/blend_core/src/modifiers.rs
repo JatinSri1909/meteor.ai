@@ -94,6 +94,11 @@ pub enum Modifier {
         #[serde(default = "default_true")]
         enabled: bool,
     },
+    Armature {
+        armature: String,
+        #[serde(default = "default_true")]
+        enabled: bool,
+    },
 }
 
 fn default_true() -> bool { true }
@@ -117,6 +122,7 @@ impl Modifier {
             Modifier::Bevel { .. } => "Bevel",
             Modifier::Boolean { .. } => "Boolean",
             Modifier::Multires { .. } => "Multires",
+            Modifier::Armature { .. } => "Armature",
         }
     }
 
@@ -128,7 +134,8 @@ impl Modifier {
             | Modifier::Array { enabled, .. }
             | Modifier::Bevel { enabled, .. }
             | Modifier::Boolean { enabled, .. }
-            | Modifier::Multires { enabled, .. } => enabled,
+            | Modifier::Multires { enabled, .. }
+            | Modifier::Armature { enabled, .. } => enabled,
         }
     }
 }
@@ -216,6 +223,7 @@ where
                     mesh = apply_boolean(&mesh, &target_bm, *operation);
                 }
             }
+            Modifier::Armature { .. } => {}
             Modifier::Multires {
                 levels,
                 sculpt_level,

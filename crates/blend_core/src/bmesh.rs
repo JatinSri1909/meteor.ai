@@ -2,7 +2,7 @@ use crate::math::{
     ear_clip_triangulate, polygon_centroid, polygon_normal_newell, Aabb, Mat4, Vec2, Vec3,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct VertId(pub u32);
@@ -31,6 +31,8 @@ pub struct BMVert {
     pub select: bool,
     #[serde(default)]
     pub mask: f32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub weights: BTreeMap<String, f32>,
     pub edges: Vec<EdgeId>,
 }
 
@@ -106,6 +108,8 @@ pub struct RenderMesh {
     pub masks: Vec<f32>,
     #[serde(default)]
     pub curvatures: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_vert_ids: Vec<u32>,
     pub indices: Vec<u32>,
     pub material_indices: Vec<usize>, // per-triangle material index
     pub face_selected: Vec<bool>,     // per-triangle face selection flag
@@ -128,6 +132,8 @@ pub struct BMesh {
     pub active_face: Option<FaceId>,
     pub active_edge: Option<EdgeId>,
     pub active_vert: Option<VertId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shape_keys: Vec<crate::rigging::ShapeKey>,
     #[serde(skip)]
     edge_map: HashMap<(u32, u32), EdgeId>,
     #[serde(skip)]
@@ -157,6 +163,7 @@ impl BMesh {
             active_face: None,
             active_edge: None,
             active_vert: None,
+            shape_keys: Vec::new(),
             edge_map: HashMap::new(),
             free_verts: Vec::new(),
             free_edges: Vec::new(),
@@ -273,6 +280,7 @@ impl BMesh {
             normal: Vec3::Z,
             select: false,
             mask: 0.0,
+            weights: BTreeMap::new(),
             edges: Vec::new(),
         };
         if let Some(idx) = self.free_verts.pop() {
@@ -934,6 +942,7 @@ impl BMesh {
         let mut uvs = Vec::new();
         let mut masks = Vec::new();
         let mut curvatures = Vec::new();
+        let mut source_vert_ids = Vec::new();
         let mut indices = Vec::new();
         let mut material_indices = Vec::new();
         let mut face_selected = Vec::new();
@@ -994,6 +1003,7 @@ impl BMesh {
                 uvs.push([f_uvs[i].x, f_uvs[i].y]);
                 masks.push(bmv.mask.clamp(0.0, 1.0));
                 curvatures.push(vert_curvature[vid.0 as usize]);
+                source_vert_ids.push(vid.0);
             }
             for tri in tris {
                 indices.push(base_idx + tri[0] as u32);
@@ -1037,6 +1047,7 @@ impl BMesh {
             uvs,
             masks,
             curvatures,
+            source_vert_ids,
             indices,
             material_indices,
             face_selected,

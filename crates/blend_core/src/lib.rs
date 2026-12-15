@@ -13,3 +13,5 @@ pub mod renderer;
 pub mod studio;
 pub mod placement;
 pub mod text;
+pub mod rigging;
+pub mod animation;

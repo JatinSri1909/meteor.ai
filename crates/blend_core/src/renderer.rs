@@ -676,6 +676,34 @@ fn render_single_view(scene: &Scene, opts: &RenderOptions) -> Framebuffer {
         }
     }
 
+    // Draw visible Armature skeletons as 3D wireframe overlays
+    for obj in &scene.data.objects {
+        if !obj.visible {
+            continue;
+        }
+        if let ObjectData::Armature { armature } = &obj.data {
+            let wm = scene.object_world_matrix(&obj.name);
+            let is_active = scene.data.active_object.as_deref() == Some(obj.name.as_str());
+            let bone_col = if is_active {
+                [90, 220, 255, 255]
+            } else {
+                [210, 225, 240, 255]
+            };
+            for eb in armature.evaluated_bones() {
+                let head = wm.transform_point(Vec3::from_array(eb.head));
+                let tail = wm.transform_point(Vec3::from_array(eb.tail));
+                draw_line_3d(&mut fb, &vp, head, tail, bone_col, -0.002);
+                if let Some((sx, sy, sz)) = project_point(&vp, head, w, h) {
+                    for dy in -2..=2 {
+                        for dx in -2..=2 {
+                            fb.set_pixel(sx + dx, sy + dy, sz - 0.003, [255, 195, 60, 255]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     studio.finish(&mut fb.color, &fb.depth, w, h);
     fb
 }
