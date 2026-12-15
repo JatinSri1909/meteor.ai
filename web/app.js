@@ -11,9 +11,8 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 THREE.Object3D.DEFAULT_UP.set(0, 0, 1);
 
 const host = document.getElementById('viewport-canvas-host');
-const theme = getComputedStyle(document.documentElement);
-const colorToken = (name) => theme.getPropertyValue(name).trim();
-const stageColor = new THREE.Color(colorToken('--canvas'));
+const colorToken = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+let stageColor = new THREE.Color(colorToken('--canvas'));
 const scene = new THREE.Scene();
 scene.background = stageColor;
 scene.fog = new THREE.Fog(stageColor, 22, 65);
@@ -30,7 +29,7 @@ orthoCamera.position.set(2.4, -2.9, 2.0);
 let activeCamera = perspCamera;
 let activeOrthoHeight = null;
 
-const renderer = new THREE.WebGLRenderer({ antialias: true });
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
 renderer.setSize(host.clientWidth, host.clientHeight, false);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -158,6 +157,31 @@ const grid = new THREE.GridHelper(24, 24, colorToken('--muted'), colorToken('--r
 grid.rotation.x = Math.PI / 2;
 scene.add(grid);
 
+window.addEventListener('meteor:themechange', (e) => {
+  const isDark = e.detail?.isDark ?? (document.documentElement.dataset.theme !== 'light');
+  const canvasColor = colorToken('--canvas') || (isDark ? '#181818' : '#ededed');
+  stageColor = new THREE.Color(canvasColor);
+  if (!cachedEnvRT && !latestState?.render?.background?.[1]) {
+    scene.background = stageColor;
+    if (scene.fog) scene.fog.color.copy(stageColor);
+  }
+  const c1 = new THREE.Color(colorToken('--muted') || (isDark ? '#e0e0e0' : '#2e2e2e'));
+  const c2 = new THREE.Color(colorToken('--rule') || (isDark ? '#2a2a2a' : '#d4d4d4'));
+  const colors = grid.geometry?.attributes?.color;
+  if (colors) {
+    for (let i = 0; i < colors.count; i++) {
+      const col = Math.floor(i / 4) === 12 ? c1 : c2;
+      colors.setXYZ(i, col.r, col.g, col.b);
+    }
+    colors.needsUpdate = true;
+  }
+  gizmoAxes[0].color = colorToken('--signal') || (isDark ? '#e06c58' : '#b83b28');
+  gizmoAxes[1].color = colorToken('--axis-y') || (isDark ? '#58b870' : '#267a3e');
+  gizmoAxes[2].color = colorToken('--axis-z') || (isDark ? '#5ca3d6' : '#1e5f8c');
+  gizmoEdgeColor = colorToken('--rule') || (isDark ? '#2a2a2a' : '#d4d4d4');
+  requestViewportRender();
+});
+
 const axes = new THREE.AxesHelper(4.0);
 scene.add(axes);
 
@@ -185,7 +209,7 @@ const gizmoAxes = [
   { label: 'Y', vec: new THREE.Vector3(0, 1, 0), color: colorToken('--axis-y') },
   { label: 'Z', vec: new THREE.Vector3(0, 0, 1), color: colorToken('--axis-z') },
 ];
-const gizmoEdgeColor = colorToken('--rule');
+let gizmoEdgeColor = colorToken('--rule');
 
 function drawAxisGizmo() {
   const w = gizmoCanvas.width;
