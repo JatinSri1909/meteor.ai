@@ -40,28 +40,25 @@ def run_browser(url, browser):
     page.goto(url)
     expect(page.locator("#ws-status")).to_contain_text("Live")
 
-    if not page.locator("#project-dialog").is_visible():
-        page.locator("#project-menu").click()
-        page.locator('[data-menu-action="new"]').click()
-    page.locator("#project-name").fill("Editor Smoke")
-    page.locator("[data-project=new]").click()
-    expect(page.locator("#project-dialog")).not_to_be_visible()
-    expect(page.locator("#header-project-name")).to_have_text("Editor Smoke")
-    expect(page.locator("#project-menu")).to_contain_text("Project")
+    page.once("dialog", lambda dialog: dialog.accept("Editor Smoke"))
+    page.locator("#project-menu").click()
+    page.locator('[data-menu-action="new"]').click()
+    expect(page.locator("#project-dropdown")).not_to_be_visible()
+    expect(page.locator("#project-menu")).to_contain_text("Projects")
     expect(page.locator("#mode-object")).to_have_class("seg-btn active")
-    expect(page.locator('a[href="/api/export.json"] svg')).to_be_visible()
+    page.locator("#export-menu-btn").click()
+    expect(page.locator('#export-dropdown a[href="/api/export.json"] svg')).to_be_visible()
+    page.locator("#export-menu-btn").click()
     header_order = page.evaluate("""() => {
       const box = sel => document.querySelector(sel).getBoundingClientRect();
       return {
         brandLeft: box('.brand').left,
         projectLeft: box('#project-menu').left,
-        nameLeft: box('#header-project-name').left,
         viewLeft: box('#view-mode').left,
         objectLeft: box('#mode-object').left,
       };
     }""")
-    assert header_order["brandLeft"] < header_order["projectLeft"] < header_order["nameLeft"]
-    assert header_order["viewLeft"] < header_order["objectLeft"]
+    assert header_order["brandLeft"] < header_order["projectLeft"] < header_order["viewLeft"] < header_order["objectLeft"]
 
     page.locator("#model-file").set_input_files({
         "name": "triangle.obj",
@@ -134,9 +131,8 @@ def run_browser(url, browser):
         assert response.headers["Content-Type"] == "image/webp"
         assert response.read(12)[8:12] == b"WEBP"
     page.locator("#project-menu").click()
-    page.locator('[data-menu-action="browse"]').click()
-    expect(page.locator(".project-card img")).to_be_visible()
-    page.locator("[data-project=close]").click()
+    expect(page.locator('[data-open-project="Editor Smoke"]')).to_be_visible()
+    page.keyboard.press("Escape")
     assert not errors, errors
     page.close()
 

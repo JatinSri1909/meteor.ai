@@ -115,7 +115,6 @@ function computeExpandTriggerAndVelocity(x, y, originX, originY, maxDist) {
 
 export function initThemeToggle() {
   const btn = document.getElementById('btn-theme-toggle');
-  const logoImg = document.querySelector('.brand-logo img');
   let isDark = true;
   let busy = false;
 
@@ -126,9 +125,6 @@ export function initThemeToggle() {
       const label = nextDark ? 'Switch to Light Mode' : 'Switch to Dark Mode';
       btn.title = label;
       btn.setAttribute('aria-label', label);
-    }
-    if (logoImg) {
-      logoImg.src = nextDark ? '/logo-dark.png' : '/logo-light.png';
     }
     try {
       localStorage.setItem(THEME_KEY, nextDark ? 'dark' : 'light');

@@ -283,8 +283,24 @@ function drawFastPreview() {
   }
 }
 
+let gridUserVisible = true;
+
+export function isGridVisible() {
+  return gridUserVisible;
+}
+
+export function setGridVisible(visible) {
+  gridUserVisible = Boolean(visible);
+  if (!appState.viewMode) {
+    grid.visible = gridUserVisible;
+    axes.visible = gridUserVisible;
+    requestViewportRender();
+  }
+}
+
 export function setViewportOverlays(visible) {
-  grid.visible = visible;
+  grid.visible = visible && gridUserVisible;
+  axes.visible = visible && gridUserVisible;
   cursorRing.visible = visible;
   gizmoHelper.visible = visible;
   requestViewportRender();

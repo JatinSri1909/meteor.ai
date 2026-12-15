@@ -6,11 +6,14 @@
 import * as THREE from 'three';
 import { callTool } from '../../shared/api.js';
 import { appState } from '../../shared/state.js';
+import { closeOtherMenus } from '../../shared/shell.js';
 import {
   controls,
   getActiveCamera,
+  isGridVisible,
   raycaster,
   renderer,
+  setGridVisible,
 } from './engine.js';
 import { getAxisGizmoCanvas } from './axis-gizmo.js';
 import { frameScene, setCameraView } from './camera.js';
@@ -33,9 +36,21 @@ export function initInteractions({ onShadingChange }) {
     }
   });
 
-  document.getElementById('mode-edit')?.addEventListener('click', () => {
+  document.getElementById('mode-edit')?.addEventListener('click', async () => {
+    const payload = appState.latestState;
+    const active = payload?.objects?.find((o) => o.name === payload.active_object);
+    const args = { mode: 'edit' };
+    if (!active || active.kind !== 'mesh') {
+      const fallbackMesh = payload?.objects?.find((o) => o.kind === 'mesh' && o.visible)
+        || payload?.objects?.find((o) => o.kind === 'mesh');
+      if (fallbackMesh) args.object = fallbackMesh.name;
+    }
     appState.interactionMode = 'edit';
-    callTool('set_mode', { mode: 'edit' });
+    const result = await callTool('set_mode', args);
+    if (!result.ok) {
+      appState.interactionMode = payload?.mode === 'edit' ? 'edit' : 'object';
+      syncModeAndGizmoUI(appState.latestState);
+    }
   });
 
   document.getElementById('mode-sculpt')?.addEventListener('click', () => {
@@ -275,11 +290,46 @@ export function initInteractions({ onShadingChange }) {
     }
   });
 
+  const addBtn = document.getElementById('add-primitive-btn');
+  const addDropdown = document.getElementById('add-primitive-dropdown');
+  if (addBtn && addDropdown) {
+    const closeAdd = () => {
+      addDropdown.hidden = true;
+      addBtn.setAttribute('aria-expanded', 'false');
+    };
+    addBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const willOpen = addDropdown.hidden;
+      if (willOpen) closeOtherMenus(addDropdown);
+      addDropdown.hidden = !willOpen;
+      addBtn.setAttribute('aria-expanded', String(willOpen));
+    });
+    addDropdown.addEventListener('click', (e) => {
+      const item = e.target.closest('[data-primitive]');
+      if (!item) return;
+      callTool('add_primitive', { type: item.dataset.primitive });
+      closeAdd();
+    });
+    document.addEventListener('pointerdown', (e) => {
+      if (!addDropdown.hidden && !e.target.closest('.add-wrap')) closeAdd();
+    });
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !addDropdown.hidden) closeAdd();
+    });
+  }
+
   document.getElementById('add-primitive-select')?.addEventListener('change', (e) => {
     const val = e.target.value;
     if (!val) return;
     callTool('add_primitive', { type: val });
     e.target.value = '';
+  });
+
+  const gridToggle = document.getElementById('btn-grid-toggle');
+  gridToggle?.addEventListener('click', () => {
+    const next = !isGridVisible();
+    setGridVisible(next);
+    gridToggle.setAttribute('aria-pressed', String(next));
   });
 
   document.getElementById('btn-start-mesh')?.addEventListener('click', () => {

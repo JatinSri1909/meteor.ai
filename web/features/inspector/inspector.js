@@ -89,7 +89,7 @@ function renderProperties(payload) {
               <div class="mat-swatch" style="background: rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]});"></div>
               <span class="mat-name">${m.name}</span>
             </div>
-            <span class="mat-meta">M ${m.metallic.toFixed(2)} · R ${m.roughness.toFixed(2)}</span>
+            <span class="mat-meta">M ${m.metallic.toFixed(2)} &bull; R ${m.roughness.toFixed(2)}</span>
           </div>
         `;
       })

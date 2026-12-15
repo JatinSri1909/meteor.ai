@@ -1,5 +1,5 @@
 /**
- * Shared layout shell: collapsible sidebars, accessible tablists, and animated glide pills.
+ * Shared layout shell: floating panel toggling, accessible tablists, popovers, and animated glide pills.
  */
 
 function attachTabGlide(container, activeSelector) {
@@ -44,48 +44,85 @@ function attachTabGlide(container, activeSelector) {
 }
 
 function initSidebars() {
-  for (const sidebar of document.querySelectorAll('.sidebar')) {
-    const toggle = sidebar.querySelector('.sidebar-toggle');
-    const body = document.getElementById(toggle.getAttribute('aria-controls'));
-    const tabs = sidebar.querySelector('.panel-tablist');
-    const label = toggle.dataset.sidebarLabel;
-    const storageKey = 'meteor.sidebar.' + body.id;
+  const workspace = document.querySelector('.workspace');
+  const toggleBtn = document.getElementById('btn-panels-toggle');
+  const sidebars = Array.from(document.querySelectorAll('.sidebar'));
+  const storageKey = 'meteor.panels.hidden';
 
-    function setCollapsed(collapsed) {
-      if (collapsed && sidebar.contains(document.activeElement)) toggle.focus();
-      sidebar.classList.toggle('is-collapsed', collapsed);
-      sidebar.parentElement.classList.toggle(body.id + '-collapsed', collapsed);
-      body.inert = collapsed;
-      tabs.inert = collapsed;
-      toggle.setAttribute('aria-expanded', String(!collapsed));
-      const action = (collapsed ? 'Expand ' : 'Collapse ') + label;
-      toggle.setAttribute('aria-label', action);
-      toggle.title = action;
+  function setPanelsHidden(hidden) {
+    workspace?.classList.toggle('panels-hidden', hidden);
+    for (const sidebar of sidebars) {
+      sidebar.inert = hidden;
     }
+    if (toggleBtn) {
+      toggleBtn.setAttribute('aria-pressed', String(!hidden));
+      const label = hidden ? 'Show floating panels' : 'Hide floating panels';
+      toggleBtn.title = label;
+      toggleBtn.setAttribute('aria-label', label);
+    }
+  }
 
+  try {
+    setPanelsHidden(localStorage.getItem(storageKey) === 'true');
+  } catch {
+    setPanelsHidden(false);
+  }
+
+  toggleBtn?.addEventListener('click', () => {
+    const nextHidden = !workspace?.classList.contains('panels-hidden');
+    setPanelsHidden(nextHidden);
     try {
-      setCollapsed(localStorage.getItem(storageKey) === 'true');
+      localStorage.setItem(storageKey, String(nextHidden));
     } catch {
-      setCollapsed(false);
+      // Keep the current layout for this session.
     }
+  });
+}
 
-    function toggleSidebar() {
-      const collapsed = toggle.getAttribute('aria-expanded') === 'true';
-      setCollapsed(collapsed);
-      try {
-        localStorage.setItem(storageKey, String(collapsed));
-      } catch {
-        // Keep the current layout for this session.
+export function closeOtherMenus(keepMenu = null) {
+  for (const menu of document.querySelectorAll('.menu-dropdown')) {
+    if (menu === keepMenu) continue;
+    menu.hidden = true;
+    const triggerId = menu.getAttribute('aria-labelledby');
+    const trigger = triggerId ? document.getElementById(triggerId) : null;
+    trigger?.setAttribute('aria-expanded', 'false');
+  }
+}
+
+function initHeaderPopovers() {
+  const configs = [
+    { triggerId: 'export-menu-btn', menuId: 'export-dropdown' },
+    { triggerId: 'btn-profile-menu', menuId: 'profile-popover' },
+  ];
+
+  const entries = configs
+    .map(({ triggerId, menuId }) => ({
+      trigger: document.getElementById(triggerId),
+      menu: document.getElementById(menuId),
+    }))
+    .filter((entry) => entry.trigger && entry.menu);
+
+  for (const entry of entries) {
+    entry.trigger.addEventListener('click', (event) => {
+      event.stopPropagation();
+      const willOpen = entry.menu.hidden;
+      closeOtherMenus(willOpen ? entry.menu : null);
+      entry.menu.hidden = !willOpen;
+      entry.trigger.setAttribute('aria-expanded', String(willOpen));
+    });
+    entry.menu.addEventListener('click', (event) => {
+      if (event.target.closest('a.menu-item, button.menu-item')) {
+        closeOtherMenus();
       }
-    }
-
-    toggle.addEventListener('click', toggleSidebar);
-    sidebar.addEventListener('click', (event) => {
-      if (!sidebar.classList.contains('is-collapsed')) return;
-      if (event.target.closest('.sidebar-toggle')) return;
-      toggleSidebar();
     });
   }
+
+  document.addEventListener('pointerdown', (event) => {
+    if (!event.target.closest('.menu-wrap')) closeOtherMenus();
+  });
+  window.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') closeOtherMenus();
+  });
 }
 
 function initTablists() {
@@ -125,6 +162,7 @@ function initTablists() {
 
 export function initShell() {
   initSidebars();
+  initHeaderPopovers();
   initTablists();
   for (const tablist of document.querySelectorAll('[role="tablist"]')) {
     attachTabGlide(tablist, '[role="tab"][aria-selected="true"]');

@@ -354,12 +354,14 @@ export function rebuildThreeScene(payload, { syncModeAndGizmoUI, partial = false
   }
   syncModeAndGizmoUI(payload);
 
-  document.getElementById('hud-active').textContent = payload.active_object || 'No selection';
+  const hudActive = document.getElementById('hud-active');
+  if (hudActive) hudActive.textContent = payload.active_object || 'No selection';
   document.getElementById('hud-stats').textContent =
-    totalVerts.toLocaleString() + ' vertices / ' + totalTris.toLocaleString() + ' triangles';
+    totalVerts.toLocaleString() + ' vertices \u2022 ' + totalTris.toLocaleString() + ' triangles';
   document.getElementById('viewport-empty').hidden = payload.objects.length > 0;
   const hasGeometry = sceneGroup.children.length > 0;
-  document.getElementById('btn-frame-scene').disabled = !hasGeometry;
+  const frameBtn = document.getElementById('btn-frame-scene');
+  if (frameBtn) frameBtn.disabled = !hasGeometry;
   if (hasGeometry && !hadGeometry) {
     needsInitialFrame = partial;
     frameScene();

@@ -32,7 +32,7 @@ export function drawAxisGizmo(camera) {
 
   const invQuat = camera.quaternion.clone().invert();
 
-  const r = 13;
+  const r = 12;
   const pts = [];
   for (const sx of [-1, 1]) {
     for (const sy of [-1, 1]) {
@@ -58,7 +58,7 @@ export function drawAxisGizmo(camera) {
 
   const projected = gizmoAxes.map((ax) => {
     const v = ax.vec.clone().applyQuaternion(invQuat);
-    return { ...ax, px: cx + v.x * 26, py: cy - v.y * 26, pz: v.z };
+    return { ...ax, px: cx + v.x * 23, py: cy - v.y * 23, pz: v.z };
   });
   projected.sort((a, b) => a.pz - b.pz);
 

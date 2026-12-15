@@ -1,19 +1,15 @@
 import { showToolFeedback } from '../../shared/feedback.js';
 import { captureProjectThumbnail } from '../viewport/engine.js';
 import { appState } from '../../shared/state.js';
+import { closeOtherMenus } from '../../shared/shell.js';
 
 export function initProjects() {
-  const dialog = document.getElementById('project-dialog');
   const menu = document.getElementById('project-menu');
   const dropdown = document.getElementById('project-dropdown');
-  const headerProjectName = document.getElementById('header-project-name');
-  const list = document.getElementById('project-list');
-  const search = document.getElementById('project-search');
-  const sort = document.getElementById('project-sort');
-  const scope = document.getElementById('project-scope');
-  let selected;
-  const name = document.getElementById('project-name');
-  const status = document.getElementById('project-status');
+  const dropdownStatus = document.getElementById('dropdown-project-status');
+  const savedWrap = document.getElementById('dropdown-saved-wrap');
+  const savedList = document.getElementById('dropdown-project-list');
+  const profileProjectName = document.getElementById('profile-project-name');
   const fileInput = document.getElementById('model-file');
   const cancel = document.getElementById('cancel-import');
   let upload;
@@ -32,70 +28,55 @@ export function initProjects() {
     return result.data;
   }
 
+  function renderSavedProjects() {
+    if (!savedWrap || !savedList || !info) return;
+    const projects = info.projects || [];
+    savedWrap.hidden = projects.length === 0;
+    savedList.replaceChildren(...projects.map((name) => {
+      const row = document.createElement('div');
+      row.className = 'menu-project-row';
+
+      const openBtn = document.createElement('button');
+      openBtn.type = 'button';
+      openBtn.className = 'menu-item menu-project-open';
+      openBtn.setAttribute('role', 'menuitem');
+      openBtn.dataset.openProject = name;
+      openBtn.textContent = name === info.active ? `✓ ${name}` : name;
+
+      row.append(openBtn);
+      if (name !== info.active) {
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'menu-project-del';
+        delBtn.dataset.deleteProject = name;
+        delBtn.title = `Delete ${name}`;
+        delBtn.setAttribute('aria-label', `Delete ${name}`);
+        delBtn.textContent = '×';
+        row.append(delBtn);
+      }
+      return row;
+    }));
+  }
+
   function populate(next) {
     info = next;
     const activeLabel = info.active || 'Untitled';
-    headerProjectName.textContent = activeLabel + (info.dirty ? ' *' : '');
-    headerProjectName.title = info.active
-      ? `${info.active}${info.dirty ? ' (unsaved changes)' : ''}`
-      : `Untitled${info.dirty ? ' (unsaved changes)' : ''}`;
-    headerProjectName.classList.toggle('is-unnamed', !info.active);
-    status.textContent = info.active ? `${info.active}${info.dirty ? ' has unsaved changes' : ''}` : 'No active project';
-    if (!info.projects.includes(selected)) selected = info.active;
-    if (dialog.open) renderProjects();
+    const labelWithDirty = activeLabel + (info.dirty ? ' *' : '');
+    if (dropdownStatus) {
+      dropdownStatus.textContent = info.active
+        ? `Active: ${labelWithDirty}`
+        : `No active project${info.dirty ? ' (unsaved)' : ''}`;
+    }
+    if (profileProjectName) profileProjectName.textContent = labelWithDirty;
+    document.title = info.active ? `${labelWithDirty} — Meteor Studio` : 'Meteor Studio';
     dropdown.querySelector('[data-menu-action="recover"]').hidden = !info.recovery;
-    dialog.querySelector('[data-project="recover"]').hidden = !info.recovery;
-    dialog.querySelector('[data-project="save"]').disabled = !info.active;
+    dropdown.querySelector('[data-menu-action="rename"]').disabled = !info.active;
+    dropdown.querySelector('[data-menu-action="duplicate"]').disabled = !info.active;
+    renderSavedProjects();
   }
-
-  function renderProjects() {
-    if (!info) return;
-    const filter = search.value.trim().toLocaleLowerCase();
-    const recentOrder = new Map(info.recent.map((name, index) => [name, index]));
-    const projects = (info.metadata || []).filter(project =>
-      (scope.value === 'all' || recentOrder.has(project.name)) &&
-      project.name.toLocaleLowerCase().includes(filter));
-    projects.sort((a, b) => {
-      if (sort.value === 'recent') {
-        const order = (recentOrder.get(a.name) ?? Infinity) - (recentOrder.get(b.name) ?? Infinity);
-        if (order) return order;
-      }
-      if (sort.value === 'modified') return (b.modified || 0) - (a.modified || 0);
-      return a.name.localeCompare(b.name);
-    });
-    list.replaceChildren(...projects.map(project => {
-      const card = document.createElement('button');
-      card.type = 'button';
-      card.className = 'project-card';
-      card.setAttribute('aria-pressed', String(project.name === selected));
-      const preview = document.createElement('span');
-      preview.className = 'project-preview';
-      if (project.thumbnail) {
-        const image = document.createElement('img');
-        image.loading = 'lazy';
-        image.alt = '';
-        image.src = project.thumbnail;
-        image.addEventListener('error', () => image.remove());
-        preview.append(image);
-      }
-      const title = document.createElement('strong');
-      title.textContent = project.name;
-      const date = document.createElement('small');
-      date.textContent = project.modified ? new Date(project.modified).toLocaleDateString() : '';
-      card.append(preview, title, date);
-      card.addEventListener('click', () => {
-        selected = project.name;
-        for (const sibling of list.children) sibling.setAttribute('aria-pressed', String(sibling === card));
-      });
-      card.addEventListener('dblclick', () => runAction('open'));
-      return card;
-    }));
-  }
-  search.addEventListener('input', renderProjects);
-  sort.addEventListener('change', renderProjects);
-  scope.addEventListener('change', renderProjects);
 
   function setDropdownOpen(open) {
+    if (open) closeOtherMenus(dropdown);
     dropdown.hidden = !open;
     menu.setAttribute('aria-expanded', String(open));
   }
@@ -104,22 +85,11 @@ export function initProjects() {
     return Array.from(dropdown.querySelectorAll('[role="menuitem"]')).filter(el => !el.hidden && !el.disabled);
   }
 
-  async function openDialog({ focusName = false, presetName } = {}) {
-    setDropdownOpen(false);
-    if (presetName !== undefined) name.value = presetName;
-    dialog.showModal();
-    if (focusName) {
-      name.focus();
-      name.select();
-    }
-    try { populate(await request()); } catch (error) { status.textContent = error.message; }
-  }
-
   menu.addEventListener('click', () => {
     const nextOpen = dropdown.hidden;
     setDropdownOpen(nextOpen);
     if (nextOpen) {
-      request().then(populate).catch(error => { status.textContent = error.message; });
+      request().then(populate).catch(error => showToolFeedback('error', error.message));
     }
   });
 
@@ -149,64 +119,103 @@ export function initProjects() {
     }
   });
 
-  dropdown.addEventListener('click', async event => {
-    const item = event.target.closest('[data-menu-action]');
-    if (!item) return;
-    const action = item.dataset.menuAction;
-    setDropdownOpen(false);
-    if (action === 'import') {
-      openFile = true;
-      fileInput.click();
-    } else if (action === 'save') {
-      if (info?.active) await runAction('save');
-      else await openDialog({ focusName: true, presetName: '' });
-    } else if (action === 'recover') {
-      await runAction('recover');
-    } else if (action === 'new' || action === 'save_as') {
-      await openDialog({ focusName: true, presetName: '' });
-    } else if (action === 'rename' || action === 'duplicate') {
-      await openDialog({ focusName: true, presetName: info?.active || '' });
-    } else if (action === 'open' || action === 'browse') {
-      await openDialog();
-    }
-  });
-
-  async function runAction(action) {
+  async function runAction(action, { targetName, newName } = {}) {
     if (busy) return;
-    if (action === 'close') return dialog.close();
-    if (action === 'import') {
-      openFile = true;
-      fileInput.click();
-      return;
-    }
     busy = true;
     try {
       populate(await request());
-      if (['open', 'rename', 'duplicate', 'delete'].includes(action) && !selected) throw new Error('Select a saved project.');
       const discard = ['new', 'open', 'recover'].includes(action) && info.dirty;
       if (discard && !confirm('Discard unsaved changes?')) return;
-      if (action === 'delete' && !confirm(`Delete "${selected}"?`)) return;
+      if (action === 'delete' && !confirm(`Delete "${targetName}"?`)) return;
       const thumbnail = ['save', 'save_as'].includes(action)
         ? await captureProjectThumbnail().catch(() => undefined) : undefined;
       populate(await request(action, {
         thumbnail,
-        name: ['new', 'save_as'].includes(action) ? name.value : selected,
-        new_name: name.value,
+        name: targetName,
+        new_name: newName,
         discard,
         confirmed: action === 'delete',
       }));
-      if (['new', 'open', 'recover', 'save', 'save_as'].includes(action)) dialog.close();
+      const messages = {
+        new: `Created project "${targetName}"`,
+        open: `Opened "${targetName}"`,
+        save: `Saved "${info.active}"`,
+        save_as: `Saved "${targetName}"`,
+        rename: `Renamed to "${newName}"`,
+        duplicate: `Duplicated as "${newName}"`,
+        delete: `Deleted "${targetName}"`,
+        recover: 'Recovered autosave',
+      };
+      if (messages[action]) showToolFeedback('success', messages[action]);
     } catch (error) {
-      status.textContent = error.message;
+      showToolFeedback('error', error.message);
     } finally {
       busy = false;
     }
   }
 
-  document.getElementById('project-actions').addEventListener('click', event => {
-    const action = event.target.closest('[data-project]')?.dataset.project;
-    if (action === 'cancel_upload') upload?.abort();
-    else if (action) runAction(action);
+  function askName(promptLabel, defaultValue = '') {
+    const entered = prompt(promptLabel, defaultValue);
+    if (entered === null) return null;
+    const trimmed = entered.trim();
+    if (!trimmed) {
+      showToolFeedback('error', 'Enter a valid project name.');
+      return null;
+    }
+    return trimmed;
+  }
+
+  dropdown.addEventListener('click', async event => {
+    const deleteTarget = event.target.closest('[data-delete-project]')?.dataset.deleteProject;
+    if (deleteTarget) {
+      setDropdownOpen(false);
+      await runAction('delete', { targetName: deleteTarget });
+      return;
+    }
+
+    const openTarget = event.target.closest('[data-open-project]')?.dataset.openProject;
+    if (openTarget) {
+      setDropdownOpen(false);
+      await runAction('open', { targetName: openTarget });
+      return;
+    }
+
+    const item = event.target.closest('[data-menu-action]');
+    if (!item) return;
+    const action = item.dataset.menuAction;
+    setDropdownOpen(false);
+
+    if (action === 'import') {
+      openFile = true;
+      fileInput.click();
+    } else if (action === 'new') {
+      const nextName = askName('New project name:');
+      if (nextName) await runAction('new', { targetName: nextName });
+    } else if (action === 'save') {
+      if (info?.active) {
+        await runAction('save');
+      } else {
+        const nextName = askName('Save project as:');
+        if (nextName) await runAction('save_as', { targetName: nextName });
+      }
+    } else if (action === 'save_as') {
+      const nextName = askName('Save project as:', info?.active ? `${info.active} Copy` : '');
+      if (nextName) await runAction('save_as', { targetName: nextName });
+    } else if (action === 'rename') {
+      if (!info?.active) return;
+      const nextName = askName(`Rename "${info.active}" to:`, info.active);
+      if (nextName && nextName !== info.active) {
+        await runAction('rename', { targetName: info.active, newName: nextName });
+      }
+    } else if (action === 'duplicate') {
+      if (!info?.active) return;
+      const nextName = askName(`Duplicate "${info.active}" as:`, `${info.active} Copy`);
+      if (nextName) {
+        await runAction('duplicate', { targetName: info.active, newName: nextName });
+      }
+    } else if (action === 'recover') {
+      await runAction('recover');
+    }
   });
 
   function uploadFile(file, endpoint) {
@@ -216,22 +225,17 @@ export function initProjects() {
       request.open('POST', endpoint);
       request.setRequestHeader('Content-Type', 'application/octet-stream');
       request.responseType = 'json';
-      const feedback = message => {
-        showToolFeedback('busy', message);
-        if (dialog.open) status.textContent = message;
-      };
+      const feedback = message => showToolFeedback('busy', message);
       function finishUpload() {
         cancel.hidden = true;
-        dialog.querySelector('[data-project="cancel_upload"]').hidden = true;
       }
-      cancel.hidden = dialog.open;
-      dialog.querySelector('[data-project="cancel_upload"]').hidden = !dialog.open;
+      cancel.hidden = false;
       request.upload.onprogress = event => {
         if (event.lengthComputable) feedback(`Uploading ${Math.round(event.loaded / event.total * 100)}%`);
       };
       request.upload.onload = () => {
         finishUpload();
-        feedback(`Processing ${file.name}?`);
+        feedback(`Processing ${file.name}…`);
       };
       request.onload = () => {
         finishUpload();
@@ -265,15 +269,12 @@ export function initProjects() {
       info = await request();
       const replace = format === 'json' || asProject;
       if (replace && info.dirty && !confirm('Discard unsaved changes?')) return;
-      showToolFeedback('busy', `Opening ${file.name}?`);
-      if (dialog.open) status.textContent = `Opening ${file.name}?`;
+      showToolFeedback('busy', `Opening ${file.name}…`);
       const result = await uploadFile(file, `/api/import?format=${format}&replace=${replace}&discard=${replace && info.dirty}`);
       if (!result.ok) throw new Error(result.error);
       populate(await request());
-      if (dialog.open) dialog.close();
       showToolFeedback('success', result.data.text);
     } catch (error) {
-      if (dialog.open) status.textContent = error.message;
       showToolFeedback('error', error.message);
     } finally {
       busy = false;
@@ -306,21 +307,22 @@ export function initProjects() {
     }
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's' && !appState.viewMode) {
       event.preventDefault();
-      if (info?.active && !event.shiftKey) runAction('save');
-      else if (!dialog.open) openDialog({ focusName: true, presetName: '' });
+      if (info?.active && !event.shiftKey) {
+        runAction('save');
+      } else {
+        const nextName = askName('Save project as:', info?.active ? `${info.active} Copy` : '');
+        if (nextName) runAction('save_as', { targetName: nextName });
+      }
     }
   });
   let refreshing = false;
   async function refresh(action) {
-    if (busy || refreshing || dialog.open) return;
+    if (busy || refreshing || !dropdown.hidden) return;
     refreshing = true;
     try { populate(await request(action)); } catch { /* Retry on the next update. */ }
     finally { refreshing = false; }
   }
   setInterval(() => refresh('autosave'), 30000);
   setInterval(() => refresh(), 2500);
-  request().then(next => {
-    populate(next);
-    if (!next.has_scene && !dialog.open) { dialog.showModal(); renderProjects(); }
-  }).catch(error => { status.textContent = error.message; });
+  request().then(populate).catch(error => showToolFeedback('error', error.message));
 }

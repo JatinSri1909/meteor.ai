@@ -44,6 +44,9 @@ function syncTimelineBar(payload) {
     slider.min = String(animState.frame_start);
     slider.max = String(animState.frame_end);
     slider.value = String(animState.current_frame);
+    const span = Math.max(1, animState.frame_end - animState.frame_start);
+    const pct = Math.max(0, Math.min(100, ((animState.current_frame - animState.frame_start) / span) * 100));
+    slider.style.setProperty('--progress', `${pct}%`);
   }
   if (readout) {
     readout.textContent = `Frame ${Math.round(animState.current_frame)} / ${Math.round(animState.frame_end)}`;
@@ -139,6 +142,9 @@ export function initTimeline() {
       stopPlayback();
       queueScrub(Number(animSlider.value));
       const f = parseFloat(animSlider.value) || 0;
+      const span = Math.max(1, animState.frame_end - animState.frame_start);
+      const pct = Math.max(0, Math.min(100, ((f - animState.frame_start) / span) * 100));
+      animSlider.style.setProperty('--progress', `${pct}%`);
       const readout = document.getElementById('anim-frame-readout');
       if (readout) readout.textContent = `Frame ${Math.round(f)} / ${Math.round(animState.frame_end)}`;
     });
