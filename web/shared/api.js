@@ -1,0 +1,77 @@
+/**
+ * HTTP API client and WebSocket live-sync connection.
+ */
+
+import {
+  getFeedbackSequence,
+  getFeedbackState,
+  nextFeedbackSequence,
+  showToolFeedback,
+} from './feedback.js';
+
+export async function callTool(name, args = {}) {
+  const isPlaybackFrame = name === 'animation_ops' && args.operation === 'set_frame';
+  const sequence = isPlaybackFrame ? null : nextFeedbackSequence();
+  if (sequence !== null) {
+    showToolFeedback('busy', `Running ${name.replaceAll('_', ' ')}…`);
+  }
+  let result;
+  try {
+    const response = await fetch('/api/tool', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, arguments: args }),
+    });
+    result = await response.json();
+  } catch {
+    result = { ok: false, error: 'Could not reach Meteor. Check the connection and try again.' };
+  }
+  if (sequence !== null && sequence === getFeedbackSequence()) {
+    showToolFeedback(
+      result.ok ? 'success' : 'error',
+      result.ok ? result.text || 'Done' : result.error || 'The tool could not finish.'
+    );
+  } else if (isPlaybackFrame && !result.ok && getFeedbackState() !== 'busy') {
+    showToolFeedback('error', result.error || 'Could not change the frame.');
+  }
+  return result;
+}
+
+export async function fetchToolSchemas() {
+  try {
+    const res = await fetch('/api/tools');
+    if (!res.ok) return [];
+    const tools = await res.json();
+    return Array.isArray(tools) ? tools : [];
+  } catch {
+    return [];
+  }
+}
+
+export function connectWS({ onSceneUpdate }) {
+  const badge = document.getElementById('ws-status');
+  const label = badge?.querySelector('.live-text');
+  const startBtn = document.getElementById('btn-start-mesh');
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const ws = new WebSocket(`${proto}//${location.host}/ws`);
+
+  ws.onopen = () => {
+    if (label) label.textContent = 'Live';
+    if (badge) badge.className = 'live-badge';
+    if (startBtn) startBtn.disabled = false;
+  };
+
+  ws.onclose = () => {
+    if (label) label.textContent = 'Offline';
+    if (badge) badge.className = 'live-badge off';
+    if (startBtn) startBtn.disabled = true;
+    setTimeout(() => connectWS({ onSceneUpdate }), 1500);
+  };
+
+  ws.onmessage = (ev) => {
+    const msg = JSON.parse(ev.data);
+    if (msg.type === 'scene_update') {
+      onSceneUpdate(msg);
+    }
+  };
+}

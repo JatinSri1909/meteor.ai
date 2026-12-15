@@ -1,0 +1,166 @@
+.topbar {
+  min-height: 62px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.topbar-left, .topbar-center, .topbar-right, .brand, .undo-group {
+  display: flex;
+  align-items: center;
+}
+
+.topbar-left { gap: 16px; }
+.topbar-center, .topbar-right { gap: 8px; }
+
+.brand { gap: 9px; white-space: nowrap; }
+.brand-logo {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  flex: none;
+}
+.brand-logo img { display: block; width: 100%; height: 100%; object-fit: contain; }
+
+.brand-title { font-size: 16px; font-weight: 700; letter-spacing: -.025em; }
+.brand-title span { color: var(--muted); font-weight: 500; }
+.live-badge { display: flex; align-items: center; gap: 5px; color: var(--accent); font-size: 11px; font-weight: 600; letter-spacing: .01em; }
+.live-badge.off { color: var(--signal); }
+.live-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+
+.tb-btn, .tb-select, .tb-icon-btn, .cmd-exec-btn, .mini-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  gap: 6px;
+  padding: 5px 10px;
+  border: 1px solid #060606;
+  border-radius: 6px;
+  background: linear-gradient(180deg, #292929 0%, #1a1a1a 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .12), inset 0 -1px 0 rgba(0, 0, 0, .45), 0 1px 2px rgba(0, 0, 0, .4);
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: -.005em;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.tb-icon-btn { width: 34px; padding: 0; }
+.undo-group > :first-child { border-right: 0; border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.undo-group > :last-child { border-top-left-radius: 0; border-bottom-left-radius: 0; }
+.undo-group > :focus-visible { z-index: 1; }
+.tb-select { padding-right: 5px; }
+.tb-btn:hover, .tb-select:hover, .tb-icon-btn:hover, .mini-btn:hover {
+  background: linear-gradient(180deg, #333333 0%, #222222 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .17), inset 0 -1px 0 rgba(0, 0, 0, .5), 0 1px 3px rgba(0, 0, 0, .45);
+}
+.tb-btn:active:not(:disabled), .tb-icon-btn:active:not(:disabled), .mini-btn:active:not(:disabled) {
+  background: linear-gradient(180deg, #171717 0%, #1f1f1f 100%);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, .65);
+}
+
+.tb-primary, .cmd-exec-btn {
+  background: linear-gradient(180deg, #f0f0f0 0%, #d2d2d2 100%);
+  color: #111111;
+  border-color: #050505;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .9), inset 0 -1px 0 rgba(0, 0, 0, .2), 0 1px 3px rgba(0, 0, 0, .5);
+}
+
+.tb-primary:hover, .cmd-exec-btn:hover {
+  background: linear-gradient(180deg, #ffffff 0%, #dedede 100%);
+  box-shadow: inset 0 1px 0 #ffffff, inset 0 -1px 0 rgba(0, 0, 0, .2), 0 2px 4px rgba(0, 0, 0, .55);
+}
+.tb-primary:active:not(:disabled), .cmd-exec-btn:active:not(:disabled) {
+  background: linear-gradient(180deg, #c8c8c8 0%, #dadada 100%);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, .35);
+}
+
+.segmented { position: relative; display: inline-flex; flex-wrap: wrap; gap: 2px; }
+.seg-btn {
+  position: relative;
+  z-index: 1;
+  min-height: 32px;
+  padding: 4px 9px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: var(--muted);
+  background: transparent;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: -.005em;
+  white-space: nowrap;
+}
+
+.seg-btn:hover, .panel-tab:hover, .outliner-item:hover { background: var(--wash); color: var(--ink); }
+.seg-btn.active:hover, .panel-tab[aria-selected="true"]:hover { background: transparent; }
+.outliner-item.active { background: var(--accent-soft); color: var(--accent); }
+.seg-btn.active { color: var(--ink); }
+
+.tab-glide {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 0;
+  pointer-events: none;
+  border: 1px solid #060606;
+  border-radius: 6px;
+  background: linear-gradient(180deg, #2e2e2e 0%, #1c1c1c 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .14), inset 0 -1px 0 rgba(0, 0, 0, .45), 0 1px 2px rgba(0, 0, 0, .38);
+  opacity: 0;
+  transition: transform var(--motion-panel) var(--motion-ease),
+    width var(--motion-panel) var(--motion-ease),
+    height var(--motion-panel) var(--motion-ease),
+    opacity var(--motion-quick) ease;
+}
+.tab-glide.is-ready { opacity: 1; }
+
+:root .icon-moon { display: none; }
+:root[data-theme="light"] .icon-sun { display: none; }
+:root[data-theme="light"] .icon-moon { display: block; }
+
+:root[data-theme="light"] .tb-btn,
+:root[data-theme="light"] .tb-select,
+:root[data-theme="light"] .tb-icon-btn,
+:root[data-theme="light"] .mini-btn,
+:root[data-theme="light"] .tl-play-btn {
+  border-color: #c2c2c2;
+  background: linear-gradient(180deg, #eaeaea 0%, #dadada 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .85), inset 0 -1px 0 rgba(0, 0, 0, .09), 0 1px 2px rgba(0, 0, 0, .08);
+}
+:root[data-theme="light"] .tb-btn:hover,
+:root[data-theme="light"] .tb-select:hover,
+:root[data-theme="light"] .tb-icon-btn:hover,
+:root[data-theme="light"] .mini-btn:hover,
+:root[data-theme="light"] .tl-play-btn:hover {
+  background: linear-gradient(180deg, #e2e2e2 0%, #d0d0d0 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .9), inset 0 -1px 0 rgba(0, 0, 0, .11), 0 1px 3px rgba(0, 0, 0, .12);
+}
+:root[data-theme="light"] .tb-btn:active:not(:disabled),
+:root[data-theme="light"] .tb-icon-btn:active:not(:disabled),
+:root[data-theme="light"] .mini-btn:active:not(:disabled) {
+  background: linear-gradient(180deg, #d0d0d0 0%, #dfdfdf 100%);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, .14);
+}
+:root[data-theme="light"] .tb-primary,
+:root[data-theme="light"] .cmd-exec-btn {
+  border-color: #080808;
+  background: linear-gradient(180deg, #2b2b2b 0%, #111111 100%);
+  color: #f5f5f5;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .18), inset 0 -1px 0 rgba(0, 0, 0, .4), 0 1px 3px rgba(0, 0, 0, .2);
+}
+:root[data-theme="light"] .tb-primary:hover,
+:root[data-theme="light"] .cmd-exec-btn:hover {
+  background: linear-gradient(180deg, #383838 0%, #1a1a1a 100%);
+}
+:root[data-theme="light"] .tab-glide {
+  border-color: #bdbdbd;
+  background: linear-gradient(180deg, #e8e8e8 0%, #d6d6d6 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .85), inset 0 -1px 0 rgba(0, 0, 0, .1), 0 1px 2px rgba(0, 0, 0, .1);
+}

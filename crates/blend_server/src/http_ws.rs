@@ -6,16 +6,56 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
 
-const EMBED_HTML: &str = include_str!("../../../web/index.html");
-const EMBED_CSS: &str = include_str!("../../../web/style.css");
-const EMBED_JS: &str = include_str!("../../../web/app.js");
-const EMBED_LOGO_DARK: &[u8] = include_bytes!("../../../web/meteor-logo-dark.png");
-const EMBED_LOGO_LIGHT: &[u8] = include_bytes!("../../../web/meteor-logo-light.png");
+include!(concat!(env!("OUT_DIR"), "/embedded_web.rs"));
+
+fn content_type_for(path: &str) -> &'static str {
+    if path.ends_with(".html") {
+        "text/html; charset=utf-8"
+    } else if path.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if path.ends_with(".js") || path.ends_with(".mjs") {
+        "application/javascript; charset=utf-8"
+    } else if path.ends_with(".json") {
+        "application/json; charset=utf-8"
+    } else if path.ends_with(".png") {
+        "image/png"
+    } else if path.ends_with(".svg") {
+        "image/svg+xml"
+    } else if path.ends_with(".webp") {
+        "image/webp"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn is_safe_rel_path(rel: &str) -> bool {
+    !rel.is_empty()
+        && Path::new(rel)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+}
+
+fn load_static_web_asset(web_dir: &Option<PathBuf>, req_path: &str) -> Option<(&'static str, Vec<u8>)> {
+    let rel = req_path.trim_start_matches('/');
+    let rel = if rel.is_empty() { "index.html" } else { rel };
+    if !is_safe_rel_path(rel) {
+        return None;
+    }
+
+    if let Some(dir) = web_dir {
+        let disk_path = dir.join(rel);
+        if let Ok(bytes) = std::fs::read(&disk_path) {
+            return Some((content_type_for(rel), bytes));
+        }
+    }
+
+    embedded_web_asset(rel).map(|(mime, bytes)| (mime, bytes.to_vec()))
+}
 
 pub fn start_http_ws_server(
     state: Arc<EngineState>,
@@ -34,25 +74,6 @@ pub fn start_http_ws_server(
     Ok(())
 }
 
-fn load_web_asset(web_dir: &Option<PathBuf>, filename: &str, fallback: &str) -> String {
-    if let Some(dir) = web_dir {
-        let path = dir.join(filename);
-        if let Ok(txt) = std::fs::read_to_string(path) {
-            return txt;
-        }
-    }
-    fallback.to_string()
-}
-
-fn load_web_bytes(web_dir: &Option<PathBuf>, filename: &str, fallback: &[u8]) -> Vec<u8> {
-    if let Some(dir) = web_dir {
-        let path = dir.join(filename);
-        if let Ok(bytes) = std::fs::read(path) {
-            return bytes;
-        }
-    }
-    fallback.to_vec()
-}
 
 fn handle_connection(
     mut stream: TcpStream,
@@ -114,30 +135,12 @@ fn handle_connection(
     }
 
     match (method, path) {
-        ("GET", "/") | ("GET", "/index.html") => {
-            let html = load_web_asset(&web_dir, "index.html", EMBED_HTML);
-            write_http_response(&mut stream, "200 OK", "text/html; charset=utf-8", html.as_bytes())
-        }
-        ("GET", "/style.css") => {
-            let css = load_web_asset(&web_dir, "style.css", EMBED_CSS);
-            write_http_response(&mut stream, "200 OK", "text/css; charset=utf-8", css.as_bytes())
-        }
-        ("GET", "/app.js") => {
-            let js = load_web_asset(&web_dir, "app.js", EMBED_JS);
-            write_http_response(
-                &mut stream,
-                "200 OK",
-                "application/javascript; charset=utf-8",
-                js.as_bytes(),
-            )
-        }
-        ("GET", "/meteor-logo-dark.png") => {
-            let png = load_web_bytes(&web_dir, "meteor-logo-dark.png", EMBED_LOGO_DARK);
-            write_http_response(&mut stream, "200 OK", "image/png", &png)
-        }
-        ("GET", "/meteor-logo-light.png") => {
-            let png = load_web_bytes(&web_dir, "meteor-logo-light.png", EMBED_LOGO_LIGHT);
-            write_http_response(&mut stream, "200 OK", "image/png", &png)
+        ("GET", p) if !p.starts_with("/api/") => {
+            if let Some((mime, bytes)) = load_static_web_asset(&web_dir, p) {
+                write_http_response(&mut stream, "200 OK", mime, &bytes)
+            } else {
+                write_http_response(&mut stream, "404 Not Found", "text/plain", b"Not Found")
+            }
         }
         ("GET", "/api/scene") => {
             let snap = state.viewport_snapshot_json();
