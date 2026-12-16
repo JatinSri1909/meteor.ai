@@ -12,6 +12,20 @@ pub enum CircleFill {
     Nothing,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrimitiveKind {
+    Cube,
+    Plane,
+    Grid,
+    Circle,
+    Cylinder,
+    Cone,
+    UvSphere,
+    Icosphere,
+    Torus,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PrimitiveSpec {
@@ -85,6 +99,22 @@ pub enum PrimitiveSpec {
         #[serde(default = "default_quarter")]
         minor_radius: f32,
     },
+}
+
+impl PrimitiveSpec {
+    pub fn kind(&self) -> PrimitiveKind {
+        match self {
+            Self::Cube { .. } => PrimitiveKind::Cube,
+            Self::Plane { .. } => PrimitiveKind::Plane,
+            Self::Grid { .. } => PrimitiveKind::Grid,
+            Self::Circle { .. } => PrimitiveKind::Circle,
+            Self::Cylinder { .. } => PrimitiveKind::Cylinder,
+            Self::Cone { .. } => PrimitiveKind::Cone,
+            Self::UvSphere { .. } => PrimitiveKind::UvSphere,
+            Self::Icosphere { .. } => PrimitiveKind::Icosphere,
+            Self::Torus { .. } => PrimitiveKind::Torus,
+        }
+    }
 }
 
 fn default_1() -> f32 {
@@ -166,6 +196,7 @@ pub fn create_primitive(spec: &PrimitiveSpec) -> BMesh {
         ),
     }
     bm.recompute_normals();
+    bm.source_primitive = Some(spec.kind());
     bm
 }
 

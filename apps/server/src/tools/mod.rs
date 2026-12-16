@@ -48,6 +48,10 @@ use std::sync::Mutex;
 pub struct ToolLogEntry {
     pub seq: usize,
     pub tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_primitive: Option<String>,
     pub ok: bool,
     pub message: String,
 }
@@ -188,6 +192,16 @@ impl EngineState {
 
     pub fn execute_tool(&self, name: &str, args: Value) -> Result<ToolOutput, String> {
         let frame_only = args["operation"] == "set_frame";
+        let operation = if name == "object_ops" {
+            args["operation"].as_str().map(str::to_owned)
+        } else {
+            None
+        };
+        let source_primitive = if name == "add_primitive" {
+            args["type"].as_str().map(str::to_owned)
+        } else {
+            None
+        };
         let result = {
             let mut scene = self.scene.lock().unwrap();
             let outcome = dispatch_tool(&mut scene, name, args);
@@ -206,6 +220,8 @@ impl EngineState {
                 log.push(ToolLogEntry {
                     seq,
                     tool: name.to_string(),
+                    operation,
+                    source_primitive,
                     ok: true,
                     message: out.text.clone(),
                 });
@@ -214,6 +230,8 @@ impl EngineState {
                 log.push(ToolLogEntry {
                     seq,
                     tool: name.to_string(),
+                    operation,
+                    source_primitive,
                     ok: false,
                     message: err.clone(),
                 });

@@ -167,6 +167,8 @@
   align-items: center;
   gap: 8px;
 }
+.topbar-left :is(.menu-trigger, .ghost-link) > svg,
+.menu-item-left > svg { flex: none; }
 .menu-item:hover:not(:disabled),
 .menu-item:focus-visible {
   background: var(--accent-soft);

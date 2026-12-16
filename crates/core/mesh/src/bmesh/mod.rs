@@ -159,6 +159,9 @@ pub struct MeshData {
     pub active_face: Option<FaceId>,
     pub active_edge: Option<EdgeId>,
     pub active_vert: Option<VertId>,
+    /// The primitive used to create this mesh, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_primitive: Option<crate::primitives::PrimitiveKind>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shape_keys: Vec<crate::shape_keys::ShapeKey>,
     #[serde(skip)]
@@ -190,6 +193,7 @@ impl BMesh {
             active_face: None,
             active_edge: None,
             active_vert: None,
+            source_primitive: None,
             shape_keys: Vec::new(),
             edge_map: HashMap::new(),
             free_verts: Vec::new(),

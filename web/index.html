@@ -34,7 +34,10 @@
       </div>
       <span class="top-divider" aria-hidden="true"></span>
       <div class="menu-wrap project-menu-wrap">
-        <button id="project-menu" class="menu-trigger" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="project-dropdown">Projects</button>
+        <button id="project-menu" class="menu-trigger" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="project-dropdown">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8V6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM3 9h18"/></svg>
+          Projects
+        </button>
         <div id="project-dropdown" class="menu-dropdown" role="menu" aria-labelledby="project-menu" hidden>
           <div id="dropdown-project-status" class="menu-header">No active project</div>
           <button class="menu-item" type="button" role="menuitem" data-menu-action="new"><span>New Project…</span></button>
@@ -53,10 +56,16 @@
           </div>
         </div>
       </div>
-      <button id="import-model" class="ghost-link" type="button">Import</button>
+      <button id="import-model" class="ghost-link" type="button">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-4-4 4 4 4-4M4 15v5h16v-5"/></svg>
+        Import
+      </button>
       <button id="cancel-import" class="tb-btn" type="button" hidden>Cancel upload</button>
       <input id="model-file" type="file" accept=".obj,.glb,.json" hidden />
-      <button id="view-mode" class="ghost-link" type="button" aria-pressed="false">View</button>
+      <button id="view-mode" class="ghost-link" type="button" aria-pressed="false">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6z"/><circle cx="12" cy="12" r="2.75"/></svg>
+        <span>View</span>
+      </button>
       <button id="view-fullscreen" class="tb-btn view-control" type="button">Fullscreen</button>
       <select id="view-camera" class="cmd-select view-control" aria-label="Scene cameras"></select>
     </div>
@@ -103,12 +112,12 @@
         </button>
         <button id="btn-quad-snap" class="layout-icon-btn" type="button" title="Open Quad View" aria-label="Open Quad View">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect x="3" y="3" width="18" height="18" rx="3"/><line x1="9.5" y1="3" x2="9.5" y2="21"/>
+            <rect x="3" y="3" width="18" height="18" rx="3"/><path d="M12 3v18M3 12h18"/>
           </svg>
         </button>
         <button id="btn-theme-toggle" class="layout-icon-btn" type="button" title="Switch to Light Mode" aria-label="Switch to Light Mode">
           <svg class="icon-sun" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="12" cy="12" r="9"/><path d="M12 3v18a9 9 0 0 0 0-18z" fill="currentColor" stroke="none"/>
+            <circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/>
           </svg>
           <svg class="icon-moon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
@@ -158,7 +167,7 @@
       <div class="utility-icons">
         <button id="btn-grid-toggle" class="util-icon-btn" type="button" aria-pressed="true" title="Toggle viewport grid" aria-label="Toggle viewport grid">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <line x1="4" y1="9" x2="20" y2="9"/><line x1="4" y1="15" x2="20" y2="15"/><line x1="10" y1="3" x2="8" y2="21"/><line x1="16" y1="3" x2="14" y2="21"/>
+            <rect x="3" y="3" width="18" height="18" rx="1"/><path d="M9 3v18m6-18v18M3 9h18M3 15h18"/>
           </svg>
         </button>
         <button id="btn-panels-toggle" class="util-icon-btn" type="button" aria-pressed="true" title="Toggle panels" aria-label="Toggle floating panels">
@@ -169,7 +178,7 @@
         <div class="menu-wrap">
           <button id="btn-profile-menu" class="util-icon-btn" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="profile-popover" title="Workspace info" aria-label="Workspace info">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <circle cx="12" cy="12" r="9"/><circle cx="12" cy="10" r="3"/><path d="M7 18.8a6 6 0 0 1 10 0"/>
+              <circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/>
             </svg>
           </button>
           <div id="profile-popover" class="menu-dropdown menu-right profile-popover" hidden>
@@ -269,29 +278,62 @@
 
       <div class="viewport-dock">
         <div class="segmented" role="group" aria-label="Transform Gizmo">
-          <button class="seg-btn gizmo-btn active" data-gizmo="translate" title="Move Gizmo (G)">Move</button>
-          <button class="seg-btn gizmo-btn" data-gizmo="rotate" title="Rotate Gizmo (R)">Rotate</button>
-          <button class="seg-btn gizmo-btn" data-gizmo="scale" title="Scale Gizmo (S)">Scale</button>
+          <button class="seg-btn gizmo-btn active" data-gizmo="translate" title="Move Gizmo (G)">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2v20M2 12h20M9 5l3-3 3 3m-6 14 3 3 3-3M5 9l-3 3 3 3m14-6 3 3-3 3"/></svg>
+            Move
+          </button>
+          <button class="seg-btn gizmo-btn" data-gizmo="rotate" title="Rotate Gizmo (R)">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-1.5 6M20 5v6h-6"/></svg>
+            Rotate
+          </button>
+          <button class="seg-btn gizmo-btn" data-gizmo="scale" title="Scale Gizmo (S)">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="13" width="8" height="8" rx="1"/><path d="m13 11 8-8m-6 0h6v6"/></svg>
+            Scale
+          </button>
           <button class="seg-btn gizmo-btn" data-gizmo="off" title="Hide Gizmo">Off</button>
         </div>
         <div id="edit-select-divider" class="dock-divider hidden"></div>
         <div id="edit-select-group" class="segmented hidden" role="group" aria-label="Edit Select Mode">
-          <button class="seg-btn selmode-btn active" data-selmode="vertex">Vertex</button>
-          <button class="seg-btn selmode-btn" data-selmode="edge">Edge</button>
-          <button class="seg-btn selmode-btn" data-selmode="face">Face</button>
+          <button class="seg-btn selmode-btn active" data-selmode="vertex">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 19 8-14 8 14z"/><circle cx="12" cy="5" r="2.5" fill="currentColor"/></svg>
+            Vertex
+          </button>
+          <button class="seg-btn selmode-btn" data-selmode="edge">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 19 8-14 8 14z"/><path d="m4 19 8-14" stroke-width="3.5"/></svg>
+            Edge
+          </button>
+          <button class="seg-btn selmode-btn" data-selmode="face">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 19 8-14 8 14z" fill="currentColor"/></svg>
+            Face
+          </button>
         </div>
-        <button id="btn-box-select" class="seg-btn hidden" title="Toggle Box Marquee Select (or Shift+Drag)">Box select</button>
+        <button id="btn-box-select" class="seg-btn hidden" title="Toggle Box Marquee Select (or Shift+Drag)">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="1" stroke-dasharray="3 3"/></svg>
+          Box select
+        </button>
         <div class="dock-divider"></div>
         <div class="segmented" role="group" aria-label="Viewport Shading">
-          <button class="seg-btn shading-btn active" data-shading="solid">Solid</button>
-          <button class="seg-btn shading-btn" data-shading="solid_wireframe">Solid + wire</button>
-          <button class="seg-btn shading-btn" data-shading="wireframe">Wire</button>
+          <button class="seg-btn shading-btn active" data-shading="solid">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8" fill="currentColor" stroke="none"/></svg>
+            Solid
+          </button>
+          <button class="seg-btn shading-btn" data-shading="solid_wireframe">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9z"/><path d="m4 7.5 8 4.5v9l-8-4.5z" fill="currentColor"/></svg>
+            Solid + wire
+          </button>
+          <button class="seg-btn shading-btn" data-shading="wireframe">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9"/></svg>
+            Wire
+          </button>
         </div>
       </div>
 
       <div id="timeline-bar" class="timeline-bar" aria-label="Animation timeline and status">
         <div class="tl-left">
-          <button id="anim-play-btn" class="tl-play-btn" title="Play or pause animation" aria-label="Play Animation">▶</button>
+          <button id="anim-play-btn" class="tl-play-btn" title="Play animation" aria-label="Play animation">
+            <svg class="icon-play" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 5 12 7-12 7z" fill="currentColor" stroke="none"/></svg>
+            <svg class="icon-pause" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 5h3v14H7zm7 0h3v14h-3z" fill="currentColor" stroke="none"/></svg>
+          </button>
           <span id="anim-frame-readout" class="tl-readout">Frame 0 / 120</span>
           <span class="tl-divider" aria-hidden="true"></span>
           <span id="anim-fps-badge" class="tl-fps">24 fps</span>
@@ -441,8 +483,8 @@
               <textarea id="console-args" class="cmd-json-area" rows="3" placeholder='{"type":"torus","major_radius":1.0,"minor_radius":0.3}'></textarea>
 
               <button id="console-run" class="cmd-exec-btn" type="button">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m8 5 12 7-12 7z" fill="currentColor" stroke="none"/>
                 </svg>
                 <span>Run tool</span>
               </button>

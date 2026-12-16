@@ -9,7 +9,7 @@ use math::{Aabb, Mat4, Vec3};
 use mesh::bmesh::{BMesh, MeshStats, RenderMesh, VertId};
 use mesh::curves::{build_curve_mesh, CurveObject, CurveSweepSpec};
 use mesh::modifiers::{evaluate_modifiers, Modifier};
-use mesh::primitives::{create_primitive, PrimitiveSpec};
+use mesh::primitives::{create_primitive, PrimitiveKind, PrimitiveSpec};
 use mesh::text::TextObject;
 use scene::eval_cache::EvalCache;
 pub use scene::ObjectTransformUpdate;
@@ -180,6 +180,8 @@ pub struct SceneSummary {
 /// Viewport sync payload sent to WebSocket Three.js clients.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ViewportObjectPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_primitive: Option<PrimitiveKind>,
     #[serde(default)]
     pub instance_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

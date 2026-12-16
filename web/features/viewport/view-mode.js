@@ -5,6 +5,7 @@ import { setViewportOverlays, transformControls } from './engine.js';
 
 export function initViewMode(syncScene) {
   const button = document.getElementById('view-mode');
+  const label = button.querySelector('span');
   const cameras = document.getElementById('view-camera');
   let cameraKey;
   on('scene:updated', payload => {
@@ -26,7 +27,7 @@ export function initViewMode(syncScene) {
     if (appState.gizmoDragging) return;
     appState.viewMode = !appState.viewMode;
     document.body.classList.toggle('model-view', appState.viewMode);
-    button.textContent = appState.viewMode ? 'Exit view' : 'View';
+    label.textContent = appState.viewMode ? 'Exit view' : 'View';
     button.setAttribute('aria-pressed', String(appState.viewMode));
     setViewportOverlays(!appState.viewMode);
     transformControls.enabled = !appState.viewMode;

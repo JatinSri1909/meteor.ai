@@ -831,6 +831,7 @@ fn binary_updates_reuse_geometry_and_reject_obsolete_revisions() {
     };
     let first = get();
     assert!(first["render_mesh"].is_null());
+    assert_eq!(first["source_primitive"], "cube");
     let rev = first["mesh_rev"].as_str().unwrap();
     let path = format!("A%20%2F%20B/{rev}.bin");
     let bytes = state.mesh_bytes(&path).unwrap();
@@ -841,6 +842,8 @@ fn binary_updates_reuse_geometry_and_reject_obsolete_revisions() {
     let legacy: Value = serde_json::from_str(&state.viewport_snapshot_json()).unwrap();
     let obj = &legacy["scene"]["objects"][0];
     assert!(obj.get("mesh_rev").is_none());
+    assert_eq!(obj["source_primitive"], "cube");
+    assert_eq!(legacy["tool_log"][0]["source_primitive"], "cube");
     assert_eq!(obj["render_mesh"]["indices"].as_array().unwrap().len(), 36);
     state
         .execute_tool(

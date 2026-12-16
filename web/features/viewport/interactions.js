@@ -6,6 +6,7 @@
 import * as THREE from 'three';
 import { callTool } from '../../shared/api.js';
 import { on } from '../../shared/events.js';
+import { primitiveIcon } from '../../shared/icons.js';
 import { appState } from '../../shared/state.js';
 import { closeOtherMenus } from '../../shared/shell.js';
 import {
@@ -415,6 +416,11 @@ export function initInteractions({ onShadingChange }) {
   const addBtn = document.getElementById('add-primitive-btn');
   const addDropdown = document.getElementById('add-primitive-dropdown');
   if (addBtn && addDropdown) {
+    for (const item of addDropdown.querySelectorAll('[data-primitive]')) {
+      const label = item.firstElementChild;
+      label.classList.add('menu-item-left');
+      label.insertAdjacentHTML('afterbegin', primitiveIcon(item.dataset.primitive));
+    }
     const closeAdd = () => {
       addDropdown.hidden = true;
       addBtn.setAttribute('aria-expanded', 'false');

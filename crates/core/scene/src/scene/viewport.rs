@@ -156,6 +156,10 @@ impl Scene {
                 _ => None,
             };
             objs.push(ViewportObjectPayload {
+                source_primitive: match &obj.data {
+                    ObjectData::Mesh { mesh } => mesh.source_primitive,
+                    _ => None,
+                },
                 parent: obj.parent.clone(),
                 instance_source,
                 name: obj.name.clone(),

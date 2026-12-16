@@ -12,6 +12,7 @@ Meteor is a Rust modeling engine with a BMesh kernel, an MCP and HTTP server, an
 
 - Local projects use Meteor scene JSON in `projects/` or the directory set by `METEOR_PROJECT_DIR`. The project browser supports search, sorting, duplication, and recovery. Saves capture a WebP thumbnail from the editor camera.
 - OBJ and GLB uploads create native editable meshes. GLB import preserves inverse binds, vertex influences, morph positions, and named animation clips. The editor and View mode support clip selection, playback speed, looping, and scrubbing. Rotation and cubic spline channels are sampled into native tracks.
+- Native primitive meshes retain their creation shape in scene JSON for outliner icons. Meshes without that metadata use the generic mesh icon.
 - Large scenes load visible mesh revisions progressively, decode mesh batches in workers, batch compatible opaque meshes, and use simplified shading during navigation.
 
 ## Performance reference

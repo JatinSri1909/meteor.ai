@@ -72,8 +72,8 @@ export function initTimeline() {
       animState.timer = null;
     }
     if (animPlayBtn) {
-      animPlayBtn.textContent = '▶';
       animPlayBtn.setAttribute('aria-label', 'Play animation');
+      animPlayBtn.title = 'Play animation';
       animPlayBtn.classList.remove('playing');
     }
   }
@@ -90,8 +90,8 @@ export function initTimeline() {
       return;
     }
     animState.playing = true;
-    animPlayBtn.textContent = '❚❚';
     animPlayBtn.setAttribute('aria-label', 'Pause animation');
+    animPlayBtn.title = 'Pause animation';
     animPlayBtn.classList.add('playing');
     const started = performance.now();
     const current = animState.current_frame;
