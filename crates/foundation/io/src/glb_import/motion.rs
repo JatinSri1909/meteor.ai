@@ -6,6 +6,24 @@ use math::Mat4;
 use mesh::{bmesh::VertId, modifiers::Modifier, shape_keys::ShapeKey};
 use std::collections::{BTreeSet, HashSet};
 
+fn quat_to_mat4([x, y, z, w]: [f32; 4]) -> Mat4 {
+    let xx = x * x;
+    let yy = y * y;
+    let zz = z * z;
+    let xy = x * y;
+    let xz = x * z;
+    let yz = y * z;
+    let wx = w * x;
+    let wy = w * y;
+    let wz = w * z;
+    Mat4::from_cols(
+        [1.0 - 2.0 * (yy + zz), 2.0 * (xy + wz), 2.0 * (xz - wy), 0.0],
+        [2.0 * (xy - wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz + wx), 0.0],
+        [2.0 * (xz + wy), 2.0 * (yz - wx), 1.0 - 2.0 * (xx + yy), 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    )
+}
+
 pub(super) fn rotation([x, y, z, w]: [f32; 4]) -> [f32; 3] {
     let [x, y, z, w] = [x, -z, y, w];
     let sine = (2.0 * (w * y - z * x)).clamp(-1.0, 1.0);
@@ -131,13 +149,28 @@ impl Importer<'_> {
                 return Err("GLB inverse bind count differs from joint count".into());
             }
             let basis = Mat4::rotation_x(std::f32::consts::FRAC_PI_2);
-            let name = self
-                .scene
-                .unique_name(skin.name().unwrap_or("GLB Armature"));
+            let skel_idx = skin.skeleton().map(|s| s.index());
+            let joint_set: HashSet<usize> = joints.iter().map(|j| j.index()).collect();
+            let skel_empty_name = skel_idx
+                .filter(|idx| !joint_set.contains(idx))
+                .and_then(|idx| self.node_names.get(&idx))
+                .filter(|n| {
+                    self.scene
+                        .find_object(n)
+                        .is_some_and(|o| matches!(o.data, ObjectData::Empty))
+                })
+                .cloned();
+            let name = skel_empty_name.clone().unwrap_or_else(|| {
+                self.scene
+                    .unique_name(skin.name().unwrap_or("GLB Armature"))
+            });
             let mut members = BTreeSet::new();
             for joint in &joints {
                 let mut next = Some(joint.index());
                 while let Some(index) = next {
+                    if skel_idx == Some(index) && !joint_set.contains(&index) {
+                        break;
+                    }
                     if !members.insert(index) {
                         break;
                     }
@@ -146,8 +179,8 @@ impl Importer<'_> {
             }
             let mut armature = Armature::new(
                 members
-                    .into_iter()
-                    .map(|index| {
+                    .iter()
+                    .map(|&index| {
                         let node = nodes[index].clone();
                         let bone_name = joint_name(node.clone());
                         let mut bone = Bone::new(
@@ -156,6 +189,7 @@ impl Importer<'_> {
                             [0.0, 0.1, 0.0],
                             parents
                                 .get(&index)
+                                .filter(|parent| members.contains(parent))
                                 .map(|&parent| joint_name(nodes[parent].clone())),
                         );
                         let (translation, quaternion, [x, y, z]) = node.transform().decomposed();
@@ -178,6 +212,13 @@ impl Importer<'_> {
                 armature
                     .imported_inverse_binds
                     .insert(joint_name(joint), (basis * matrix * basis.transpose()).cols);
+            }
+            if let Some(skel_name) = skel_empty_name {
+                if let Some(existing) = self.scene.find_object_mut(&skel_name) {
+                    existing.data = ObjectData::Armature { armature };
+                    self.skin_names.insert(skin.index(), skel_name);
+                    continue;
+                }
             }
             self.scene.data.objects.push(SceneObject {
                 name: name.clone(),
@@ -257,6 +298,21 @@ impl Importer<'_> {
                         channel.target().property() as u8,
                     )
                 })
+            })
+            .collect();
+        let obj_meta: HashMap<String, (bool, Option<String>)> = self
+            .scene
+            .data
+            .objects
+            .iter()
+            .map(|o| {
+                (
+                    o.name.clone(),
+                    (
+                        matches!(o.data, ObjectData::Camera { .. } | ObjectData::Light { .. }),
+                        o.parent.clone(),
+                    ),
+                )
             })
             .collect();
         let timeline = &mut self.scene.data.animation;
@@ -417,16 +473,52 @@ impl Importer<'_> {
                 if duration > 0.0 {
                     samples.push(duration);
                 }
+                let yup_to_zup = Mat4::rotation_x(std::f32::consts::FRAC_PI_2);
+                let yup_to_zup_inv = yup_to_zup.transpose();
+                let imported_meta = self.node_names.get(&index).and_then(|n| obj_meta.get(n));
+                let is_cam_or_light = imported_meta.is_some_and(|(cl, _)| *cl);
+                let parent_is_cam_or_light = imported_meta
+                    .and_then(|(_, p)| p.as_ref())
+                    .and_then(|p| obj_meta.get(p))
+                    .is_some_and(|(cl, _)| *cl);
+                let left_zup = if parent_is_cam_or_light {
+                    Mat4::IDENTITY
+                } else {
+                    yup_to_zup
+                };
+                let right_zup = if is_cam_or_light {
+                    Mat4::IDENTITY
+                } else {
+                    yup_to_zup_inv
+                };
+
                 for time in samples {
                     let source = stream
                         .map(|sample| sample.value(time, is_rotation))
                         .unwrap_or_else(|| defaults.clone());
                     let mut value = match property {
-                        Property::Translation => z_up([source[0], source[1], source[2]]).to_vec(),
+                        Property::Translation => left_zup
+                            .transform_point(Vec3::new(source[0], source[1], source[2]))
+                            .to_array()
+                            .to_vec(),
                         Property::Rotation => {
-                            rotation([source[0], source[1], source[2], source[3]]).to_vec()
+                            let r_zup = left_zup
+                                * quat_to_mat4([source[0], source[1], source[2], source[3]])
+                                * right_zup;
+                            r_zup
+                                .try_decompose_trs(1e-2)
+                                .map(|(_, rot, _)| rot.to_array().to_vec())
+                                .unwrap_or_else(|_| {
+                                    rotation([source[0], source[1], source[2], source[3]]).to_vec()
+                                })
                         }
-                        Property::Scale => vec![source[0], source[2], source[1]],
+                        Property::Scale => {
+                            if is_cam_or_light {
+                                vec![source[0], source[1], source[2]]
+                            } else {
+                                vec![source[0], source[2], source[1]]
+                            }
+                        }
                         Property::MorphTargetWeights => source,
                     };
                     if is_rotation {

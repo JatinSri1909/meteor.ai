@@ -73,6 +73,8 @@ impl Scene {
         let mut objs = Vec::with_capacity(self.data.objects.len());
         for obj in &self.data.objects {
             let is_active = self.data.active_object.as_deref() == Some(obj.name.as_str());
+            let is_selected =
+                is_active || self.data.selected_objects.iter().any(|s| s == &obj.name);
             let is_edit_target = self.data.mode == InteractionMode::Edit && is_active;
             let world_matrix = self.object_world_matrix(&obj.name).cols;
             let instance_source = match &obj.data {
@@ -160,6 +162,7 @@ impl Scene {
                 kind,
                 visible: obj.visible,
                 is_active,
+                is_selected,
                 is_edit_target,
                 world_matrix,
                 render_mesh,
@@ -223,6 +226,7 @@ impl Scene {
         ViewportScenePayload {
             mode: self.data.mode,
             active_object: self.data.active_object.clone(),
+            selected_objects: self.data.selected_objects.clone(),
             active_camera: self.data.active_camera.clone(),
             cursor_location: self.data.cursor_location,
             objects: objs,

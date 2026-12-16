@@ -2,7 +2,7 @@ use super::*;
 pub(super) fn scene_world_aabb(scene: &Scene) -> Aabb {
     let mut b = Aabb::empty();
     for obj in &scene.data.objects {
-        if !obj.visible {
+        if !scene.is_object_visible(&obj.name) {
             continue;
         }
         if let Some(bm) = scene.evaluated_mesh(&obj.name) {
@@ -146,10 +146,10 @@ pub fn pick_viewport_surface(
     if opts.view == CameraView::Quad {
         return Err("Surface picking requires a single view".into());
     }
-    let obj = scene
+    let _obj = scene
         .find_object(object)
         .ok_or_else(|| format!("Object '{object}' not found"))?;
-    if !obj.visible {
+    if !scene.is_object_visible(object) {
         return Err(format!("Object '{object}' is hidden"));
     }
     let mesh = scene

@@ -333,7 +333,12 @@ fn render_single_view(scene: &Scene, opts: &RenderOptions) -> Framebuffer {
     let hdr_env = studio.hdr_environment.as_ref();
     let mut transparent_tris: Vec<TransparentTri<'_>> = Vec::new();
 
-    for obj in scene.data.objects.iter().filter(|o| o.visible) {
+    for obj in scene
+        .data
+        .objects
+        .iter()
+        .filter(|o| scene.is_object_visible(&o.name))
+    {
         let Some(rm) = scene.render_mesh(&obj.name) else {
             continue;
         };
@@ -485,7 +490,7 @@ fn render_single_view(scene: &Scene, opts: &RenderOptions) -> Framebuffer {
 
     // Draw visible Armature skeletons as 3D wireframe overlays
     for obj in &scene.data.objects {
-        if !obj.visible {
+        if !scene.is_object_visible(&obj.name) {
             continue;
         }
         if let ObjectData::Armature { armature } = &obj.data {

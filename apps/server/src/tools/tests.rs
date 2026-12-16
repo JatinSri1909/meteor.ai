@@ -864,3 +864,190 @@ fn binary_updates_reuse_geometry_and_reject_obsolete_revisions() {
     assert!(state.mesh_bytes(&path).is_none());
     assert!(state.mesh_bytes("%GG/1.bin").is_none());
 }
+
+#[test]
+fn figma_groups_atomic_undo_and_animation_policy() {
+    let mut scene = Scene::new();
+    dispatch_tool(
+        &mut scene,
+        "add_primitive",
+        json!({"name":"Left","type":"cube","location":[-2,0,0]}),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "add_primitive",
+        json!({"name":"Right","type":"cube","location":[2,0,0]}),
+    )
+    .unwrap();
+
+    // Multi-select + Group in one undo step
+    dispatch_tool(
+        &mut scene,
+        "object_ops",
+        json!({"operation":"select","objects":["Left","Right"],"action":"set"}),
+    )
+    .unwrap();
+    assert_eq!(scene.data.selected_objects, vec!["Left", "Right"]);
+
+    let undo_before_group = scene.summary().undo_depth;
+    let grp = dispatch_tool(
+        &mut scene,
+        "object_ops",
+        json!({"operation":"group","new_name":"Pair"}),
+    )
+    .unwrap();
+    assert_eq!(grp.data["name"], "Pair");
+    assert_eq!(scene.summary().undo_depth, undo_before_group + 1);
+    assert_eq!(
+        scene.find_object("Left").unwrap().parent.as_deref(),
+        Some("Pair")
+    );
+    assert_eq!(
+        scene.find_object("Right").unwrap().parent.as_deref(),
+        Some("Pair")
+    );
+
+    // World positions preserved after grouping at centroid [0,0,0]
+    let left_wm = scene.object_world_matrix("Left");
+    assert!((left_wm.cols[3][0] - (-2.0)).abs() < 1e-4);
+
+    // Move group -> children move together
+    dispatch_tool(
+        &mut scene,
+        "object_transform",
+        json!({"object":"Pair","location":[0,5,0]}),
+    )
+    .unwrap();
+    assert!((scene.object_world_matrix("Right").cols[3][1] - 5.0).abs() < 1e-4);
+
+    // Rename propagates to children + selection
+    dispatch_tool(
+        &mut scene,
+        "object_ops",
+        json!({"operation":"rename","object":"Pair","new_name":"RenamedPair"}),
+    )
+    .unwrap();
+    assert_eq!(
+        scene.find_object("Left").unwrap().parent.as_deref(),
+        Some("RenamedPair")
+    );
+    assert_eq!(scene.data.active_object.as_deref(), Some("RenamedPair"));
+
+    // Undo once + check redo stack is populated before testing failed atomic batches
+    scene.undo().unwrap();
+    let snap_before_fail = serde_json::to_value(&scene.data).unwrap();
+    let undo_before_fail = scene.summary().undo_depth;
+    let redo_before_fail = scene.summary().redo_depth;
+    assert!(redo_before_fail > 0);
+
+    // Failed reorder batch (nonexistent sibling) leaves scene, undo, and redo intact
+    assert!(dispatch_tool(
+        &mut scene,
+        "object_ops",
+        json!({"operation":"reorder","objects":["Left","MissingObj"],"parent":null})
+    )
+    .is_err());
+    assert_eq!(serde_json::to_value(&scene.data).unwrap(), snap_before_fail);
+    assert_eq!(scene.summary().undo_depth, undo_before_fail);
+    assert_eq!(scene.summary().redo_depth, redo_before_fail);
+
+    // Shear rejection on keep_transform reparenting under rotated+non-uniformly scaled parent
+    dispatch_tool(
+        &mut scene,
+        "add_primitive",
+        json!({"name":"ScaledParent","type":"cube","scale":[2,1,1]}),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "add_primitive",
+        json!({"name":"RotChild","type":"cube","rotation_deg":[0,0,45]}),
+    )
+    .unwrap();
+    scene.undo().unwrap(); // keep redo non-empty
+    scene.redo().unwrap();
+    let before_shear = serde_json::to_value(&scene.data).unwrap();
+    let undo_shear = scene.summary().undo_depth;
+    assert!(dispatch_tool(
+        &mut scene,
+        "object_transform",
+        json!({"object":"RotChild","parent":"ScaledParent","keep_transform":true})
+    )
+    .is_err());
+    assert_eq!(serde_json::to_value(&scene.data).unwrap(), before_shear);
+    assert_eq!(scene.summary().undo_depth, undo_shear);
+
+    // Animation policy: pure-translation grouping shifts ObjectLocation keyframes; rotated parent rejects
+    dispatch_tool(
+        &mut scene,
+        "animation_ops",
+        json!({
+            "operation":"insert_keyframe",
+            "target":{"kind":"object_location","object":"Left"},
+            "frame":1,
+            "value":[-2,0,0]
+        }),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "object_ops",
+        json!({"operation":"reorder","objects":["Left"],"parent":"Pair","keep_transform":true}),
+    )
+    .unwrap();
+    // Rotated parent reparent on animated object must fail
+    assert!(dispatch_tool(
+        &mut scene,
+        "object_transform",
+        json!({"object":"Left","parent":"RotChild","keep_transform":true})
+    )
+    .is_err());
+
+    // Unkeyed child under an animated parent cannot be detached with keep_transform=true
+    dispatch_tool(
+        &mut scene,
+        "add_primitive",
+        json!({"name":"AnimParent","type":"cube","location":[0,0,0]}),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "add_primitive",
+        json!({"name":"UnkeyedChild","type":"cube","location":[1,0,0]}),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "object_transform",
+        json!({"object":"UnkeyedChild","parent":"AnimParent","keep_transform":false}),
+    )
+    .unwrap();
+    dispatch_tool(
+        &mut scene,
+        "animation_ops",
+        json!({
+            "operation":"insert_keyframe",
+            "target":{"kind":"object_location","object":"AnimParent"},
+            "frame":1,
+            "value":[0,0,0]
+        }),
+    )
+    .unwrap();
+    assert!(dispatch_tool(
+        &mut scene,
+        "object_transform",
+        json!({"object":"UnkeyedChild","parent":null,"keep_transform":true})
+    )
+    .is_err());
+
+    // Ungroup restores children to parent & removes empty group
+    dispatch_tool(
+        &mut scene,
+        "object_ops",
+        json!({"operation":"ungroup","object":"Pair"}),
+    )
+    .unwrap();
+    assert!(scene.find_object("Pair").is_none());
+    assert!(scene.find_object("Left").unwrap().parent.is_none());
+}

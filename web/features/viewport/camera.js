@@ -112,7 +112,9 @@ export function snapViewportToCameraObject(camName) {
   const obj = (latestState.objects || []).find((o) => o.name === camName && o.camera);
   if (!obj) return;
 
-  const loc = obj.location || [4, -4, 3];
+  const loc = obj.world_matrix
+    ? [obj.world_matrix[3][0], obj.world_matrix[3][1], obj.world_matrix[3][2]]
+    : (obj.location || [4, -4, 3]);
   const aspect = host.clientWidth / Math.max(host.clientHeight, 1);
   const near = Math.max(0.01, obj.camera.near || 0.05);
   const far = Math.max(near + 1, obj.camera.far || 200);

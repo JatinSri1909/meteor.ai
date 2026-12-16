@@ -66,10 +66,12 @@ function buildArmatureGroup(obj) {
     const hs = new THREE.Mesh(headGeo, headMat);
     hs.position.set(b.head[0], b.head[1], b.head[2]);
     hs.renderOrder = 11;
+    hs.userData.objectName = obj.name;
     armGroup.add(hs);
     const ts = new THREE.Mesh(tailGeo, tailMat);
     ts.position.set(b.tail[0], b.tail[1], b.tail[2]);
     ts.renderOrder = 11;
+    ts.userData.objectName = obj.name;
     armGroup.add(ts);
   }
 
@@ -88,6 +90,87 @@ function buildArmatureGroup(obj) {
 const nodes = new Map();
 const materialRevisions = new Map();
 let nextMaterialRevision = 0;
+
+export function isEffectivelyVisible(obj, sources) {
+  let curr = obj;
+  const visited = new Set();
+  while (curr && !visited.has(curr.name)) {
+    if (!curr.visible) return false;
+    visited.add(curr.name);
+    curr = curr.parent ? sources.get(curr.parent) : null;
+  }
+  return true;
+}
+
+function collectDescendants(rootName, childrenMap) {
+  const out = [];
+  const stack = [rootName];
+  const seen = new Set();
+  while (stack.length > 0) {
+    const curr = stack.pop();
+    if (seen.has(curr)) continue;
+    seen.add(curr);
+    out.push(curr);
+    for (const ch of childrenMap.get(curr) || []) {
+      stack.push(ch.name);
+    }
+  }
+  return out;
+}
+
+function syncSelectionOverlays(payload, sources, live) {
+  if (appState.viewMode || payload.mode === 'edit') return;
+  const selected = new Set(payload.selected_objects || []);
+  if (payload.active_object) selected.add(payload.active_object);
+  if (selected.size === 0) return;
+
+  const childrenMap = new Map();
+  for (const obj of payload.objects) {
+    if (obj.parent) {
+      if (!childrenMap.has(obj.parent)) childrenMap.set(obj.parent, []);
+      childrenMap.get(obj.parent).push(obj);
+    }
+  }
+
+  for (const name of selected) {
+    const obj = sources.get(name);
+    if (!obj || !isEffectivelyVisible(obj, sources)) continue;
+    const isActive = name === payload.active_object;
+    const box = new THREE.Box3();
+    for (const memberName of collectDescendants(name, childrenMap)) {
+      const member = sources.get(memberName);
+      if (!member || !isEffectivelyVisible(member, sources)) continue;
+      const rm = member.render_mesh;
+      if (rm?.vert_positions?.length) {
+        const wm = matrixFromColumns(member.world_matrix);
+        const p = new THREE.Vector3();
+        for (let i = 0; i < rm.vert_positions.length; i += 3) {
+          p.fromArray(rm.vert_positions, i).applyMatrix4(wm);
+          box.expandByPoint(p);
+        }
+      } else if (memberName === name && !childrenMap.get(name)?.length) {
+        const wm = matrixFromColumns(member.world_matrix);
+        const center = new THREE.Vector3().setFromMatrixPosition(wm);
+        box.expandByPoint(center.clone().addScalar(-0.18));
+        box.expandByPoint(center.clone().addScalar(0.18));
+      }
+    }
+    if (box.isEmpty()) continue;
+    const color = isActive ? 0xf59e0b : 0x58a6ff;
+    const id = `selbox:${name}`;
+    const key = JSON.stringify([color, box.min.toArray(), box.max.toArray()]);
+    live.add(id);
+    let node = nodes.get(id);
+    if (node?.key !== key) {
+      if (node) disposeGroup(node.root);
+      const helper = new THREE.Box3Helper(box.clone(), color);
+      helper.renderOrder = 9;
+      node = { rm: null, key, root: helper };
+      nodes.set(id, node);
+      sceneGroup.add(node.root);
+    }
+  }
+}
 
 function resolveMaterialRevisions(materials) {
   const keys = new Map();
@@ -186,7 +269,7 @@ export function rebuildThreeScene(payload, { syncModeAndGizmoUI, partial = false
   if (shouldBatch) {
     for (const object of payload.objects) {
       const mesh = object.render_mesh;
-      if (!mesh?.indices.length || !object.visible || object.is_active || object.is_edit_target ||
+      if (!mesh?.indices.length || !isEffectivelyVisible(object, sources) || object.is_active || object.is_edit_target ||
           object.instance_source || !object.materials.length ||
           matrixFromColumns(object.world_matrix).determinant() <= 0) continue;
       const materials = object.materials.map(source => payload.materials[source.name] || source);
@@ -220,7 +303,7 @@ export function rebuildThreeScene(payload, { syncModeAndGizmoUI, partial = false
 
   for (const obj of payload.objects) {
     if (obj.instance_source) obj.render_mesh = sources.get(obj.instance_source)?.render_mesh;
-    if (!obj.visible) continue;
+    if (!isEffectivelyVisible(obj, sources)) continue;
     if (!appState.viewMode && obj.armature?.length) {
       retain('bones:' + obj.name, null, JSON.stringify([obj.armature, obj.world_matrix, obj.is_active]),
         () => buildArmatureGroup(obj));
@@ -340,6 +423,7 @@ export function rebuildThreeScene(payload, { syncModeAndGizmoUI, partial = false
       renderer.shadowMap.needsUpdate = true;
     }
   }
+  syncSelectionOverlays(payload, sources, live);
   for (const [id, node] of nodes) {
     if (live.has(id)) continue;
     disposeGroup(node.root);

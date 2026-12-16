@@ -12,6 +12,7 @@ use mesh::modifiers::{evaluate_modifiers, Modifier};
 use mesh::primitives::{create_primitive, PrimitiveSpec};
 use mesh::text::TextObject;
 use scene::eval_cache::EvalCache;
+pub use scene::ObjectTransformUpdate;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -187,6 +188,8 @@ pub struct ViewportObjectPayload {
     pub kind: String,
     pub visible: bool,
     pub is_active: bool,
+    #[serde(default)]
+    pub is_selected: bool,
     pub is_edit_target: bool,
     pub world_matrix: [[f32; 4]; 4],
     pub render_mesh: Option<Arc<RenderMesh>>,
@@ -237,6 +240,8 @@ pub struct ViewportCameraPayload {
 pub struct ViewportScenePayload {
     pub mode: InteractionMode,
     pub active_object: Option<String>,
+    #[serde(default)]
+    pub selected_objects: Vec<String>,
     #[serde(default)]
     pub active_camera: Option<String>,
     pub cursor_location: [f32; 3],

@@ -1281,3 +1281,270 @@ fn test_glb_animation_constraints_mixed_interp_and_negative_frames() {
         dot_mid_end
     );
 }
+
+#[test]
+fn glb_roundtrip_preserves_nested_groups_camera_light_rig_and_hidden_parent_skin() {
+    use meteor::animation::rigging::Bone;
+    use meteor::export::{export_glb_bytes, import_glb_into_scene};
+    use meteor::scene::LightKind;
+
+    let mut scene = Scene::new();
+    let outer = scene.add_empty(Some("OuterGroup"), [2.0, 0.0, 0.0]);
+    let inner = scene.add_empty(Some("InnerGroup"), [0.0, 3.0, 0.0]);
+    scene
+        .set_object_parent(&inner, Some(&outer), false)
+        .unwrap();
+
+    let box_name = scene.add_primitive(
+        Some("GroupedBox"),
+        &PrimitiveSpec::Cube { size: 1.0 },
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0],
+    );
+    scene
+        .set_object_parent(&box_name, Some(&inner), false)
+        .unwrap();
+
+    let cam_name = scene
+        .add_camera(
+            Some("GroupedCam"),
+            [0.0, -2.0, 1.0],
+            [0.0, 0.0, 0.0],
+            None,
+            50.0,
+            None,
+            0.1,
+            100.0,
+            true,
+        )
+        .unwrap();
+    scene
+        .set_object_parent(&cam_name, Some(&inner), false)
+        .unwrap();
+
+    let light_name = scene.add_light(
+        Some("GroupedLight"),
+        LightKind::Point,
+        [1.0, 0.0, 2.0],
+        [0.0, 0.0, 0.0],
+        [1.0, 0.9, 0.8],
+        5.0,
+    );
+    scene
+        .set_object_parent(&light_name, Some(&inner), false)
+        .unwrap();
+
+    // Hidden parent containing an Armature that skins a visible mesh outside the hidden parent
+    let hidden_rig_group = scene.add_empty(Some("HiddenRigGroup"), [0.0, 0.0, 0.0]);
+    scene.find_object_mut(&hidden_rig_group).unwrap().visible = false;
+    let arm_name = scene
+        .add_armature(
+            Some("HeroRig"),
+            vec![Bone::new("Root", [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], None)],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+        )
+        .unwrap();
+    scene
+        .set_object_parent(&arm_name, Some(&hidden_rig_group), false)
+        .unwrap();
+
+    let skinned_name = scene.add_primitive(
+        Some("SkinnedMesh"),
+        &PrimitiveSpec::Cube { size: 0.5 },
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0],
+    );
+    scene
+        .skin_mesh_auto_weights(&skinned_name, &arm_name, 4, 0.0, true)
+        .unwrap();
+
+    // Export and re-import
+    let glb = export_glb_bytes(&scene).unwrap();
+    let mut imported = Scene::new();
+    import_glb_into_scene(&mut imported, &glb).unwrap();
+
+    assert_eq!(
+        imported
+            .find_object("InnerGroup")
+            .unwrap()
+            .parent
+            .as_deref(),
+        Some("OuterGroup")
+    );
+    assert_eq!(
+        imported
+            .find_object("GroupedBox")
+            .unwrap()
+            .parent
+            .as_deref(),
+        Some("InnerGroup")
+    );
+    let cam = imported.find_object("GroupedCam").unwrap();
+    assert_eq!(cam.parent.as_deref(), Some("InnerGroup"));
+    assert!(matches!(cam.data, ObjectData::Camera { .. }));
+
+    let light = imported.find_object("GroupedLight").unwrap();
+    assert_eq!(light.parent.as_deref(), Some("InnerGroup"));
+    assert!(matches!(light.data, ObjectData::Light { .. }));
+
+    // World position of GroupedBox = [2, 3, 1]
+    let box_wm = imported.object_world_matrix("GroupedBox");
+    assert!((box_wm.cols[3][0] - 2.0).abs() < 1e-3);
+    assert!((box_wm.cols[3][1] - 3.0).abs() < 1e-3);
+    assert!((box_wm.cols[3][2] - 1.0).abs() < 1e-3);
+
+    // HiddenRigGroup was omitted, yet HeroRig + SkinnedMesh skin binding survived!
+    assert!(imported.find_object("HiddenRigGroup").is_none());
+    let imp_skinned = imported.find_object("SkinnedMesh").unwrap();
+    assert!(imp_skinned
+        .modifiers
+        .iter()
+        .any(|m| matches!(m, meteor::modifiers::Modifier::Armature { .. })));
+}
+
+#[test]
+fn glb_roundtrip_preserves_child_under_camera_and_combined_mesh_camera_node() {
+    use meteor::animation::{AnimationTarget, InterpolationMode};
+    use meteor::export::{export_glb_bytes, import_glb_into_scene};
+
+    let mut scene = Scene::new();
+    let cam = scene
+        .add_camera(
+            Some("IdentityCam"),
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            None,
+            50.0,
+            None,
+            0.1,
+            100.0,
+            true,
+        )
+        .unwrap();
+    let child_box = scene.add_primitive(
+        Some("CamChildBox"),
+        &PrimitiveSpec::Cube { size: 1.0 },
+        [0.0, 2.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0],
+    );
+    scene
+        .set_object_parent(&child_box, Some(&cam), false)
+        .unwrap();
+
+    // Animate CamChildBox starting at its static pose [0, 2, 0] -> [1, 2, 0]
+    scene
+        .insert_keyframe(
+            AnimationTarget::ObjectLocation {
+                object: "CamChildBox".into(),
+            },
+            0.0,
+            vec![0.0, 2.0, 0.0],
+            InterpolationMode::Linear,
+        )
+        .unwrap();
+    scene
+        .insert_keyframe(
+            AnimationTarget::ObjectLocation {
+                object: "CamChildBox".into(),
+            },
+            24.0,
+            vec![1.0, 2.0, 0.0],
+            InterpolationMode::Linear,
+        )
+        .unwrap();
+
+    let glb = export_glb_bytes(&scene).unwrap();
+    let mut imported = Scene::new();
+    import_glb_into_scene(&mut imported, &glb).unwrap();
+
+    let imp_child = imported.find_object("CamChildBox").unwrap();
+    assert_eq!(imp_child.parent.as_deref(), Some("IdentityCam"));
+    assert!((imp_child.location[0] - 0.0).abs() < 1e-3);
+    assert!((imp_child.location[1] - 2.0).abs() < 1e-3);
+    assert!((imp_child.location[2] - 0.0).abs() < 1e-3);
+
+    // Advancing timeline must start at [0, 2, 0] (no jump!) and reach [1, 2, 0] at end
+    let clip = imported.data.animation.clips[0].clone();
+    imported.set_frame(clip.start);
+    let at_start = imported.find_object("CamChildBox").unwrap().location;
+    assert!((at_start[0] - 0.0).abs() < 1e-3);
+    assert!((at_start[1] - 2.0).abs() < 1e-3);
+    assert!((at_start[2] - 0.0).abs() < 1e-3);
+
+    imported.set_frame(clip.end);
+    let at_end = imported.find_object("CamChildBox").unwrap().location;
+    assert!((at_end[0] - 1.0).abs() < 1e-3);
+    assert!((at_end[1] - 2.0).abs() < 1e-3);
+    assert!((at_end[2] - 0.0).abs() < 1e-3);
+
+    // Combined glTF node carrying both a mesh and a camera with constant scale [1, 2, 3]
+    let mut combo_scene = Scene::new();
+    combo_scene.add_primitive(
+        Some("ComboMesh"),
+        &PrimitiveSpec::Cube { size: 1.0 },
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [1.0, 2.0, 3.0],
+    );
+    combo_scene
+        .insert_keyframe(
+            AnimationTarget::ObjectScale {
+                object: "ComboMesh".into(),
+            },
+            0.0,
+            vec![1.0, 2.0, 3.0],
+            InterpolationMode::Constant,
+        )
+        .unwrap();
+    combo_scene
+        .insert_keyframe(
+            AnimationTarget::ObjectScale {
+                object: "ComboMesh".into(),
+            },
+            10.0,
+            vec![1.0, 2.0, 3.0],
+            InterpolationMode::Constant,
+        )
+        .unwrap();
+    let base_glb = export_glb_bytes(&combo_scene).unwrap();
+    let json_len = u32::from_le_bytes(base_glb[12..16].try_into().unwrap()) as usize;
+    let mut gltf_json: serde_json::Value =
+        serde_json::from_slice(&base_glb[20..20 + json_len]).unwrap();
+    gltf_json["cameras"] = serde_json::json!([{ "type": "perspective", "perspective": { "yfov": 0.8, "znear": 0.1 } }]);
+    gltf_json["nodes"][0]["camera"] = serde_json::json!(0);
+    let mut json_bytes = serde_json::to_vec(&gltf_json).unwrap();
+    while json_bytes.len() % 4 != 0 {
+        json_bytes.push(b' ');
+    }
+    let bin_chunk = &base_glb[20 + json_len..];
+    let total_len = 12 + 8 + json_bytes.len() + bin_chunk.len();
+    let mut combo_glb = Vec::with_capacity(total_len);
+    combo_glb.extend_from_slice(&base_glb[0..8]);
+    combo_glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+    combo_glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    combo_glb.extend_from_slice(b"JSON");
+    combo_glb.extend_from_slice(&json_bytes);
+    combo_glb.extend_from_slice(bin_chunk);
+
+    let mut combo_imported = Scene::new();
+    import_glb_into_scene(&mut combo_imported, &combo_glb).unwrap();
+    assert!(matches!(
+        combo_imported.find_object("ComboMesh").unwrap().data,
+        ObjectData::Mesh { .. }
+    ));
+    assert!(matches!(
+        combo_imported.find_object("ComboMesh_Camera").unwrap().data,
+        ObjectData::Camera { .. }
+    ));
+    let combo_clip = combo_imported.data.animation.clips[0].clone();
+    combo_imported.set_frame(combo_clip.start);
+    let sc = combo_imported.find_object("ComboMesh").unwrap().scale;
+    assert!((sc[0] - 1.0).abs() < 1e-3);
+    assert!((sc[1] - 2.0).abs() < 1e-3);
+    assert!((sc[2] - 3.0).abs() < 1e-3);
+}

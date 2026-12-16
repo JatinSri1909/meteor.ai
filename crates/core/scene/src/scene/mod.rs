@@ -2,6 +2,8 @@ use super::*;
 mod collections;
 pub(crate) mod eval_cache;
 mod evaluation;
+mod hierarchy;
+pub use hierarchy::ObjectTransformUpdate;
 mod history;
 mod objects;
 mod rigging_ops;

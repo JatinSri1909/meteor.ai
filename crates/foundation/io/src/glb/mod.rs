@@ -48,6 +48,7 @@ struct Writer {
     anim_samplers: Vec<serde_json::Value>,
     animations: Vec<serde_json::Value>,
     object_node_map: HashMap<String, usize>,
+    node_glb_world: HashMap<String, Mat4>,
     armature_infos: HashMap<String, ExportedArmatureInfo>,
     armature_order: Vec<String>,
     skin_cache: HashMap<(String, [u32; 16]), usize>,

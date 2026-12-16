@@ -218,7 +218,7 @@ impl Light {
             .data
             .objects
             .iter()
-            .filter(|o| o.visible)
+            .filter(|o| scene.is_object_visible(&o.name))
             .filter_map(|obj| {
                 let ObjectData::Light {
                     light_kind,
@@ -320,7 +320,12 @@ impl Light {
 
     fn rasterize_shadows(lights: &mut [Self], scene: &Scene) {
         let default_mat = Material::default();
-        for obj in scene.data.objects.iter().filter(|o| o.visible) {
+        for obj in scene
+            .data
+            .objects
+            .iter()
+            .filter(|o| scene.is_object_visible(&o.name))
+        {
             let Some(rm) = scene.render_mesh(&obj.name) else {
                 continue;
             };

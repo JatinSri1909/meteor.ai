@@ -5,6 +5,7 @@
 
 import * as THREE from 'three';
 import { callTool } from '../../shared/api.js';
+import { on } from '../../shared/events.js';
 import { appState } from '../../shared/state.js';
 import { closeOtherMenus } from '../../shared/shell.js';
 import {
@@ -19,14 +20,33 @@ import { getAxisGizmoCanvas } from './axis-gizmo.js';
 import { frameScene, setCameraView } from './camera.js';
 
 import { initGizmo, syncModeAndGizmoUI } from './gizmo.js';
-import { collectPickableMeshes, ndcFromEvent } from './picking.js';
+import { collectPickableMeshes, ndcFromEvent, resolveViewportPickTarget } from './picking.js';
+import { createSelectionTracker } from './selection-logic.js';
 import { geometryGesture } from './gesture-preview.js';
 import { queueDab, flushDab } from './sculpt-brush.js';
 export { syncModeAndGizmoUI };
 let pointerOp = null;
+const selectionTracker = createSelectionTracker();
+let selectionQueue = Promise.resolve();
+let lastClickTime = 0;
+let lastHitObj = null;
+
+function dispatchObjectSelection(action, object, nextActive, nextSelected) {
+  const seq = selectionTracker.begin(nextActive, nextSelected);
+  const args = action === 'clear'
+    ? { operation: 'select', action: 'clear' }
+    : { operation: 'select', object, action };
+  selectionQueue = selectionQueue.then(async () => {
+    const res = await callTool('object_ops', args);
+    if (selectionTracker.onHttpResult(seq, Boolean(res?.ok), res?.data, appState.latestState)) {
+      syncModeAndGizmoUI(appState.latestState);
+    }
+  });
+}
 
 export function initInteractions({ onShadingChange }) {
   initGizmo();
+  on('scene:updated', (payload) => selectionTracker.onSceneSync(payload));
   document.getElementById('mode-object')?.addEventListener('click', () => {
     appState.interactionMode = 'object';
     if (appState.latestState?.mode === 'edit') {
@@ -98,9 +118,79 @@ export function initInteractions({ onShadingChange }) {
   });
 
   window.addEventListener('keydown', (e) => {
+    const mod = e.ctrlKey || e.metaKey;
+    const k = e.key.toLowerCase();
+    if (mod && k === 'f') {
+      const filterInput = document.getElementById('scene-filter');
+      if (filterInput && !appState.viewMode) {
+        e.preventDefault();
+        filterInput.focus();
+        filterInput.select();
+      }
+      return;
+    }
+    if (e.key === 'Escape' && document.activeElement?.id === 'scene-filter') {
+      const filterInput = document.activeElement;
+      if (filterInput.value) {
+        filterInput.value = '';
+        filterInput.dispatchEvent(new Event('input'));
+      }
+      filterInput.blur();
+      return;
+    }
     if (e.defaultPrevented || ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
     if (appState.viewMode) return;
-    const k = e.key.toLowerCase();
+    if (mod && k === 'z') {
+      e.preventDefault();
+      callTool(e.shiftKey ? 'redo' : 'undo');
+      return;
+    }
+    if (mod && k === 'y') {
+      e.preventDefault();
+      callTool('redo');
+      return;
+    }
+    if (mod && k === 'g') {
+      if (appState.interactionMode === 'object' && appState.latestState) {
+        e.preventDefault();
+        if (e.shiftKey) {
+          const active = appState.latestState.active_object;
+          if (active) callTool('object_ops', { operation: 'ungroup', object: active });
+        } else {
+          const selected = new Set(appState.latestState.selected_objects || []);
+          if (appState.latestState.active_object) selected.add(appState.latestState.active_object);
+          if (selected.size > 0) {
+            callTool('object_ops', { operation: 'group', objects: [...selected] });
+          }
+        }
+      }
+      return;
+    }
+    if (mod && k === 'd') {
+      const active = appState.latestState?.active_object;
+      if (appState.interactionMode === 'object' && active) {
+        e.preventDefault();
+        callTool('object_ops', { operation: 'duplicate', object: active });
+      }
+      return;
+    }
+    if (mod && k === 'a') {
+      if (appState.interactionMode === 'object' && appState.latestState?.objects?.length) {
+        e.preventDefault();
+        const names = appState.latestState.objects.map((o) => o.name);
+        callTool('object_ops', { operation: 'select', objects: names, action: 'set' });
+      }
+      return;
+    }
+    if ((e.key === 'Delete' || e.key === 'Backspace') && appState.interactionMode === 'object') {
+      const selected = new Set(appState.latestState?.selected_objects || []);
+      if (appState.latestState?.active_object) selected.add(appState.latestState.active_object);
+      if (selected.size > 0) {
+        e.preventDefault();
+        callTool('object_ops', { operation: 'delete', objects: [...selected], recursive: true });
+      }
+      return;
+    }
     if (k === 'g' || k === 'r' || k === 's') {
       const mode = k === 'g' ? 'translate' : k === 'r' ? 'rotate' : 'scale';
       appState.gizmoMode = mode;
@@ -277,13 +367,45 @@ export function initInteractions({ onShadingChange }) {
         }
       } else if (appState.interactionMode === 'object') {
         const hits = raycaster.intersectObjects(collectPickableMeshes(false), false);
+        const multiMod = ev.shiftKey || ev.ctrlKey || ev.metaKey;
         if (hits.length > 0) {
           const h = hits[0];
           const objName = h.object.userData.instanceNames
             ? h.object.userData.instanceNames[h.instanceId ?? h.batchId]
             : h.object.userData.objectName;
-          if (objName && objName !== latestState?.active_object) {
-            callTool('object_ops', { operation: 'select_active', object: objName });
+          if (objName) {
+            const now = performance.now();
+            const drill = !multiMod && (ev.detail >= 2 || (now - lastClickTime < 350 && lastHitObj === objName));
+            lastClickTime = drill ? 0 : now;
+            lastHitObj = objName;
+
+            const effectiveState = selectionTracker.effectiveState(latestState);
+            const target = resolveViewportPickTarget(objName, effectiveState, { drill });
+            if (multiMod) {
+              const prevSel = new Set(effectiveState?.selected_objects || []);
+              if (effectiveState?.active_object) prevSel.add(effectiveState.active_object);
+              if (prevSel.has(target)) prevSel.delete(target);
+              else prevSel.add(target);
+              const nextSel = [...prevSel];
+              const nextActive = prevSel.has(target)
+                ? target
+                : (effectiveState?.active_object && prevSel.has(effectiveState.active_object)
+                    ? effectiveState.active_object
+                    : (nextSel[nextSel.length - 1] ?? null));
+              dispatchObjectSelection('toggle', target, nextActive, nextSel);
+            } else {
+              const prevSel = effectiveState?.selected_objects || [];
+              if (target !== effectiveState?.active_object || prevSel.length > 1) {
+                dispatchObjectSelection('set', target, target, [target]);
+              }
+            }
+          }
+        } else if (!multiMod) {
+          lastClickTime = 0;
+          lastHitObj = null;
+          const effectiveState = selectionTracker.effectiveState(latestState);
+          if (effectiveState?.active_object || (effectiveState?.selected_objects || []).length > 0) {
+            dispatchObjectSelection('clear', null, null, []);
           }
         }
       }

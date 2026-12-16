@@ -81,6 +81,73 @@ impl Mat4 {
         Self::translation(location) * Self::from_euler_xyz_deg(rotation_deg) * Self::scale(scale)
     }
 
+    /// Fallibly decomposes an affine matrix into `(location, rotation_deg, scale)` matching
+    /// `Self::compose_trs` (`T * Rz * Ry * Rx * S`), verifying recomposition within `tolerance`.
+    /// Rejects non-finite matrices, zero-scale/singular axes, and shear that local TRS cannot represent.
+    pub fn try_decompose_trs(&self, tolerance: f32) -> Result<(Vec3, Vec3, Vec3), String> {
+        let m = &self.cols;
+        if m.iter().flatten().any(|v| !v.is_finite()) {
+            return Err("Transform matrix contains non-finite values".into());
+        }
+        if m[0][3].abs() > 1e-4
+            || m[1][3].abs() > 1e-4
+            || m[2][3].abs() > 1e-4
+            || (m[3][3] - 1.0).abs() > 1e-4
+        {
+            return Err("Transform matrix is not affine".into());
+        }
+
+        let location = Vec3::new(m[3][0], m[3][1], m[3][2]);
+        let c0 = Vec3::new(m[0][0], m[0][1], m[0][2]);
+        let c1 = Vec3::new(m[1][0], m[1][1], m[1][2]);
+        let c2 = Vec3::new(m[2][0], m[2][1], m[2][2]);
+
+        let mut sx = c0.length();
+        let sy = c1.length();
+        let sz = c2.length();
+        if sx < 1e-6 || sy < 1e-6 || sz < 1e-6 {
+            return Err("Cannot preserve world transform with zero-scale axis".into());
+        }
+
+        let det3 = c0.dot(c1.cross(c2));
+        if det3 < 0.0 {
+            sx = -sx;
+        }
+        let scale = Vec3::new(sx, sy, sz);
+
+        let r0 = c0 / sx;
+        let r1 = c1 / sy;
+        let r2 = c2 / sz;
+
+        // R = Rz * Ry * Rx => r0.z = -sin(ry), r1.z = cos(ry)*sin(rx), r2.z = cos(ry)*cos(rx),
+        // r0.y = sin(rz)*cos(ry), r0.x = cos(rz)*cos(ry)
+        let sin_y = (-r0.z).clamp(-1.0, 1.0);
+        let ry = sin_y.asin();
+        let (rx, rz) = if sin_y.abs() < 0.99999 {
+            (r1.z.atan2(r2.z), r0.y.atan2(r0.x))
+        } else {
+            (0.0, (-r1.x).atan2(r1.y))
+        };
+        let rotation_deg = Vec3::new(rx.to_degrees(), ry.to_degrees(), rz.to_degrees());
+
+        let recomposed = Self::compose_trs(location, rotation_deg, scale);
+        let scale_bound = sx.abs().max(sy.abs()).max(sz.abs()).max(1.0);
+        let eps = tolerance.max(1e-6) * scale_bound;
+        let mut max_err = 0.0f32;
+        for c in 0..4 {
+            for r in 0..4 {
+                max_err = max_err.max((m[c][r] - recomposed.cols[c][r]).abs());
+            }
+        }
+        if max_err > eps {
+            return Err(format!(
+                "Reparenting would introduce shear (error {max_err:.5} > {eps:.5}) that local TRS cannot represent; apply transforms or clear parent non-uniform scale first"
+            ));
+        }
+
+        Ok((location, rotation_deg, scale))
+    }
+
     pub fn transform_point(&self, p: Vec3) -> Vec3 {
         let v = *self * Vec4::new(p.x, p.y, p.z, 1.0);
         if v.w.abs() > 1e-12 {
@@ -246,5 +313,49 @@ impl Mul<Vec4> for Mat4 {
                 + self.cols[2][3] * v.z
                 + self.cols[3][3] * v.w,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn try_decompose_trs_round_trips_and_rejects_shear_or_zero_scale() {
+        let cases = [
+            (
+                Vec3::new(1.5, -2.25, 3.0),
+                Vec3::new(25.0, -40.0, 110.0),
+                Vec3::new(1.0, 2.0, 0.5),
+            ),
+            (
+                Vec3::new(0.0, 4.0, -1.0),
+                Vec3::new(0.0, 90.0, 35.0),
+                Vec3::new(-1.5, 1.0, 2.0),
+            ),
+        ];
+        for (loc, rot, scl) in cases {
+            let m = Mat4::compose_trs(loc, rot, scl);
+            let (dl, dr, ds) = m.try_decompose_trs(1e-3).expect("valid TRS");
+            let recomposed = Mat4::compose_trs(dl, dr, ds);
+            for c in 0..4 {
+                for r in 0..4 {
+                    assert!(
+                        (m.cols[c][r] - recomposed.cols[c][r]).abs() < 1e-4,
+                        "mismatch at [{c}][{r}]"
+                    );
+                }
+            }
+        }
+
+        // Zero scale fails
+        let zero = Mat4::compose_trs(Vec3::ZERO, Vec3::ZERO, Vec3::new(1.0, 0.0, 1.0));
+        assert!(zero.try_decompose_trs(1e-3).is_err());
+
+        // Rotated child under non-uniformly scaled parent produces shear and fails
+        let parent = Mat4::compose_trs(Vec3::ZERO, Vec3::ZERO, Vec3::new(2.0, 1.0, 1.0));
+        let child = Mat4::compose_trs(Vec3::ZERO, Vec3::new(0.0, 0.0, 45.0), Vec3::ONE);
+        let sheared = parent.inverse().unwrap() * child;
+        assert!(sheared.try_decompose_trs(1e-3).is_err());
     }
 }

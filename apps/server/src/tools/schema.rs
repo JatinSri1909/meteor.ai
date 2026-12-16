@@ -106,6 +106,7 @@ pub fn mcp_tool_definitions() -> Value {
                     "delta": { "type": "boolean" },
                     "visible": { "type": "boolean" },
                     "parent": { "type": ["string", "null"] },
+                    "keep_transform": { "type": "boolean" },
                     "apply_transforms": { "type": "boolean" },
                     "origin_to_geometry": { "type": "boolean" }
                 }
@@ -113,12 +114,19 @@ pub fn mcp_tool_definitions() -> Value {
         }),
         json!({
             "name": "object_ops",
-            "description": "Object-level operations: select_active, duplicate, delete, join, separate_selected, set_cursor.",
+            "description": "Object-level operations: select_active, select, group, ungroup, rename, reorder, duplicate, delete, join, separate_selected, set_cursor.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "operation": { "type": "string", "enum": ["select_active", "duplicate", "delete", "join", "separate_selected", "set_cursor"] },
+                    "operation": { "type": "string", "enum": ["select_active", "select", "group", "ungroup", "rename", "reorder", "duplicate", "delete", "join", "separate_selected", "set_cursor"] },
                     "object": { "type": "string" },
+                    "objects": { "type": "array", "items": { "type": "string" } },
+                    "active": { "type": "string" },
+                    "action": { "type": "string", "enum": ["set", "add", "remove", "toggle", "clear"] },
+                    "parent": { "type": ["string", "null"] },
+                    "before": { "type": ["string", "null"] },
+                    "keep_transform": { "type": "boolean" },
+                    "recursive": { "type": "boolean" },
                     "new_name": { "type": "string" },
                     "offset": { "type": "array", "items": { "type": "number" } },
                     "sources": { "type": "array", "items": { "type": "string" } },

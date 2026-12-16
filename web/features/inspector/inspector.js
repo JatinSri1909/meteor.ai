@@ -62,8 +62,15 @@ function renderProperties(payload) {
     ${xyzRow('scale', 'Scale', active.scale)}
   `;
 
-  props.querySelector('.prop-obj-name').textContent = active.name;
-  props.querySelector('.prop-obj-kind').textContent = active.kind;
+  const hasChildren = (payload.objects || []).some((o) => o.parent === active.name);
+  const kindLabel = active.kind === 'empty' && hasChildren ? 'group' : active.kind;
+  const selCount = (payload.selected_objects || []).length;
+  props.querySelector('.prop-obj-name').textContent = selCount > 1
+    ? `${active.name} (+${selCount - 1} more)`
+    : active.name;
+  props.querySelector('.prop-obj-kind').textContent = active.parent
+    ? `${kindLabel} • in ${active.parent}`
+    : kindLabel;
   props.querySelectorAll('.xyz-input').forEach((inp) => {
     inp.addEventListener('change', () => {
       const field = inp.dataset.field;

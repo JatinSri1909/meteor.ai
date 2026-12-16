@@ -20,20 +20,21 @@ impl Writer {
         // Pass 2: Export Cameras, Lights, and Meshes (with optional Skinning + Morph Targets)
         let mut shared = HashMap::new();
         for obj in &scene.data.objects {
-            if !obj.visible {
+            if !scene.is_object_visible(&obj.name) {
                 continue;
             }
 
             match &obj.data {
                 ObjectData::Armature { .. } => continue,
                 ObjectData::Empty => {
-                    let (t, q, s) =
-                        decompose_trs(&(basis * scene.object_world_matrix(&obj.name) * basis_inv));
+                    let world_yup = basis * scene.object_world_matrix(&obj.name) * basis_inv;
+                    let (t, q, s) = decompose_trs(&world_yup);
                     let node = self.nodes.len();
                     self.nodes.push(
                         json!({"name": obj.name, "translation": t, "rotation": q, "scale": s}),
                     );
                     self.object_node_map.insert(obj.name.clone(), node);
+                    self.node_glb_world.insert(obj.name.clone(), world_yup);
                     self.scene_nodes.push(node);
                     continue;
                 }
@@ -104,6 +105,7 @@ impl Writer {
                     }
                     self.scene_nodes.push(node_idx);
                     self.object_node_map.insert(obj.name.clone(), node_idx);
+                    self.node_glb_world.insert(obj.name.clone(), transform);
                     continue;
                 }
                 ObjectData::Light {
@@ -159,6 +161,7 @@ impl Writer {
                     }));
                     self.scene_nodes.push(node_idx);
                     self.object_node_map.insert(obj.name.clone(), node_idx);
+                    self.node_glb_world.insert(obj.name.clone(), transform);
                     continue;
                 }
                 _ => {}
@@ -194,6 +197,7 @@ impl Writer {
                             .push(json!({"name": obj.name, "mesh": mesh, "matrix": matrix}));
                     }
                     self.object_node_map.insert(obj.name.clone(), node_idx);
+                    self.node_glb_world.insert(obj.name.clone(), transform);
                     continue;
                 }
             }
@@ -564,35 +568,38 @@ impl Writer {
             self.nodes.push(node_json);
             self.scene_nodes.push(node_idx);
             self.object_node_map.insert(obj.name.clone(), node_idx);
+            self.node_glb_world.insert(obj.name.clone(), transform);
         }
 
         for object in &scene.data.objects {
-            if matches!(
-                object.data,
-                ObjectData::Camera { .. } | ObjectData::Light { .. } | ObjectData::Armature { .. }
-            ) {
+            let Some(parent_name) = object.parent.as_deref() else {
                 continue;
-            }
-            let Some(parent) = object
-                .parent
-                .as_ref()
-                .and_then(|name| self.object_node_map.get(name))
-                .copied()
-            else {
+            };
+            let Some(&parent) = self.object_node_map.get(parent_name) else {
                 continue;
             };
             let Some(&child) = self.object_node_map.get(&object.name) else {
                 continue;
             };
-            let transform = basis * object.local_matrix() * basis_inv;
+            let Some(parent_glb_world) = self.node_glb_world.get(parent_name).copied() else {
+                continue;
+            };
+            let Some(child_glb_world) = self.node_glb_world.get(&object.name).copied() else {
+                continue;
+            };
+            let Some(parent_inv) = parent_glb_world.inverse() else {
+                // Keep child at scene root with its exact world transform if parent is singular.
+                continue;
+            };
+            let local_glb = parent_inv * child_glb_world;
             let node = self.nodes[child].as_object_mut().unwrap();
             if node.contains_key("matrix") {
                 node.insert(
                     "matrix".into(),
-                    json!(transform.cols.into_iter().flatten().collect::<Vec<_>>()),
+                    json!(local_glb.cols.into_iter().flatten().collect::<Vec<_>>()),
                 );
             } else {
-                let (t, q, s) = decompose_trs(&transform);
+                let (t, q, s) = decompose_trs(&local_glb);
                 node.insert("translation".into(), json!(t));
                 node.insert("rotation".into(), json!(q));
                 node.insert("scale".into(), json!(s));

@@ -56,49 +56,44 @@ pub(super) fn dispatch(scene: &mut Scene, name: &str, args: Value) -> Result<Too
                 ));
             }
 
-            if scene.find_object(&target).is_none() {
-                return Err(format!("Object '{}' not found", target));
-            }
-            scene.push_undo(format!("object_transform:{}", target));
             let delta_mode = args.get("delta").and_then(|v| v.as_bool()).unwrap_or(false);
-            let obj = scene.find_object_mut(&target).unwrap();
+            let keep_transform = args
+                .get("keep_transform")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let location = if let Some(loc) = args.get("location") {
+                Some(serde_json::from_value(loc.clone()).map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
+            let rotation_deg = if let Some(rot) = args.get("rotation_deg") {
+                Some(serde_json::from_value(rot.clone()).map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
+            let scale = if let Some(sc) = args.get("scale") {
+                Some(serde_json::from_value(sc.clone()).map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
+            let visible = args.get("visible").and_then(|v| v.as_bool());
+            let parent = args
+                .get("parent")
+                .map(|parent_val| parent_val.as_str().map(|s| s.to_string()));
 
-            if let Some(loc) = args.get("location") {
-                let v: [f32; 3] = serde_json::from_value(loc.clone()).map_err(|e| e.to_string())?;
-                if delta_mode {
-                    for (dst, src) in obj.location.iter_mut().zip(v.iter()) {
-                        *dst += *src;
-                    }
-                } else {
-                    obj.location = v;
-                }
-            }
-            if let Some(rot) = args.get("rotation_deg") {
-                let v: [f32; 3] = serde_json::from_value(rot.clone()).map_err(|e| e.to_string())?;
-                if delta_mode {
-                    for (dst, src) in obj.rotation_deg.iter_mut().zip(v.iter()) {
-                        *dst += *src;
-                    }
-                } else {
-                    obj.rotation_deg = v;
-                }
-            }
-            if let Some(sc) = args.get("scale") {
-                let v: [f32; 3] = serde_json::from_value(sc.clone()).map_err(|e| e.to_string())?;
-                if delta_mode {
-                    for (dst, src) in obj.scale.iter_mut().zip(v.iter()) {
-                        *dst *= *src;
-                    }
-                } else {
-                    obj.scale = v;
-                }
-            }
-            if let Some(vis) = args.get("visible").and_then(|v| v.as_bool()) {
-                obj.visible = vis;
-            }
-            if let Some(parent_val) = args.get("parent") {
-                obj.parent = parent_val.as_str().map(|s| s.to_string());
-            }
+            scene.update_object_transform(
+                &target,
+                meteor::scene::ObjectTransformUpdate {
+                    location,
+                    rotation_deg,
+                    scale,
+                    delta: delta_mode,
+                    visible,
+                    parent,
+                    keep_transform,
+                },
+            )?;
+            let obj = scene.find_object(&target).unwrap();
             let summary = json!({
                 "name": obj.name,
                 "location": obj.location,
@@ -136,6 +131,97 @@ pub(super) fn dispatch(scene: &mut Scene, name: &str, args: Value) -> Result<Too
                         true,
                     ))
                 }
+                "select" => {
+                    let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("set");
+                    let mut objects: Vec<String> = if let Some(arr) = args.get("objects") {
+                        serde_json::from_value(arr.clone()).map_err(|e| e.to_string())?
+                    } else {
+                        Vec::new()
+                    };
+                    if let Some(single) = args.get("object").and_then(|v| v.as_str()) {
+                        if !objects.iter().any(|o| o == single) {
+                            objects.push(single.to_string());
+                        }
+                    }
+                    let active = args.get("active").and_then(|v| v.as_str());
+                    scene.select_objects(&objects, active, action)?;
+                    Ok(ToolOutput::ok(
+                        format!(
+                            "Selection updated ({} selected)",
+                            scene.data.selected_objects.len()
+                        ),
+                        json!({
+                            "active_object": scene.data.active_object,
+                            "selected_objects": scene.data.selected_objects
+                        }),
+                        true,
+                    ))
+                }
+                "group" => {
+                    let objects: Vec<String> = if let Some(arr) = args.get("objects") {
+                        serde_json::from_value(arr.clone()).map_err(|e| e.to_string())?
+                    } else if let Some(single) = args.get("object").and_then(|v| v.as_str()) {
+                        vec![single.to_string()]
+                    } else {
+                        scene.data.selected_objects.clone()
+                    };
+                    let new_name = args.get("new_name").and_then(|v| v.as_str());
+                    let group_name = scene.group_objects(&objects, new_name)?;
+                    Ok(ToolOutput::ok(
+                        format!("Grouped {} object(s) into '{}'", objects.len(), group_name),
+                        json!({
+                            "name": group_name,
+                            "selected_objects": scene.data.selected_objects
+                        }),
+                        true,
+                    ))
+                }
+                "ungroup" => {
+                    let target = resolve_object_name(scene, &args)?;
+                    let children = scene.ungroup_object(&target)?;
+                    Ok(ToolOutput::ok(
+                        format!("Ungrouped '{}' ({} child(ren))", target, children.len()),
+                        json!({ "ungrouped": target, "children": children }),
+                        true,
+                    ))
+                }
+                "rename" => {
+                    let target = resolve_object_name(scene, &args)?;
+                    let new_name = args
+                        .get("new_name")
+                        .and_then(|v| v.as_str())
+                        .ok_or("Missing 'new_name'")?;
+                    let renamed = scene.rename_object(&target, new_name)?;
+                    Ok(ToolOutput::ok(
+                        format!("Renamed '{}' to '{}'", target, renamed),
+                        json!({ "old_name": target, "name": renamed }),
+                        true,
+                    ))
+                }
+                "reorder" => {
+                    let mut objects: Vec<String> = if let Some(arr) = args.get("objects") {
+                        serde_json::from_value(arr.clone()).map_err(|e| e.to_string())?
+                    } else {
+                        Vec::new()
+                    };
+                    if let Some(single) = args.get("object").and_then(|v| v.as_str()) {
+                        if !objects.iter().any(|o| o == single) {
+                            objects.push(single.to_string());
+                        }
+                    }
+                    let parent = args.get("parent").and_then(|v| v.as_str());
+                    let before = args.get("before").and_then(|v| v.as_str());
+                    let keep_transform = args
+                        .get("keep_transform")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    scene.reorder_objects(&objects, parent, before, keep_transform)?;
+                    Ok(ToolOutput::ok(
+                        format!("Reordered {} object(s)", objects.len()),
+                        json!({ "objects": objects, "parent": parent, "before": before }),
+                        true,
+                    ))
+                }
                 "duplicate" => {
                     let target = resolve_object_name(scene, &args)?;
                     let new_name = args.get("new_name").and_then(|v| v.as_str());
@@ -148,13 +234,37 @@ pub(super) fn dispatch(scene: &mut Scene, name: &str, args: Value) -> Result<Too
                     ))
                 }
                 "delete" => {
-                    let target = resolve_object_name(scene, &args)?;
-                    scene.delete_object(&target)?;
-                    Ok(ToolOutput::ok(
-                        format!("Deleted object '{}'", target),
-                        json!({ "deleted": target }),
-                        true,
-                    ))
+                    let recursive = args
+                        .get("recursive")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if let Some(arr) = args.get("objects") {
+                        let objects: Vec<String> =
+                            serde_json::from_value(arr.clone()).map_err(|e| e.to_string())?;
+                        let deleted = scene.delete_objects(&objects, recursive)?;
+                        Ok(ToolOutput::ok(
+                            format!("Deleted {} object(s)", deleted.len()),
+                            json!({ "deleted": deleted }),
+                            true,
+                        ))
+                    } else {
+                        let target = resolve_object_name(scene, &args)?;
+                        if recursive {
+                            let deleted = scene.delete_objects(&[target.clone()], true)?;
+                            Ok(ToolOutput::ok(
+                                format!("Deleted '{}' and its descendants", target),
+                                json!({ "deleted": deleted }),
+                                true,
+                            ))
+                        } else {
+                            scene.delete_object(&target)?;
+                            Ok(ToolOutput::ok(
+                                format!("Deleted object '{}'", target),
+                                json!({ "deleted": target }),
+                                true,
+                            ))
+                        }
+                    }
                 }
                 "join" => {
                     let target = resolve_object_name(scene, &args)?;

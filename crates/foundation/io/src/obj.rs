@@ -9,7 +9,7 @@ pub fn export_obj_string(scene: &Scene) -> String {
     let mut vn_offset = 1usize;
 
     for obj in &scene.data.objects {
-        if !obj.visible {
+        if !scene.is_object_visible(&obj.name) {
             continue;
         }
         let Some(eval_bm) = scene.evaluated_mesh(&obj.name) else {

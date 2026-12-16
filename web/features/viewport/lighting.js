@@ -117,9 +117,21 @@ function buildHdrEnvTexture(env) {
 }
 
 let lightKey;
+function isLightVisible(obj, byName) {
+  let curr = obj;
+  const seen = new Set();
+  while (curr && !seen.has(curr.name)) {
+    if (!curr.visible) return false;
+    seen.add(curr.name);
+    curr = curr.parent ? byName.get(curr.parent) : null;
+  }
+  return true;
+}
+
 export function syncSceneLightsAndEnv(payload) {
-  const lights = payload.objects.filter(o => o.visible && o.light);
-  const key = JSON.stringify([payload.render?.lighting, lights.map(o => [o.light, o.location])]);
+  const byName = new Map((payload.objects || []).map(o => [o.name, o]));
+  const lights = (payload.objects || []).filter(o => o.light && isLightVisible(o, byName));
+  const key = JSON.stringify([payload.render?.lighting, lights.map(o => [o.light, o.world_matrix || o.location])]);
   if (key !== lightKey) {
     lightKey = key;
     renderer.shadowMap.needsUpdate = true;
@@ -128,15 +140,21 @@ export function syncSceneLightsAndEnv(payload) {
       sceneLightGroup.remove(sceneLightGroup.children[0]);
     }
     let lightCount = 0;
-    for (const obj of payload.objects || []) {
-      if (!obj.visible || !obj.light) continue;
+    for (const obj of lights) {
       const ld = obj.light;
       const col = new THREE.Color().fromArray(ld.color || [1, 1, 1]);
       const energy = ld.energy ?? 2.0;
-      const pos = obj.location || [0, 0, 4];
+      const pos = obj.world_matrix
+        ? [obj.world_matrix[3][0], obj.world_matrix[3][1], obj.world_matrix[3][2]]
+        : (obj.location || [0, 0, 4]);
       if (ld.light_kind === 'sun') {
         const dl = new THREE.DirectionalLight(col, energy * 0.9);
-        dl.position.set(pos[0], pos[1], pos[2]);
+        const dir = obj.world_matrix
+          ? new THREE.Vector3(obj.world_matrix[2][0], obj.world_matrix[2][1], obj.world_matrix[2][2])
+          : new THREE.Vector3(0, 0, 1);
+        if (dir.lengthSq() < 1e-8) dir.set(0, 0, 1);
+        dir.normalize().multiplyScalar(10);
+        dl.position.copy(dir);
         dl.castShadow = true;
         sceneLightGroup.add(dl);
         lightCount++;

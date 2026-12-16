@@ -11,6 +11,8 @@ export const appState = {
   boxSelectMode: false,
   currentShading: 'solid',
   sceneFilterText: '',
+  collapsedGroups: new Set(),
+  lastOutlinerSelectionAnchor: null,
   fx: {
     lighting: false,
     shadows: true,

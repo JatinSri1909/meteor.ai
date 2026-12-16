@@ -97,15 +97,43 @@ impl Writer {
             let t_max = times.last().copied().unwrap_or(0.0);
             let interp = if is_step { "STEP" } else { "LINEAR" };
 
+            let obj_bases = |object: &str| -> (Mat4, Mat4, bool) {
+                let obj = scene.find_object(object);
+                let is_cam_or_light = obj.is_some_and(|o| {
+                    matches!(o.data, ObjectData::Camera { .. } | ObjectData::Light { .. })
+                });
+                let parent_is_cam_or_light = obj
+                    .and_then(|o| o.parent.as_deref())
+                    .and_then(|p| scene.find_object(p))
+                    .is_some_and(|p| {
+                        matches!(p.data, ObjectData::Camera { .. } | ObjectData::Light { .. })
+                    });
+                let left = if parent_is_cam_or_light {
+                    Mat4::IDENTITY
+                } else {
+                    basis
+                };
+                let right = if is_cam_or_light {
+                    Mat4::IDENTITY
+                } else {
+                    basis_inv
+                };
+                (left, right, is_cam_or_light)
+            };
+
             match &track.target {
                 AnimationTarget::ObjectLocation { object } => {
                     let Some(&node_idx) = self.object_node_map.get(object) else {
                         continue;
                     };
+                    let (left_mat, _, _) = obj_bases(object);
                     let mut out_vals = Vec::with_capacity(sample_frames.len() * 3);
                     for &f in &sample_frames {
                         let v = track.evaluate(f).unwrap_or_default();
-                        out_vals.extend_from_slice(&zup_to_yup(vec3_or(&v, [0.0, 0.0, 0.0])));
+                        let loc = vec3_or(&v, [0.0, 0.0, 0.0]);
+                        out_vals.extend_from_slice(
+                            &left_mat.transform_point(Vec3::from_array(loc)).to_array(),
+                        );
                     }
                     let in_acc = push_f32_accessor(
                         &times,
@@ -138,13 +166,14 @@ impl Writer {
                     let Some(&node_idx) = self.object_node_map.get(object) else {
                         continue;
                     };
+                    let (left_mat, right_mat, _) = obj_bases(object);
                     let mut out_vals = Vec::with_capacity(sample_frames.len() * 4);
                     let mut prev_q: Option<[f32; 4]> = None;
                     for &f in &sample_frames {
                         let v = track.evaluate(f).unwrap_or_default();
                         let r = vec3_or(&v, [0.0, 0.0, 0.0]);
                         let r_zup = Mat4::from_euler_xyz_deg(Vec3::new(r[0], r[1], r[2]));
-                        let r_yup = basis * r_zup * basis_inv;
+                        let r_yup = left_mat * r_zup * right_mat;
                         let mut q = mat4_to_quat(&r_yup);
                         if let Some(pq) = prev_q {
                             if pq[0] * q[0] + pq[1] * q[1] + pq[2] * q[2] + pq[3] * q[3] < 0.0 {
@@ -185,11 +214,16 @@ impl Writer {
                     let Some(&node_idx) = self.object_node_map.get(object) else {
                         continue;
                     };
+                    let (_, _, is_cam_or_light) = obj_bases(object);
                     let mut out_vals = Vec::with_capacity(sample_frames.len() * 3);
                     for &f in &sample_frames {
                         let v = track.evaluate(f).unwrap_or_default();
                         let s = vec3_or(&v, [1.0, 1.0, 1.0]);
-                        out_vals.extend_from_slice(&[s[0], s[2], s[1]]);
+                        if is_cam_or_light {
+                            out_vals.extend_from_slice(&s);
+                        } else {
+                            out_vals.extend_from_slice(&[s[0], s[2], s[1]]);
+                        }
                     }
                     let in_acc = push_f32_accessor(
                         &times,

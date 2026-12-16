@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { appState } from '../../shared/state.js';
 import { sceneGroup, renderer } from './engine.js';
+export { resolveViewportPickTarget } from './selection-logic.js';
 
 export function ndcFromEvent(ev) {
   const rect = renderer.domElement.getBoundingClientRect();

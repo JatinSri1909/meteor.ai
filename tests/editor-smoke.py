@@ -137,6 +137,123 @@ def run_browser(url, browser):
     page.close()
 
 
+def run_groups_e2e(url, browser):
+    page = browser.new_page(viewport={"width": 1280, "height": 800})
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.goto(url)
+    expect(page.locator("#ws-status")).to_contain_text("Live")
+
+    page.once("dialog", lambda dialog: dialog.accept("Groups Smoke"))
+    page.locator("#project-menu").click()
+    page.locator('[data-menu-action="new"]').click()
+    expect(page.locator("#outliner-list")).to_contain_text("No objects yet.")
+
+    assert api(url, "/api/tool", {"name": "add_primitive", "arguments": {"name": "LeftBox", "type": "cube", "location": [-2, 0, 0]}})["ok"]
+    assert api(url, "/api/tool", {"name": "add_primitive", "arguments": {"name": "RightBox", "type": "cube", "location": [2, 0, 0]}})["ok"]
+    expect(page.locator('.outliner-item[data-object="LeftBox"]')).to_be_visible()
+    expect(page.locator('.outliner-item[data-object="RightBox"]')).to_be_visible()
+
+    # Sidebar must NOT have dedicated Group/Ungroup buttons
+    expect(page.locator("#btn-group-objects")).to_have_count(0)
+    expect(page.locator("#btn-ungroup-objects")).to_have_count(0)
+
+    # Multi-select in outliner (click + Shift+click) and Group via right-click context menu
+    page.locator('.outliner-item[data-object="LeftBox"] .outliner-left').click()
+    page.locator('.outliner-item[data-object="RightBox"] .outliner-left').click(modifiers=["Shift"])
+    page.locator('.outliner-item[data-object="RightBox"] .outliner-left').click(button="right")
+    expect(page.locator(".outliner-context-menu")).to_be_visible()
+    page.locator(".outliner-context-menu .menu-item", has_text="Group").first.click()
+    expect(page.locator('.outliner-item[data-object="Group"].active')).to_be_visible()
+
+    # Create OuterGroup around Group + SoloBox via Ctrl+G, then double-click rename in outliner
+    assert api(url, "/api/tool", {"name": "add_primitive", "arguments": {"name": "SoloBox", "type": "cube", "location": [0, 4, 0]}})["ok"]
+    expect(page.locator('.outliner-item[data-object="SoloBox"]')).to_be_visible()
+    page.locator('.outliner-item[data-object="Group"] .outliner-left').click()
+    page.locator('.outliner-item[data-object="SoloBox"] .outliner-left').click(modifiers=["Shift"])
+    page.locator('.outliner-item[data-object="SoloBox"] .outliner-left').click(button="right")
+    page.locator(".outliner-context-menu .menu-item", has_text="Group").first.click()
+    expect(page.locator('.outliner-item[data-object="Group.001"].active')).to_be_visible()
+
+    page.locator('.outliner-item[data-object="Group.001"] .outliner-left').dblclick()
+    rename_inp = page.locator('.outliner-item[data-object="Group.001"] .outliner-rename-input')
+    expect(rename_inp).to_be_visible()
+    rename_inp.fill("OuterGroup")
+    rename_inp.press("Enter")
+    expect(page.locator('.outliner-item[data-object="OuterGroup"].active')).to_be_visible()
+
+    # Clear selection & frame scene, then delay the first /api/tool select call by 450ms
+    assert api(url, "/api/tool", {"name": "object_ops", "arguments": {"operation": "select", "action": "clear"}})["ok"]
+    page.wait_for_function("""
+      async () => {
+        const { appState } = await import('/shared/state.js');
+        return appState.latestState?.active_object === null;
+      }
+    """)
+    coords = page.evaluate("""
+      async () => {
+        const { frameScene } = await import('/features/viewport/camera.js');
+        const { getActiveCamera, renderer } = await import('/features/viewport/engine.js');
+        const THREE = await import('three');
+        frameScene(false);
+        const cam = getActiveCamera();
+        cam.updateMatrixWorld();
+        const p = new THREE.Vector3(-2, 0, 0).project(cam);
+        const r = renderer.domElement.getBoundingClientRect();
+        return {
+          x: r.left + (p.x * 0.5 + 0.5) * r.width,
+          y: r.top + (0.5 - p.y * 0.5) * r.height,
+        };
+      }
+    """)
+
+    select_calls = []
+    def handle_tool_route(route):
+        req = route.request
+        body = req.post_data or ""
+        if '"operation":"select"' in body:
+            select_calls.append(body)
+            if len(select_calls) == 1:
+                time.sleep(0.45)
+        route.continue_()
+
+    page.route("**/api/tool", handle_tool_route)
+    page.mouse.dblclick(coords["x"], coords["y"])
+    expect(page.locator('.outliner-item[data-object="Group"].active')).to_be_visible()
+    page.unroute("**/api/tool")
+    assert len(select_calls) == 2, f"expected 2 select calls for double-click drill-down, got {select_calls}"
+
+    # Visibility toggle on OuterGroup marks children hidden-inherited
+    page.locator('.outliner-item[data-object="OuterGroup"] .vis-btn').click()
+    expect(page.locator('.outliner-item[data-object="LeftBox"]')).to_have_class(
+        "outliner-item is-hidden-inherited"
+    )
+    page.locator('.outliner-item[data-object="OuterGroup"] .vis-btn').click()
+
+    # Ungroup Group via right-click context menu -> LeftBox stays under OuterGroup
+    page.locator('.outliner-item[data-object="Group"] .outliner-left').click()
+    page.locator('.outliner-item[data-object="Group"] .outliner-left').click(button="right")
+    page.locator(".outliner-context-menu .menu-item", has_text="Ungroup").click()
+    expect(page.locator('.outliner-item[data-object="Group"]')).to_have_count(0)
+    assert api(url, "/api/scene")["scene"]["objects"][1]["parent"] == "OuterGroup"
+
+    # Keyboard shortcuts: Ctrl+F focuses search, Delete deletes selection, Ctrl+Z undoes, Ctrl+Y redoes
+    page.keyboard.press("Control+f")
+    expect(page.locator("#scene-filter")).to_be_focused()
+    page.keyboard.press("Escape")
+    page.locator('.outliner-item[data-object="SoloBox"] .outliner-left').click()
+    expect(page.locator('.outliner-item[data-object="SoloBox"].active')).to_be_visible()
+    page.keyboard.press("Delete")
+    expect(page.locator('.outliner-item[data-object="SoloBox"]')).to_have_count(0)
+    page.keyboard.press("Control+z")
+    expect(page.locator('.outliner-item[data-object="SoloBox"]')).to_be_visible()
+    page.keyboard.press("Control+y")
+    expect(page.locator('.outliner-item[data-object="SoloBox"]')).to_have_count(0)
+
+    assert not errors, errors
+    page.close()
+
+
 def main():
     options = argparse.ArgumentParser(description=__doc__)
     options.add_argument("--chrome", type=Path)
@@ -159,6 +276,7 @@ def main():
                     args=["--use-angle=swiftshader", "--enable-unsafe-swiftshader"],
                 )
                 run_browser(url, browser)
+                run_groups_e2e(url, browser)
                 browser.close()
         finally:
             server.terminate()

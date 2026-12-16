@@ -3,9 +3,26 @@ impl Writer {
     pub(super) fn rigging(&mut self, scene: &Scene) {
         let basis = Mat4::rotation_x(-std::f32::consts::FRAC_PI_2);
         let basis_inv = basis.transpose();
+        // Collect armatures required by any effectively visible skinned object so hiding an
+        // armature's parent group does not break skinning on visible meshes outside that group.
+        let required_armatures: HashSet<String> = scene
+            .data
+            .objects
+            .iter()
+            .filter(|o| scene.is_object_visible(&o.name))
+            .flat_map(|o| o.modifiers.iter())
+            .filter_map(|m| match m {
+                Modifier::Armature {
+                    armature,
+                    enabled: true,
+                } => Some(armature.clone()),
+                _ => None,
+            })
+            .collect();
+
         // Pass 1: Export Armatures (joint node hierarchies including evaluated IK/constraints)
         for obj in &scene.data.objects {
-            if !obj.visible {
+            if !scene.is_object_visible(&obj.name) && !required_armatures.contains(&obj.name) {
                 continue;
             }
             let ObjectData::Armature { armature } = &obj.data else {
@@ -27,6 +44,7 @@ impl Writer {
             }));
             self.scene_nodes.push(arm_root_idx);
             self.object_node_map.insert(obj.name.clone(), arm_root_idx);
+            self.node_glb_world.insert(obj.name.clone(), arm_yup);
 
             let rest_mats = armature.evaluate_rest_matrices();
             let pose_mats = armature.evaluate_pose_matrices();
