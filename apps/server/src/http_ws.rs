@@ -249,6 +249,27 @@ fn handle_connection(
             let snap = state.viewport_snapshot_json();
             write_http_response(&mut stream, "200 OK", "application/json", snap.as_bytes())
         }
+        ("GET", "/api/media-capabilities") => {
+            let caps = serde_json::to_vec(&crate::tools::render_jobs::media_capabilities_json())
+                .unwrap_or_default();
+            write_http_response(&mut stream, "200 OK", "application/json", &caps)
+        }
+        ("GET", p) if p.starts_with("/api/renders/") => {
+            let rest = &p["/api/renders/".len()..];
+            let served = rest.split_once('/').and_then(|(render_id, artifact)| {
+                let decoded = url_decode(artifact);
+                state.render_artifact(render_id, &decoded)
+            });
+            match served {
+                Some((mime, bytes)) => write_http_response(&mut stream, "200 OK", mime, &bytes),
+                None => write_http_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "text/plain",
+                    b"Render artifact not found",
+                ),
+            }
+        }
         ("GET", "/api/tools") => {
             let defs = serde_json::to_string(&mcp_tool_definitions()).unwrap_or_default();
             write_http_response(&mut stream, "200 OK", "application/json", defs.as_bytes())

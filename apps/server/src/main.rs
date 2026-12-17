@@ -151,7 +151,7 @@ fn main() {
                     .get("arguments")
                     .cloned()
                     .unwrap_or(Value::Object(Default::default()));
-                match state.execute_tool(name, arguments) {
+                match state.execute_tool_with_sync_sequences(name, arguments, true) {
                     Ok(out) if json_output => println!(
                         "{}",
                         serde_json::json!({
@@ -245,7 +245,7 @@ pub(crate) fn replay_for_editor(
     let cacheable = !steps.iter().any(|step| {
         !matches!(
             step["name"].as_str(),
-            Some("render_viewport" | "export_model")
+            Some("render_viewport" | "render_sequence" | "export_model")
         ) && (matches!(step["name"].as_str(), Some("execute_batch" | "import_file"))
             || references_file(step))
     });
@@ -280,7 +280,10 @@ pub(crate) fn replay_for_editor(
     }
     for (idx, step) in steps.into_iter().enumerate() {
         let name = step["name"].as_str().unwrap_or("");
-        if matches!(name, "export_model" | "render_viewport" | "get_scene_info") {
+        if matches!(
+            name,
+            "export_model" | "render_viewport" | "render_sequence" | "get_scene_info"
+        ) {
             continue;
         }
         let args = step

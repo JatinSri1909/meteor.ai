@@ -44,7 +44,11 @@ pub fn project_uvs(
             if seam && u < 0.5 {
                 u += 1.;
             }
-            mesh.loop_mut(id).unwrap().uv = Vec2::new(u * scale + offset[0], v * scale + offset[1]);
+            {
+                let lp = mesh.loop_mut(id).unwrap();
+                lp.uv = Vec2::new(u * scale + offset[0], v * scale + offset[1]);
+                lp.has_uv = true;
+            }
         }
     }
     Ok(())
@@ -75,7 +79,11 @@ pub fn box_project_uvs(bm: &mut BMesh, scale: f32) {
             } else {
                 Vec2::new(p.y, p.z)
             };
-            bm.loop_mut(lid).unwrap().uv = uv;
+            {
+                let lp = bm.loop_mut(lid).unwrap();
+                lp.uv = uv;
+                lp.has_uv = true;
+            }
         }
     }
 }
@@ -605,6 +613,7 @@ pub fn unwrap_uvs_with_options(
                             pad + ((origin.y + local.y) / pack_dim) * usable,
                         );
                         lp.uv = packed;
+                        lp.has_uv = true;
                     }
                 }
             }

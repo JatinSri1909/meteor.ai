@@ -55,6 +55,16 @@ export async function fetchRenderPng(args) {
   };
 }
 
+export async function fetchMediaCapabilities() {
+  try {
+    const res = await fetch('/api/media-capabilities');
+    if (!res.ok) return { frames: true, sheet: true, gif: true, mp4: false };
+    return await res.json();
+  } catch {
+    return { frames: true, sheet: true, gif: true, mp4: false };
+  }
+}
+
 export async function fetchToolSchemas() {
   try {
     const res = await fetch('/api/tools');

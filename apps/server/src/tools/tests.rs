@@ -1490,3 +1490,398 @@ fn png_output_is_compressed_well_below_uncompressed_size() {
     assert_eq!(decoded.width(), w);
     assert_eq!(decoded.height(), h);
 }
+
+#[test]
+fn diagnostic_passes_settings_override_undo_and_artifact_allowlist() {
+    use std::sync::atomic::Ordering;
+
+    let state = EngineState::new();
+    state
+        .execute_tool(
+            "add_primitive",
+            json!({"type": "cube", "name": "TestCube", "size": 1.0}),
+        )
+        .unwrap();
+
+    // 1. Default passes via set_render_settings are saved, returned, and undoable
+    let res = state
+        .execute_tool(
+            "set_render_settings",
+            json!({"passes": ["beauty", "object_id", "depth"]}),
+        )
+        .unwrap();
+    assert_eq!(res.data["passes"], json!(["beauty", "object_id", "depth"]));
+
+    // JSON save/reopen round-trip preserves passes
+    let json_text = meteor::io::json_scene::encode(&state.scene.lock().unwrap().data).unwrap();
+    let decoded = meteor::io::json_scene::decode(&json_text).unwrap();
+    assert_eq!(decoded.render.passes.len(), 3);
+
+    // Undo restores empty passes
+    state.execute_tool("undo", json!({})).unwrap();
+    assert!(state.scene.lock().unwrap().data.render.passes.is_empty());
+
+    // 2. Per-request override leaves scene and project revision untouched
+    let rev_before = state.revision.load(Ordering::Relaxed);
+    let model_rev_before = state.model_revision.load(Ordering::Relaxed);
+
+    // Quad view must be rejected when diagnostics are requested
+    let quad_err = state.execute_tool(
+        "render_viewport",
+        json!({"view": "quad", "width": 128, "height": 128, "passes": ["depth"]}),
+    );
+    assert!(quad_err.is_err());
+
+    // Single view diagnostic render succeeds and exposes allowlisted artifacts
+    let diag_out = state
+        .execute_tool(
+            "render_viewport",
+            json!({
+                "view": "perspective",
+                "width": 128,
+                "height": 128,
+                "passes": ["beauty", "object_id", "depth"],
+                "include_stats": true
+            }),
+        )
+        .unwrap();
+    assert_eq!(state.revision.load(Ordering::Relaxed), rev_before);
+    assert_eq!(
+        state.model_revision.load(Ordering::Relaxed),
+        model_rev_before
+    );
+    assert!(state.scene.lock().unwrap().data.render.passes.is_empty());
+    assert!(diag_out.image_png.is_some());
+
+    let render_id = diag_out.data["render_id"].as_str().unwrap();
+    // Allowlisted artifacts readable
+    let (mime, manifest_bytes) = state
+        .render_artifact(render_id, "manifest.json")
+        .expect("manifest artifact readable");
+    assert!(mime.contains("application/json"));
+    let manifest: Value = serde_json::from_slice(&manifest_bytes).unwrap();
+    assert_eq!(manifest["schema_version"], 1);
+    assert!(state.render_artifact(render_id, "object_id.u32").is_some());
+    assert!(state.render_artifact(render_id, "depth.f32").is_some());
+
+    // Traversal and unregistered paths must be rejected
+    assert!(state
+        .render_artifact(render_id, "../manifest.json")
+        .is_none());
+    assert!(state.render_artifact(render_id, "/etc/passwd").is_none());
+    assert!(state
+        .render_artifact(render_id, "nonexistent.bin")
+        .is_none());
+    assert!(state.render_artifact("../bad", "manifest.json").is_none());
+
+    // Beauty-only request skips diagnostic work (no render_id / manifest)
+    let beauty_out = state
+        .execute_tool(
+            "render_viewport",
+            json!({"view": "perspective", "width": 128, "height": 128}),
+        )
+        .unwrap();
+    assert!(beauty_out.data.get("render_id").is_none());
+    assert!(beauty_out.data.get("manifest").is_none());
+}
+
+#[test]
+fn sequence_animation_turntable_batch_exclusion_and_cancellation() {
+    let state = EngineState::new();
+    state
+        .execute_tool(
+            "add_primitive",
+            json!({"type": "cube", "name": "Hero", "size": 1.0, "location": [0.0, 0.0, 0.5]}),
+        )
+        .unwrap();
+    state
+        .execute_tool(
+            "add_camera",
+            json!({"name": "Cam", "location": [4.0, -4.0, 3.0], "target": [0.0, 0.0, 0.5], "set_active": true}),
+        )
+        .unwrap();
+    state
+        .execute_tool(
+            "animation_ops",
+            json!({"operation": "insert_keyframe", "target": {"kind": "object_location", "object": "Hero"}, "frame": 1.0, "value": [-1.0, 0.0, 0.5]}),
+        )
+        .unwrap();
+    state
+        .execute_tool(
+            "animation_ops",
+            json!({"operation": "insert_keyframe", "target": {"kind": "object_location", "object": "Hero"}, "frame": 5.0, "value": [1.0, 0.0, 0.5]}),
+        )
+        .unwrap();
+
+    // execute_batch must reject render_sequence
+    let batch_err = state.execute_tool(
+        "execute_batch",
+        json!({"steps": [{"name": "render_sequence", "arguments": {"mode": "turntable"}}]}),
+    );
+    assert!(batch_err.is_err());
+
+    // Synchronous animation render to explicit output_dir
+    let anim_dir = std::env::temp_dir().join(format!("meteor_seq_anim_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&anim_dir);
+    let anim_out = state
+        .execute_tool_with_sync_sequences(
+            "render_sequence",
+            json!({
+                "mode": "animation",
+                "engine": "raster",
+                "view": "camera",
+                "width": 128,
+                "height": 128,
+                "frame_start": 1.0,
+                "frame_end": 5.0,
+                "step": 2.0,
+                "passes": ["beauty", "object_id", "depth"],
+                "outputs": ["frames", "sheet", "gif"],
+                "output_dir": anim_dir.to_string_lossy()
+            }),
+            true,
+        )
+        .unwrap();
+    assert_eq!(anim_out.data["status"], "completed");
+    assert_eq!(anim_out.data["completed_frames"], 3);
+    assert!(anim_dir.join("manifest.json").exists());
+    assert!(anim_dir.join("frames/frame_0001.png").exists());
+    assert!(anim_dir.join("frames/frame_0001_object_id.u32").exists());
+    assert!(anim_dir.join("preview.gif").exists());
+
+    // Overwrite protection: re-running into non-empty dir without overwrite=true fails
+    let overwrite_err = state.execute_tool_with_sync_sequences(
+        "render_sequence",
+        json!({
+            "mode": "animation",
+            "width": 128,
+            "height": 128,
+            "frame_start": 1.0,
+            "frame_end": 2.0,
+            "output_dir": anim_dir.to_string_lossy()
+        }),
+        true,
+    );
+    assert!(overwrite_err.is_err());
+
+    // Turntable synchronous render does not mutate active camera or camera objects
+    let cam_before = state.scene.lock().unwrap().data.active_camera.clone();
+    let turn_out = state
+        .execute_tool_with_sync_sequences(
+            "render_sequence",
+            json!({
+                "mode": "turntable",
+                "engine": "raster",
+                "width": 128,
+                "height": 128,
+                "views": 4,
+                "outputs": ["frames", "sheet"]
+            }),
+            true,
+        )
+        .unwrap();
+    assert_eq!(turn_out.data["status"], "completed");
+    assert_eq!(turn_out.data["completed_frames"], 4);
+    assert_eq!(state.scene.lock().unwrap().data.active_camera, cam_before);
+
+    // Background job + immediate cancel -> reaches terminal state (cancelled or completed) cleanly with valid manifest
+    let bg_start = state
+        .execute_tool(
+            "render_sequence",
+            json!({
+                "mode": "turntable",
+                "engine": "path_tracer",
+                "samples": 2,
+                "max_bounces": 2,
+                "width": 128,
+                "height": 128,
+                "views": 24,
+                "outputs": ["frames"]
+            }),
+        )
+        .unwrap();
+    let job_id = bg_start.data["job_id"].as_str().unwrap().to_string();
+    // Mutate live scene while job runs — must not panic or corrupt isolated snapshot
+    state
+        .execute_tool(
+            "object_transform",
+            json!({"object": "Hero", "location": [9.0, 9.0, 9.0]}),
+        )
+        .unwrap();
+    state
+        .execute_tool("cancel_render_job", json!({"job_id": job_id}))
+        .unwrap();
+
+    let mut final_status = String::new();
+    let mut final_manifest_path = String::new();
+    for _ in 0..100 {
+        let poll = state
+            .execute_tool("get_render_job", json!({"job_id": job_id}))
+            .unwrap();
+        let st = poll.data["status"].as_str().unwrap().to_string();
+        if !matches!(st.as_str(), "queued" | "running") {
+            final_status = st;
+            final_manifest_path = poll.data["manifest_path"].as_str().unwrap().to_string();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(
+        matches!(final_status.as_str(), "cancelled" | "completed"),
+        "Expected terminal status, got '{final_status}'"
+    );
+    let partial_manifest: Value =
+        serde_json::from_str(&std::fs::read_to_string(&final_manifest_path).unwrap()).unwrap();
+    assert_eq!(partial_manifest["schema_version"], 1);
+    assert_eq!(partial_manifest["status"], final_status);
+
+    let _ = std::fs::remove_dir_all(&anim_dir);
+}
+
+#[test]
+fn review_regressions_recipe_open_manifest_failure_reservation_and_camera_metadata() {
+    // 1. P1: Interactive recipe opening skips render_sequence without unknown-tool errors
+    let anim_recipe = include_str!("../../../../examples/sequence_animation.json");
+    let turn_recipe = include_str!("../../../../examples/sequence_turntable.json");
+    let anim_scene = crate::replay_for_editor(anim_recipe, false).expect("open animation recipe");
+    assert!(anim_scene.objects.iter().any(|o| o.name == "HeroCube"));
+    let turn_scene = crate::replay_for_editor(turn_recipe, false).expect("open turntable recipe");
+    assert!(turn_scene.objects.iter().any(|o| o.name == "SculptTorus"));
+
+    // 2. P1: Manifest write failure marks job failed (never completed)
+    let state = EngineState::new();
+    state
+        .execute_tool(
+            "add_primitive",
+            json!({"type": "cube", "name": "Box", "size": 1.0}),
+        )
+        .unwrap();
+    let bad_dir = std::env::temp_dir().join(format!("meteor_bad_manifest_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&bad_dir);
+    // Create a directory at manifest.json so atomic rename into manifest.json fails
+    std::fs::create_dir_all(bad_dir.join("manifest.json")).unwrap();
+    let fail_res = state.execute_tool_with_sync_sequences(
+        "render_sequence",
+        json!({
+            "mode": "turntable",
+            "width": 128,
+            "height": 128,
+            "views": 1,
+            "outputs": ["frames"],
+            "output_dir": bad_dir.to_string_lossy(),
+            "overwrite": true
+        }),
+        true,
+    );
+    assert!(
+        fail_res.is_err(),
+        "Unwritable manifest.json must fail the job"
+    );
+    let _ = std::fs::remove_dir_all(&bad_dir);
+
+    // 3. P2: Sequence frame records include full CameraManifest & backend metadata,
+    //    and turntable freezes motion blur by default
+    state
+        .execute_tool(
+            "animation_ops",
+            json!({"operation": "insert_keyframe", "target": {"kind": "object_location", "object": "Box"}, "frame": 1.0, "value": [0.0, 0.0, 0.0]}),
+        )
+        .unwrap();
+    state
+        .execute_tool(
+            "animation_ops",
+            json!({"operation": "insert_keyframe", "target": {"kind": "object_location", "object": "Box"}, "frame": 2.0, "value": [5.0, 0.0, 0.0]}),
+        )
+        .unwrap();
+    state
+        .execute_tool(
+            "set_render_settings",
+            json!({"shutter_frames": 1.0, "motion_samples": 4}),
+        )
+        .unwrap();
+
+    let cam_out = state
+        .execute_tool_with_sync_sequences(
+            "render_sequence",
+            json!({
+                "mode": "turntable",
+                "engine": "path_tracer",
+                "samples": 2,
+                "max_bounces": 2,
+                "width": 128,
+                "height": 128,
+                "views": 2,
+                "outputs": ["frames"]
+            }),
+            true,
+        )
+        .unwrap();
+    let manifest_path = cam_out.data["manifest_path"].as_str().unwrap();
+    let manifest: Value =
+        serde_json::from_str(&std::fs::read_to_string(manifest_path).unwrap()).unwrap();
+    let f0 = &manifest["frames"][0];
+    assert_eq!(f0["beauty_backend"], "cpu");
+    assert_eq!(f0["camera"]["projection"], "perspective");
+    assert_eq!(f0["camera"]["view_matrix"].as_array().unwrap().len(), 16);
+    assert_eq!(
+        f0["camera"]["projection_matrix"].as_array().unwrap().len(),
+        16
+    );
+    assert_eq!(
+        f0["camera"]["view_proj_matrix"].as_array().unwrap().len(),
+        16
+    );
+    assert!(f0["camera"]["near"].as_f64().unwrap() > 0.0);
+    assert!(f0["camera"]["far"].as_f64().unwrap() > f0["camera"]["near"].as_f64().unwrap());
+
+    // 4. P1: Concurrent destination directory reservation blocks overlapping write to same output_dir
+    let shared_dir = std::env::temp_dir().join(format!("meteor_shared_dir_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&shared_dir);
+    let job1 = state
+        .execute_tool(
+            "render_sequence",
+            json!({
+                "mode": "turntable",
+                "engine": "path_tracer",
+                "samples": 8,
+                "max_bounces": 4,
+                "width": 128,
+                "height": 128,
+                "views": 12,
+                "outputs": ["frames"],
+                "output_dir": shared_dir.to_string_lossy(),
+                "overwrite": true
+            }),
+        )
+        .unwrap();
+    let job1_id = job1.data["job_id"].as_str().unwrap().to_string();
+    let dup_err = state.execute_tool(
+        "render_sequence",
+        json!({
+            "mode": "turntable",
+            "width": 128,
+            "height": 128,
+            "views": 2,
+            "outputs": ["frames"],
+            "output_dir": shared_dir.to_string_lossy(),
+            "overwrite": true
+        }),
+    );
+    assert!(
+        dup_err.is_err(),
+        "Second job targeting an actively reserved output_dir must be rejected"
+    );
+    state
+        .execute_tool("cancel_render_job", json!({"job_id": job1_id}))
+        .unwrap();
+    for _ in 0..100 {
+        let poll = state
+            .execute_tool("get_render_job", json!({"job_id": job1_id}))
+            .unwrap();
+        if !matches!(poll.data["status"].as_str(), Some("queued" | "running")) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let _ = std::fs::remove_dir_all(&shared_dir);
+}

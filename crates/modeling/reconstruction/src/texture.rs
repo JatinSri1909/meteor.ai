@@ -160,7 +160,11 @@ pub fn bake(
             } else {
                 Vec2::new(0.999, 0.001)
             };
-            mesh.loops[l.0 as usize].as_mut().unwrap().uv = uv;
+            {
+                let lp = mesh.loops[l.0 as usize].as_mut().unwrap();
+                lp.uv = uv;
+                lp.has_uv = true;
+            }
         }
     }
     model.atlas = Some(atlas.into());

@@ -4,6 +4,7 @@ mod modifiers;
 pub(crate) mod output;
 mod primitives_curves;
 mod references;
+pub(crate) mod render_jobs;
 mod scene_ops;
 mod schema;
 mod sculpt;
@@ -94,6 +95,7 @@ pub struct EngineState {
     ws_clients: Mutex<Vec<(Sender<String>, bool)>>,
     meshes: Mutex<binary::MeshStore>,
     references: std::sync::Arc<Mutex<references::Session>>,
+    pub render_jobs: render_jobs::RenderJobManager,
 }
 
 impl Default for EngineState {
@@ -112,6 +114,7 @@ impl EngineState {
             log: Mutex::new(Vec::new()),
             meshes: Default::default(),
             references: Default::default(),
+            render_jobs: render_jobs::RenderJobManager::new(),
             ws_clients: Mutex::new(Vec::new()),
         }
     }
@@ -163,6 +166,14 @@ impl EngineState {
         self.snapshot(binary)
     }
 
+    pub fn render_artifact(
+        &self,
+        render_id: &str,
+        artifact: &str,
+    ) -> Option<(&'static str, Vec<u8>)> {
+        self.render_jobs.read_artifact(render_id, artifact)
+    }
+
     pub fn mesh_bytes(&self, path: &str) -> Option<std::sync::Arc<[u8]>> {
         let chunk = self.meshes.lock().unwrap().lookup(path)?;
         Some(chunk.bytes())
@@ -204,6 +215,15 @@ impl EngineState {
     }
 
     pub fn execute_tool(&self, name: &str, args: Value) -> Result<ToolOutput, String> {
+        self.execute_tool_with_sync_sequences(name, args, false)
+    }
+
+    pub fn execute_tool_with_sync_sequences(
+        &self,
+        name: &str,
+        args: Value,
+        sync_sequences: bool,
+    ) -> Result<ToolOutput, String> {
         let op_str = args["operation"].as_str().unwrap_or("");
         let viewport_only = (name == "animation_ops" && op_str == "set_frame")
             || (name == "object_ops"
@@ -232,7 +252,53 @@ impl EngineState {
                 && (args.get("camera").is_some() || args.get("path").is_some()))
         {
             references::execute(self, name, args)
-        } else if matches!(name, "render_viewport" | "compare_reference") {
+        } else if name == "render_viewport" {
+            let mut snapshot = Scene::new();
+            snapshot.data = self.scene.lock().unwrap().data.clone();
+            render_jobs::render_viewport_with_passes(&self.render_jobs, &snapshot, &args)
+        } else if name == "render_sequence" {
+            let mut snapshot = Scene::new();
+            snapshot.data = self.scene.lock().unwrap().data.clone();
+            snapshot.disable_history();
+            let sync = sync_sequences
+                || args
+                    .get("synchronous")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+            self.render_jobs.start_sequence(snapshot, &args, sync)
+        } else if name == "get_render_job" {
+            let job_id = args
+                .get("job_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Missing 'job_id'".to_string());
+            job_id
+                .and_then(|id| self.render_jobs.get_job(id))
+                .map(|data| {
+                    let status = data["status"].as_str().unwrap_or("unknown").to_string();
+                    let done = data["completed_frames"].as_u64().unwrap_or(0);
+                    let total = data["total_frames"].as_u64().unwrap_or(0);
+                    ToolOutput::ok(format!("Job {status} ({done}/{total} frames)"), data, false)
+                })
+        } else if name == "cancel_render_job" {
+            let job_id = args
+                .get("job_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Missing 'job_id'".to_string());
+            job_id
+                .and_then(|id| self.render_jobs.cancel_job(id))
+                .map(|data| ToolOutput::ok("Cancellation requested", data, false))
+        } else if name == "get_media_capabilities" {
+            let caps = render_jobs::media_capabilities_json();
+            Ok(ToolOutput::ok(
+                if caps.mp4 {
+                    "Media capabilities: frames, sheet, gif, mp4"
+                } else {
+                    "Media capabilities: frames, sheet, gif (mp4 unavailable: ffmpeg not found)"
+                },
+                json!(caps),
+                false,
+            ))
+        } else if name == "compare_reference" {
             let mut snapshot = Scene::new();
             snapshot.data = self.scene.lock().unwrap().data.clone();
             dispatch_tool(&mut snapshot, name, args)

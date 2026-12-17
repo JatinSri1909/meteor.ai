@@ -1,5 +1,5 @@
 use super::*;
-pub(super) fn scene_world_aabb(scene: &Scene) -> Aabb {
+pub(crate) fn scene_world_aabb(scene: &Scene) -> Aabb {
     let mut b = Aabb::empty();
     for obj in &scene.data.objects {
         if !scene.is_object_visible(&obj.name) {
@@ -20,8 +20,10 @@ pub(super) fn scene_world_aabb(scene: &Scene) -> Aabb {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct ResolvedCamera {
+pub(crate) struct ResolvedCamera {
     pub view_proj: Mat4,
+    pub view_matrix: Mat4,
+    pub projection_matrix: Mat4,
     pub eye: Vec3,
     pub forward: Vec3,
     pub right: Vec3,
@@ -54,7 +56,7 @@ pub(super) fn viewport_camera(scene: &Scene, opts: &RenderOptions) -> (Mat4, Vec
     (cam.view_proj, cam.forward, cam.radius)
 }
 
-pub(super) fn resolve_viewport_camera(scene: &Scene, opts: &RenderOptions) -> ResolvedCamera {
+pub(crate) fn resolve_viewport_camera(scene: &Scene, opts: &RenderOptions) -> ResolvedCamera {
     let aabb = scene_world_aabb(scene);
     let center = opts
         .target
@@ -106,8 +108,11 @@ pub(super) fn resolve_viewport_camera(scene: &Scene, opts: &RenderOptions) -> Re
                         Some(h) => Mat4::orthographic_rh(h * aspect * 0.5, h * 0.5, near_c, far_c),
                         None => Mat4::perspective_rh(fov_deg.to_radians(), aspect, near_c, far_c),
                     };
+                    let view_matrix = Mat4::look_at_rh(eye, aim, up);
                     return ResolvedCamera {
-                        view_proj: projection * Mat4::look_at_rh(eye, aim, up),
+                        view_proj: projection * view_matrix,
+                        view_matrix,
+                        projection_matrix: projection,
                         eye,
                         forward: direction,
                         right,
@@ -140,8 +145,11 @@ pub(super) fn resolve_viewport_camera(scene: &Scene, opts: &RenderOptions) -> Re
                 };
                 let right = direction.cross(up).normalized_or(Vec3::X);
                 let ortho_up = right.cross(direction).normalized_or(Vec3::Z);
+                let view_matrix = Mat4::look_at_rh(eye, aim, up);
                 return ResolvedCamera {
-                    view_proj: projection * Mat4::look_at_rh(eye, aim, up),
+                    view_proj: projection * view_matrix,
+                    view_matrix,
+                    projection_matrix: projection,
                     eye,
                     forward: direction,
                     right,
@@ -205,6 +213,8 @@ pub(super) fn resolve_viewport_camera(scene: &Scene, opts: &RenderOptions) -> Re
     let ortho_up = right.cross(forward).normalized_or(Vec3::Z);
     ResolvedCamera {
         view_proj: proj_mat * view_mat,
+        view_matrix: view_mat,
+        projection_matrix: proj_mat,
         eye,
         forward,
         right,

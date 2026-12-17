@@ -239,12 +239,13 @@ impl Importer<'_> {
                         continue;
                     }
                     let ids = [vertices[a], vertices[b], vertices[c]];
+                    let has_uv = a < coords.len() && b < coords.len() && c < coords.len();
                     let uvs = [a, b, c].map(|i| {
                         coords
                             .get(i)
                             .map_or(Vec2::ZERO, |[u, v]| Vec2::new(*u, 1.0 - v))
                     });
-                    mesh.add_face_with_uvs(&ids, &uvs, slot, true)
+                    mesh.add_face_with_optional_uvs(&ids, has_uv.then_some(&uvs[..]), slot, true)
                         .map_err(|e| format!("Invalid GLB face: {e:?}"))?;
                 }
             }

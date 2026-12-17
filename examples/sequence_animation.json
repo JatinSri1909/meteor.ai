@@ -1,0 +1,109 @@
+[
+  {
+    "name": "add_primitive",
+    "arguments": {
+      "type": "plane",
+      "name": "Floor",
+      "size": 8.0,
+      "location": [0.0, 0.0, 0.0]
+    }
+  },
+  {
+    "name": "add_primitive",
+    "arguments": {
+      "type": "cube",
+      "name": "HeroCube",
+      "size": 1.2,
+      "location": [-1.5, 0.0, 0.6]
+    }
+  },
+  {
+    "name": "set_material",
+    "arguments": {
+      "material_name": "HeroMat",
+      "base_color": [0.85, 0.32, 0.22, 1.0],
+      "roughness": 0.35,
+      "metallic": 0.15,
+      "assign_to_object": "HeroCube"
+    }
+  },
+  {
+    "name": "add_light",
+    "arguments": {
+      "name": "KeySun",
+      "light_kind": "sun",
+      "rotation_deg": [45.0, 0.0, 35.0],
+      "energy": 3.0
+    }
+  },
+  {
+    "name": "add_camera",
+    "arguments": {
+      "name": "MainCam",
+      "location": [4.5, -5.5, 3.2],
+      "target": [0.0, 0.0, 0.6],
+      "fov_deg": 40.0,
+      "set_active": true
+    }
+  },
+  {
+    "name": "animation_ops",
+    "arguments": {
+      "operation": "insert_keyframe",
+      "target": { "kind": "object_location", "object": "HeroCube" },
+      "frame": 1.0,
+      "value": [-1.5, 0.0, 0.6]
+    }
+  },
+  {
+    "name": "animation_ops",
+    "arguments": {
+      "operation": "insert_keyframe",
+      "target": { "kind": "object_location", "object": "HeroCube" },
+      "frame": 12.0,
+      "value": [1.5, 0.0, 0.6]
+    }
+  },
+  {
+    "name": "animation_ops",
+    "arguments": {
+      "operation": "insert_keyframe",
+      "target": { "kind": "object_rotation", "object": "HeroCube" },
+      "frame": 1.0,
+      "value": [0.0, 0.0, 0.0]
+    }
+  },
+  {
+    "name": "animation_ops",
+    "arguments": {
+      "operation": "insert_keyframe",
+      "target": { "kind": "object_rotation", "object": "HeroCube" },
+      "frame": 12.0,
+      "value": [0.0, 0.0, 90.0]
+    }
+  },
+  {
+    "name": "set_render_settings",
+    "arguments": {
+      "lighting": true,
+      "shadows": true
+    }
+  },
+  {
+    "name": "render_sequence",
+    "arguments": {
+      "mode": "animation",
+      "engine": "raster",
+      "view": "camera",
+      "width": 320,
+      "height": 240,
+      "frame_start": 1.0,
+      "frame_end": 12.0,
+      "step": 2.0,
+      "passes": ["beauty", "object_id", "depth"],
+      "outputs": ["frames", "sheet", "gif"],
+      "output_dir": "target/sequence_animation",
+      "overwrite": true
+    }
+  }
+]

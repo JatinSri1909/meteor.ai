@@ -454,7 +454,10 @@ pub fn mcp_tool_definitions() -> Value {
                     "show_axes": { "type": "boolean" },
                     "cavity": { "type": "boolean" },
                     "rim_shading": { "type": "boolean" },
-                    "save_path": { "type": "string" }
+                    "save_path": { "type": "string" },
+                    "passes": { "type": "array", "items": { "type": "string", "enum": ["beauty", "object_id", "depth", "normal", "albedo", "roughness", "uv"] } },
+                    "output_dir": { "type": "string" },
+                    "include_stats": { "type": "boolean" }
                 }
             }
         }),
@@ -663,5 +666,6 @@ pub fn mcp_tool_definitions() -> Value {
     references::register(&mut definitions);
     production::register(&mut definitions);
     rigging::register(&mut definitions);
+    render_jobs::register(&mut definitions);
     Value::Array(definitions)
 }

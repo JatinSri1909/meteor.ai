@@ -1,0 +1,75 @@
+[
+  {
+    "name": "add_primitive",
+    "arguments": {
+      "type": "torus",
+      "name": "SculptTorus",
+      "major_radius": 1.0,
+      "minor_radius": 0.35,
+      "location": [0.0, 0.0, 0.5]
+    }
+  },
+  {
+    "name": "add_primitive",
+    "arguments": {
+      "type": "uv_sphere",
+      "name": "CenterOrb",
+      "radius": 0.45,
+      "location": [0.0, 0.0, 0.5]
+    }
+  },
+  {
+    "name": "set_material",
+    "arguments": {
+      "material_name": "CopperMat",
+      "base_color": [0.88, 0.52, 0.34, 1.0],
+      "metallic": 0.85,
+      "roughness": 0.25,
+      "assign_to_object": "SculptTorus"
+    }
+  },
+  {
+    "name": "set_material",
+    "arguments": {
+      "material_name": "CeramicMat",
+      "base_color": [0.22, 0.58, 0.78, 1.0],
+      "metallic": 0.0,
+      "roughness": 0.4,
+      "assign_to_object": "CenterOrb"
+    }
+  },
+  {
+    "name": "add_light",
+    "arguments": {
+      "name": "StudioKey",
+      "light_kind": "sun",
+      "rotation_deg": [50.0, 0.0, 40.0],
+      "energy": 2.8
+    }
+  },
+  {
+    "name": "set_render_settings",
+    "arguments": {
+      "lighting": true,
+      "shadows": true
+    }
+  },
+  {
+    "name": "render_sequence",
+    "arguments": {
+      "mode": "turntable",
+      "engine": "raster",
+      "width": 320,
+      "height": 320,
+      "views": 12,
+      "start_angle": 0.0,
+      "sweep": 360.0,
+      "elevation": 20.0,
+      "output_fps": 6.0,
+      "passes": ["beauty", "object_id", "depth"],
+      "outputs": ["frames", "sheet", "gif"],
+      "output_dir": "target/sequence_turntable",
+      "overwrite": true
+    }
+  }
+]

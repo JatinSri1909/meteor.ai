@@ -151,3 +151,30 @@ Run `python tests/path-tracing-benchmark.py --bin target/release/meteor.exe` on 
 On the local AMD Radeon Vulkan adapter, ten warm requests had a median of **2.17 s** and a p95 of **2.31 s**. The cold CLI run took **9.93 s**. A representative warm request spent approximately 5 ms preparing the scene, 5 ms packing GPU data, 1.03 s in the trace pass, 42 ms filtering, 3 ms converting to RGBA, and 32 ms encoding PNG. The measured interval from GPU submission through readback was about 2.10 s and includes the compute passes. The one-second end-to-end target remains open.
 
 In a separate 128 × 128 studio comparison against a 256-sample CPU render, GPU denoising reduced normalized RGB mean absolute error from 0.0935 to 0.0448 at four samples, from 0.0745 to 0.0417 at eight samples, and from 0.0491 to 0.0366 at 32 samples.
+
+## Diagnostic passes and sequence rendering
+
+### Diagnostic passes
+
+Pass `passes` to `set_render_settings` (undoable scene default) or `render_viewport` (per-request override leaving scene state and revision unchanged). Supported pass names are `beauty`, `object_id`, `depth`, `normal`, `albedo`, `roughness`, and `uv`. Beauty-only requests skip all diagnostic tracing and preserve identical PNG output and `/api/render.png` / `compare_reference` behavior. Quad views are rejected for diagnostic passes.
+
+Diagnostic passes run a deterministic CPU visibility pass against evaluated meshes using the exact resolved camera, clip planes, and resolution:
+
+- `object_id`: tightly packed little-endian `u32` (0 = background; IDs assigned in sorted object-name order before visibility filtering and frozen across a sequence).
+- `depth`: `f32` positive distance along camera forward from the eye plane in scene units (0 = background).
+- `normal`: `f32 × 3` unit world shading normal oriented toward the viewer.
+- `albedo`: `f32 × 3` linear base RGB before illumination, emission, and tone mapping.
+- `roughness`: `f32` scalar in `[0, 1]`.
+- `uv`: `f32 × 2` interpolated mesh UV before slot transforms and wrapping, paired with `uv_valid` (`u8`) to distinguish `(0, 0)` from missing UVs. When neither `depth` nor `object_id` is requested, a `coverage` (`u8`) mask is also written.
+
+Bundles write a versioned `manifest.json` (`schema_version: 1`) recording camera matrices, pass descriptors, object ID table, and optional per-object visibility statistics (`pixel_count`, `bbox_px`, `depth_range`). Managed bundles are served via `/api/renders/<render_id>/<artifact>` using opaque IDs and allowlisted filenames (capped at 64 retained managed bundles with oldest inactive eviction).
+
+### Animation and turntable sequences
+
+Use `render_sequence` (with `mode: "animation"` or `mode: "turntable"`), `get_render_job`, `cancel_render_job`, and `get_media_capabilities` to render multi-frame sequences on an isolated scene snapshot:
+
+- **Animation mode**: schedules `frame_start..=frame_end` with fractional or negative frame support and `step`, defaulting `output_fps` to `timeline_fps / step`, deriving deterministic per-frame seeds, and leaving existing non-empty `output_dir` untouched unless `overwrite: true`.
+- **Turntable mode**: freezes animation at `frame` (defaulting to current frame), fits the subject bounding sphere once, and orbits world Z at fixed elevation without mutating live camera objects. Full 360° loops use `start_angle + i * sweep / views` (no duplicate seam frame); partial sweeps include both endpoints when `views >= 2`; explicit `angles` lists are also supported.
+- **Review outputs**: `frames` (numbered PNGs + optional diagnostic sidecars), `sheet` (paginated labeled contact sheets up to 4096×4096), `gif` (streaming looping animated GIF with cumulative centisecond timing), and `mp4` (H.264 YUV420p piped to `ffmpeg`, with odd-dimension padding and `mp4_display_crop` metadata; `get_media_capabilities` / `GET /api/media-capabilities` probes `ffmpeg` + `libx264` upfront).
+
+`render_sequence` runs as a cancellable background job over HTTP/MCP (up to 2 concurrent jobs, writing partial `manifest.json` on cancellation), executes synchronously through final encoding in `meteor exec` (see `examples/sequence_animation.json` and `examples/sequence_turntable.json`), and is excluded from `execute_batch`.

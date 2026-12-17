@@ -87,6 +87,18 @@ pub fn render_path_traced(
     view: &RenderOptions,
     options: PathTraceOptions,
 ) -> Result<PathTraceOutput, String> {
+    render_path_traced_cancellable(scene, view, options, None)
+}
+
+pub fn render_path_traced_cancellable(
+    scene: &Scene,
+    view: &RenderOptions,
+    options: PathTraceOptions,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<PathTraceOutput, String> {
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+        return Err("Render cancelled".into());
+    }
     if view.view == CameraView::Quad || view.shading != ShadingMode::Solid {
         return Err("Path tracing requires a single view and solid shading".into());
     }
@@ -143,6 +155,9 @@ pub fn render_path_traced(
         let mut prep_ms = 0.0;
 
         for step in 0..time_steps {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err("Render cancelled".into());
+            }
             let spp = base_spp + u32::from(step < rem_spp);
             if spp == 0 {
                 continue;
@@ -170,6 +185,7 @@ pub fn render_path_traced(
                 step_opts,
                 workers,
                 &fog_step_limited,
+                cancel,
                 &mut step_pixels,
                 |pixel| pixel,
             );
@@ -246,6 +262,7 @@ pub fn render_path_traced(
                     options,
                     workers,
                     &fog_step_limited,
+                    cancel,
                     &mut pixels,
                     |pixel| pixel,
                 );
@@ -264,11 +281,15 @@ pub fn render_path_traced(
                     exposure,
                     workers,
                     &fog_step_limited,
+                    cancel,
                 )
             }
         });
         (pixels, preparation_ms, options.samples, 1)
     };
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+        return Err("Render cancelled".into());
+    }
     studio.ao = 0.0;
     crate::postfx::finish(&studio, &mut pixels, &[], w, h);
     let png_start = std::time::Instant::now();
@@ -296,6 +317,7 @@ fn render_pixels(
     exposure: f32,
     workers: usize,
     fog_step_limited: &std::sync::atomic::AtomicBool,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Vec<u8> {
     let mut pixels = vec![[0; 4]; w * h];
     trace_pixels(
@@ -306,6 +328,7 @@ fn render_pixels(
         options,
         workers,
         fog_step_limited,
+        cancel,
         &mut pixels,
         |pixel| rgba(pixel.color, exposure),
     );
@@ -328,6 +351,7 @@ fn trace_pixels<T: Send>(
     options: PathTraceOptions,
     workers: usize,
     fog_step_limited: &std::sync::atomic::AtomicBool,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
     pixels: &mut [T],
     finish: impl Fn(Pixel) -> T + Sync,
 ) {
@@ -340,12 +364,22 @@ fn trace_pixels<T: Send>(
             scope.spawn(move || {
                 let mut scratch = GraphScratch::new();
                 for (offset, pixel) in output.iter_mut().enumerate() {
+                    if offset & 15 == 0
+                        && cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+                    {
+                        return;
+                    }
                     let index = block * rows * w + offset;
                     let mut rng = Rng(((options.seed as u64) << 32) | index as u64);
                     let mut sum = Vec3::ZERO;
                     let mut guide = Guide::default();
                     let mut luminance_square = 0.0;
                     for sample in 0..options.samples {
+                        if sample & 7 == 0
+                            && cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+                        {
+                            return;
+                        }
                         let x =
                             2.0 * (index % w) as f32 / w as f32 + 2.0 * rng.next() / w as f32 - 1.0;
                         let y =
@@ -898,10 +932,12 @@ mod tests {
             seed: 42,
             ..PathTraceOptions::default()
         };
-        let serial = render_pixels(&world, &camera, inverse, 17, 13, settings, 1.0, 1, &limited);
+        let serial = render_pixels(
+            &world, &camera, inverse, 17, 13, settings, 1.0, 1, &limited, None,
+        );
         assert_eq!(
             serial,
-            render_pixels(&world, &camera, inverse, 17, 13, settings, 1.0, 4, &limited)
+            render_pixels(&world, &camera, inverse, 17, 13, settings, 1.0, 4, &limited, None)
         );
         assert_ne!(
             serial,
@@ -917,7 +953,8 @@ mod tests {
                 },
                 1.0,
                 4,
-                &limited
+                &limited,
+                None,
             )
         );
     }

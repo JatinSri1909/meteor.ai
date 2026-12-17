@@ -70,13 +70,40 @@ impl BMesh {
 
     pub fn add_face(&mut self, verts: &[VertId]) -> Result<FaceId, String> {
         let uvs = vec![Vec2::ZERO; verts.len()];
-        self.add_face_with_uvs(verts, &uvs, 0, false)
+        self.add_face_inner(verts, &uvs, false, 0, false)
     }
 
     pub fn add_face_with_uvs(
         &mut self,
         verts: &[VertId],
         uvs: &[Vec2],
+        material_index: usize,
+        smooth: bool,
+    ) -> Result<FaceId, String> {
+        self.add_face_inner(verts, uvs, true, material_index, smooth)
+    }
+
+    pub fn add_face_with_optional_uvs(
+        &mut self,
+        verts: &[VertId],
+        uvs: Option<&[Vec2]>,
+        material_index: usize,
+        smooth: bool,
+    ) -> Result<FaceId, String> {
+        match uvs {
+            Some(coords) => self.add_face_inner(verts, coords, true, material_index, smooth),
+            None => {
+                let zeros = vec![Vec2::ZERO; verts.len()];
+                self.add_face_inner(verts, &zeros, false, material_index, smooth)
+            }
+        }
+    }
+
+    fn add_face_inner(
+        &mut self,
+        verts: &[VertId],
+        uvs: &[Vec2],
+        has_uv: bool,
         material_index: usize,
         smooth: bool,
     ) -> Result<FaceId, String> {
@@ -130,6 +157,7 @@ impl BMesh {
                 edge: eid,
                 face: fid,
                 uv: uvs[i],
+                has_uv,
             });
             self.edge_mut(eid).unwrap().loops.push(lid);
             face_loops.push(lid);
@@ -352,6 +380,10 @@ impl BMesh {
             let pos_in_face = face.loops.iter().position(|&x| x == lid).unwrap();
             let next_lid = face.loops[(pos_in_face + 1) % face.loops.len()];
             let next_uv = self.loop_data(next_lid).map(|x| x.uv).unwrap_or(lp.uv);
+            let next_has_uv = self
+                .loop_data(next_lid)
+                .map(|x| x.has_uv)
+                .unwrap_or(lp.has_uv);
 
             let forward = lp.vert == edge.v1;
             let (first_edge, second_edge) = if forward { (e_a, e_b) } else { (e_b, e_a) };
@@ -367,6 +399,7 @@ impl BMesh {
                 edge: second_edge,
                 face: fid,
                 uv: mid_uv,
+                has_uv: lp.has_uv && next_has_uv,
             });
             self.edge_mut(second_edge).unwrap().loops.push(new_lid);
             self.face_mut(fid)

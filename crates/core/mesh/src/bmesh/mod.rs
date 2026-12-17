@@ -61,12 +61,18 @@ impl BMEdge {
     }
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BMLoop {
     pub vert: VertId,
     pub edge: EdgeId,
     pub face: FaceId,
     pub uv: Vec2,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_uv: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,8 +118,10 @@ pub struct RenderMesh {
     pub source_vert_ids: Vec<u32>,
     pub indices: Vec<u32>,
     pub material_indices: Vec<usize>, // per-triangle material index
-    pub face_selected: Vec<bool>,     // per-triangle face selection flag
-    pub wire_edges: Vec<[u32; 2]>,    // pairs of indices into `wire_positions`
+    pub face_selected: Vec<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub face_has_uv: Vec<bool>, // per-triangle face selection flag
+    pub wire_edges: Vec<[u32; 2]>, // pairs of indices into `wire_positions`
     pub wire_positions: Vec<[f32; 3]>,
     pub wire_selected: Vec<bool>, // per wire_edge selection flag
     pub vert_positions: Vec<[f32; 3]>,

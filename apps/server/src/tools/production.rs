@@ -37,6 +37,9 @@ pub(super) fn batch(scene: &mut Scene, args: &Value) -> Result<ToolOutput, Strin
                 | "checkpoint"
                 | "export_model"
                 | "render_viewport"
+                | "render_sequence"
+                | "get_render_job"
+                | "cancel_render_job"
                 | "compare_reference"
         ) {
             return Err(format!("Run {name} outside the scene transaction"));
@@ -491,6 +494,9 @@ pub(super) fn dispatch(scene: &mut Scene, name: &str, args: Value) -> Result<Too
                             .hdr_environment
                             .get_or_insert_with(HdrEnvironment::default);
                         env.exposure = exp as f32;
+                    }
+                    if let Some(passes) = render_jobs::parse_passes_arg(&args)? {
+                        settings.passes = passes;
                     }
                 }
             }
@@ -967,5 +973,5 @@ pub(super) fn register(definitions: &mut Vec<Value>) {
         }),
         &[],
     );
-    tool("set_render_settings","Enable scene lights, shadow maps, screen-space ambient occlusion (0..1), bloom (0..4), pixel blocks (0..64), HDR exposure, and motion blur (shutter_frames, motion_samples).",json!({"lighting":boolean,"shadows":boolean,"ao":number,"bloom":number,"pixel_size":integer,"exposure":number,"shutter_frames":number,"motion_samples":integer}),&[]);
+    tool("set_render_settings","Enable scene lights, shadow maps, screen-space ambient occlusion (0..1), bloom (0..4), pixel blocks (0..64), HDR exposure, motion blur (shutter_frames, motion_samples), and default diagnostic render passes.",json!({"lighting":boolean,"shadows":boolean,"ao":number,"bloom":number,"pixel_size":integer,"exposure":number,"shutter_frames":number,"motion_samples":integer,"passes":{"type":"array","items":{"type":"string","enum":["beauty","object_id","depth","normal","albedo","roughness","uv"]}}}),&[]);
 }

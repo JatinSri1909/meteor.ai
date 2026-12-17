@@ -135,6 +135,7 @@ pub fn import_obj_into_scene(
             "f" => {
                 let mut f_verts = Vec::new();
                 let mut f_uvs = Vec::new();
+                let mut face_has_uv = true;
                 for tok in parts {
                     let comps: Vec<&str> = tok.split('/').collect();
                     if let Ok(vi_raw) = comps[0].parse::<isize>() {
@@ -149,7 +150,7 @@ pub fn import_obj_into_scene(
                                 .or_insert_with(|| current_bm.add_vert(pos));
                             f_verts.push(bmv);
 
-                            let uv = comps
+                            let uv_opt = comps
                                 .get(1)
                                 .and_then(|s| s.parse::<isize>().ok())
                                 .and_then(|ti_raw| {
@@ -159,14 +160,23 @@ pub fn import_obj_into_scene(
                                         (uvs.len() as isize + ti_raw) as usize
                                     };
                                     uvs.get(ti).copied()
-                                })
-                                .unwrap_or(Vec2::ZERO);
-                            f_uvs.push(uv);
+                                });
+                            if let Some(uv) = uv_opt {
+                                f_uvs.push(uv);
+                            } else {
+                                face_has_uv = false;
+                                f_uvs.push(Vec2::ZERO);
+                            }
                         }
                     }
                 }
                 if f_verts.len() >= 3 {
-                    let _ = current_bm.add_face_with_uvs(&f_verts, &f_uvs, 0, false);
+                    let _ = current_bm.add_face_with_optional_uvs(
+                        &f_verts,
+                        face_has_uv.then_some(f_uvs.as_slice()),
+                        0,
+                        false,
+                    );
                 }
             }
             _ => {}

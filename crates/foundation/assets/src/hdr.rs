@@ -67,6 +67,51 @@ impl CameraOptics {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RenderPass {
+    Beauty,
+    ObjectId,
+    Depth,
+    Normal,
+    Albedo,
+    Roughness,
+    Uv,
+}
+
+impl RenderPass {
+    pub fn parse(name: &str) -> Result<Self, String> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "beauty" => Ok(Self::Beauty),
+            "object_id" => Ok(Self::ObjectId),
+            "depth" => Ok(Self::Depth),
+            "normal" => Ok(Self::Normal),
+            "albedo" => Ok(Self::Albedo),
+            "roughness" => Ok(Self::Roughness),
+            "uv" => Ok(Self::Uv),
+            other => Err(format!(
+                "Unknown render pass '{other}'. Expected one of: beauty, object_id, depth, normal, albedo, roughness, uv"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Beauty => "beauty",
+            Self::ObjectId => "object_id",
+            Self::Depth => "depth",
+            Self::Normal => "normal",
+            Self::Albedo => "albedo",
+            Self::Roughness => "roughness",
+            Self::Uv => "uv",
+        }
+    }
+
+    pub fn is_diagnostic(self) -> bool {
+        self != Self::Beauty
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VolumetricFog {
@@ -450,6 +495,8 @@ pub struct Studio {
     pub motion_samples: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fog: Option<VolumetricFog>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passes: Vec<RenderPass>,
 }
 
 impl Default for Studio {
@@ -466,6 +513,7 @@ impl Default for Studio {
             shutter_frames: 0.0,
             motion_samples: default_motion_samples(),
             fog: None,
+            passes: Vec::new(),
         }
     }
 }
