@@ -308,6 +308,30 @@ export function rebuildThreeScene(payload, { syncModeAndGizmoUI, partial = false
       retain('bones:' + obj.name, null, JSON.stringify([obj.armature, obj.world_matrix, obj.is_active]),
         () => buildArmatureGroup(obj));
     }
+    if (!appState.viewMode && obj.kind === 'camera' && obj.camera?.optics?.f_stop != null && !obj.camera?.ortho_height) {
+      const opt = obj.camera.optics;
+      const fd = opt.focus_distance || 5.0;
+      const fov = obj.camera.fov_deg || 45.0;
+      retain('focus:' + obj.name, null, JSON.stringify([fd, fov, obj.world_matrix, obj.is_active]), () => {
+        const group = new THREE.Group();
+        const halfH = fd * Math.tan((fov * Math.PI / 180) * 0.5);
+        const halfW = halfH * 1.333;
+        const pts = [
+          new THREE.Vector3(-halfW, -halfH, -fd),
+          new THREE.Vector3(halfW, -halfH, -fd),
+          new THREE.Vector3(halfW, halfH, -fd),
+          new THREE.Vector3(-halfW, halfH, -fd),
+          new THREE.Vector3(-halfW, -halfH, -fd),
+        ];
+        const geo = new THREE.BufferGeometry().setFromPoints(pts);
+        const mat = new THREE.LineBasicMaterial({ color: obj.is_active ? 0x22d3ee : 0x64748b });
+        group.add(new THREE.Line(geo, mat));
+        group.matrixAutoUpdate = false;
+        group.matrix.copy(matrixFromColumns(obj.world_matrix));
+        group.matrixWorldNeedsUpdate = true;
+        return group;
+      });
+    }
     const rm = obj.render_mesh;
     if (!rm) continue;
     obj.materials = obj.materials.map(m => payload.materials[m.name] || m);

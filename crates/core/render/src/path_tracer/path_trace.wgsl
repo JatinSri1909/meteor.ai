@@ -486,15 +486,20 @@ fn trace_image(@builtin(global_invocation_id) invocation: vec3<u32>) {
         let far4 = config.inverse*vec4(xy,1.0,1.0);
         var o = near4.xyz/near4.w;
         var d = far4.xyz/far4.w-o;
-        let max_dist = length(d);
+        var max_dist = length(d);
         var dir = normalize(d);
         if config.lens_eye.w > 0.0 && config.lens_right.w > 0.0 {
             let cos_theta = max(dot(dir, config.lens_forward.xyz), 1e-6);
             let focus_point = config.lens_eye.xyz + dir * (config.lens_right.w / cos_theta);
             let r = config.lens_eye.w * sqrt(random(&rng));
             let theta = 2.0 * PI * random(&rng);
-            o = config.lens_eye.xyz + config.lens_right.xyz * (r * cos(theta)) + config.lens_up.xyz * (r * sin(theta));
-            dir = normalize(focus_point - o);
+            let lens_o = config.lens_eye.xyz + config.lens_right.xyz * (r * cos(theta)) + config.lens_up.xyz * (r * sin(theta));
+            dir = normalize(focus_point - lens_o);
+            let cos_dir = max(dot(dir, config.lens_forward.xyz), 1e-6);
+            let t_near = max(config.lens_up.w / cos_dir, 0.0);
+            let t_far = max(config.lens_forward.w / cos_dir, t_near + 1e-4);
+            o = lens_o + dir * t_near;
+            max_dist = t_far - t_near;
         }
         var guide = Guide(vec4(0.0),vec4(0.0));
         let value = integrate(o,dir,max_dist,&rng,&guide);

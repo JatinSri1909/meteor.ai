@@ -1032,3 +1032,261 @@ fn combined_scene_chipped_paint_motion_blur_dof_and_volumetric_fog() {
     let (_, _, rgb_combined) = decode_rgb(&combined.png);
     assert!(mean_luma(&rgb_combined) > 0.01);
 }
+
+#[test]
+fn regression_fog_attenuates_direct_surface_lighting() {
+    let mut scene = Scene::new();
+    scene.data.render.lighting = true;
+    scene.add_primitive(
+        Some("Floor"),
+        &PrimitiveSpec::Plane { size: 6.0 },
+        [0.0, 0.0, 0.0],
+        [0.0; 3],
+        [1.0; 3],
+    );
+    scene.add_light(
+        Some("Sun"),
+        LightKind::Sun,
+        [0.0, 0.0, 5.0],
+        [0.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0],
+        4.0,
+    );
+    scene.data.render.hdr_environment = Some(HdrEnvironment {
+        zenith_color: [0.0; 3],
+        horizon_color: [0.0; 3],
+        ground_color: [0.0; 3],
+        sun_color: [0.0; 3],
+        intensity: 0.0,
+        ..HdrEnvironment::default()
+    });
+    scene.data.render.camera = Some(Camera {
+        eye: [0.0, -3.0, 2.0],
+        target: [0.0, 0.0, 0.0],
+        ortho_height: None,
+        fov_deg: 45.0,
+        optics: None,
+    });
+    let view = RenderOptions {
+        width: 128,
+        height: 128,
+        view: CameraView::Camera,
+        shading: ShadingMode::Solid,
+        ..RenderOptions::default()
+    };
+    let pt = PathTraceOptions {
+        samples: 8,
+        max_bounces: 2,
+        seed: 2,
+        backend: PathTraceBackend::Cpu,
+        denoise: false,
+    };
+    let clear = render_path_traced(&scene, &view, pt).expect("clear");
+    let (_, _, rgb_clear) = decode_rgb(&clear.png);
+
+    // Zero-albedo absorbing fog must attenuate BOTH camera ray and direct-light shadow ray
+    scene.data.render.fog = Some(VolumetricFog {
+        enabled: true,
+        extinction: 0.25,
+        albedo: [0.0, 0.0, 0.0],
+        anisotropy: 0.0,
+        max_distance: 10.0,
+        heterogeneous: false,
+        ..VolumetricFog::default()
+    });
+    let dense = render_path_traced(&scene, &view, pt).expect("dense fog");
+    let (_, _, rgb_dense) = decode_rgb(&dense.png);
+    assert!(
+        mean_luma(&rgb_dense) < mean_luma(&rgb_clear) * 0.45,
+        "direct surface lighting must be attenuated by fog (clear={}, dense={})",
+        mean_luma(&rgb_clear),
+        mean_luma(&rgb_dense)
+    );
+}
+
+#[test]
+fn regression_sparse_emissive_led_and_glb_orm_resolution_and_color_factor() {
+    // 1. Single lit pixel in 32x32 black texture must not vanish from light distribution
+    let mut rgba = vec![0u8; 32 * 32 * 4];
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px[3] = 255;
+    }
+    let led = (32 + 1) * 4;
+    rgba[led] = 255;
+    rgba[led + 1] = 255;
+    rgba[led + 2] = 255;
+    let mat = Material {
+        name: "SparseLed".into(),
+        emissive_map: Some(ProceduralTexture::Image {
+            width: 32,
+            height: 32,
+            rgba: rgba.into(),
+        }),
+        ..Material::default()
+    };
+    assert!(
+        mat.estimated_emissive_luminance() > 0.0,
+        "single lit pixel must produce positive emissive weight"
+    );
+
+    // 2. ORM baking picks maximum resolution (4x4 over 2x2) and GLB preserves base-color RGB multiplier
+    let tex_2x2 = ProceduralTexture::Image {
+        width: 2,
+        height: 2,
+        rgba: vec![200u8; 2 * 2 * 4].into(),
+    };
+    let tex_4x4 = ProceduralTexture::Image {
+        width: 4,
+        height: 4,
+        rgba: vec![128u8; 4 * 4 * 4].into(),
+    };
+    let mut m = Material {
+        name: "MultiRes".into(),
+        texture: Some(tex_2x2.clone()),
+        ao_map: Some(tex_2x2),
+        roughness_map: Some(tex_4x4),
+        ..Material::default()
+    };
+    m.set_slot_config(
+        TextureSlot::Color,
+        TextureSlotConfig {
+            color_multiplier: Some([0.5, 0.25, 0.75]),
+            ..TextureSlotConfig::default()
+        },
+    );
+    let orm_png = m.bake_orm_png(256).expect("orm png");
+    let (w, h, _) = decode_rgb(&orm_png);
+    assert_eq!((w, h), (4, 4), "ORM bake must use max image resolution");
+
+    let mut s = Scene::new();
+    let cube = s.add_primitive(
+        Some("C"),
+        &PrimitiveSpec::Cube { size: 1.0 },
+        [0.0; 3],
+        [0.0; 3],
+        [1.0; 3],
+    );
+    s.data.materials.insert("MultiRes".into(), m);
+    s.find_object_mut(&cube).unwrap().materials = vec!["MultiRes".into()];
+    let glb = export_glb_bytes(&s).expect("export glb");
+    let mut re = Scene::new();
+    import_glb_into_scene(&mut re, &glb).expect("import glb");
+    let imp = re
+        .data
+        .materials
+        .values()
+        .find(|m| m.name.starts_with("MultiRes"))
+        .unwrap();
+    let cm = imp
+        .slot_config(TextureSlot::Color)
+        .color_multiplier
+        .expect("preserved baseColorFactor RGB");
+    assert!(
+        (cm[0] - 0.5).abs() < 1e-3 && (cm[1] - 0.25).abs() < 1e-3 && (cm[2] - 0.75).abs() < 1e-3
+    );
+}
+
+#[test]
+fn regression_rasterizer_graph_uses_local_object_coordinates() {
+    let build = |offset_x: f32| {
+        let mut scene = Scene::new();
+        let cube = scene.add_primitive(
+            Some("Obj"),
+            &PrimitiveSpec::Cube { size: 1.0 },
+            [offset_x, 0.0, 0.0],
+            [0.0; 3],
+            [1.0; 3],
+        );
+        let mut mat = Material {
+            name: "LocalPos".into(),
+            ..Material::default()
+        };
+        mat.graph = Some(MaterialGraph {
+            nodes: vec![
+                ShaderNode {
+                    id: "g".into(),
+                    kind: ShaderNodeKind::Geometry,
+                },
+                ShaderNode {
+                    id: "n".into(),
+                    kind: ShaderNodeKind::Noise {
+                        scale: 5.0,
+                        octaves: 3,
+                        roughness: 0.5,
+                        seed: 13,
+                    },
+                },
+                ShaderNode {
+                    id: "r".into(),
+                    kind: ShaderNodeKind::ColorRamp {
+                        interpolation: RampInterpolation::Linear,
+                        stops: vec![
+                            ColorRampStop {
+                                position: 0.2,
+                                color: [0.1, 0.2, 0.8],
+                                alpha: 1.0,
+                            },
+                            ColorRampStop {
+                                position: 0.8,
+                                color: [0.9, 0.3, 0.1],
+                                alpha: 1.0,
+                            },
+                        ],
+                    },
+                },
+                ShaderNode {
+                    id: "out".into(),
+                    kind: ShaderNodeKind::SurfaceOutput,
+                },
+            ],
+            links: vec![
+                ShaderLink {
+                    from_node: "g".into(),
+                    from_socket: "position".into(),
+                    to_node: "n".into(),
+                    to_socket: "vector".into(),
+                },
+                ShaderLink {
+                    from_node: "n".into(),
+                    from_socket: "fac".into(),
+                    to_node: "r".into(),
+                    to_socket: "fac".into(),
+                },
+                ShaderLink {
+                    from_node: "r".into(),
+                    from_socket: "color".into(),
+                    to_node: "out".into(),
+                    to_socket: "base_color".into(),
+                },
+            ],
+        });
+        scene.data.materials.insert("LocalPos".into(), mat);
+        scene.find_object_mut(&cube).unwrap().materials = vec!["LocalPos".into()];
+        scene.data.render.camera = Some(Camera {
+            eye: [offset_x, -3.0, 0.5],
+            target: [offset_x, 0.0, 0.0],
+            ortho_height: None,
+            fov_deg: 45.0,
+            optics: None,
+        });
+        let view = RenderOptions {
+            width: 128,
+            height: 128,
+            view: CameraView::Camera,
+            shading: ShadingMode::Solid,
+            show_grid: false,
+            show_axes: false,
+            show_selection: false,
+            ..RenderOptions::default()
+        };
+        let png = meteor::renderer::render_scene_png(&scene, &view);
+        decode_rgb(&png).2
+    };
+    let a = build(0.0);
+    let b = build(7.5);
+    assert!(
+        mae(&a, &b) < 1e-4,
+        "local object-space shader pattern must not shift when object translates (mae={})",
+        mae(&a, &b)
+    );
+}

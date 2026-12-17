@@ -248,6 +248,7 @@ pub fn render_scene_png(scene: &Scene, opts: &RenderOptions) -> Vec<u8> {
 struct TransparentTri<'a> {
     depth: f32,
     pts: [Vec3; 3],
+    local_pts: [Vec3; 3],
     norms: [Vec3; 3],
     uvs: [Vec2; 3],
     masks: [f32; 3],
@@ -338,6 +339,15 @@ fn render_single_view(scene: &Scene, opts: &RenderOptions) -> Framebuffer {
     let default_mat = Material::default();
     let hdr_env = studio.hdr_environment.as_ref();
     let mut transparent_tris: Vec<TransparentTri<'_>> = Vec::new();
+    let compiled_graphs: std::collections::HashMap<
+        *const Material,
+        Option<assets::shader_graph::CompiledGraph>,
+    > = scene
+        .data
+        .materials
+        .values()
+        .map(|m| (std::ptr::from_ref(m), m.compile_graph().ok().flatten()))
+        .collect();
 
     for obj in scene
         .data
@@ -366,9 +376,12 @@ fn render_single_view(scene: &Scene, opts: &RenderOptions) -> Framebuffer {
                 let i1 = rm.indices[t * 3 + 1] as usize;
                 let i2 = rm.indices[t * 3 + 2] as usize;
 
-                let p0 = wm.transform_point(Vec3::from_array(rm.positions[i0]));
-                let p1 = wm.transform_point(Vec3::from_array(rm.positions[i1]));
-                let p2 = wm.transform_point(Vec3::from_array(rm.positions[i2]));
+                let lp0 = Vec3::from_array(rm.positions[i0]);
+                let lp1 = Vec3::from_array(rm.positions[i1]);
+                let lp2 = Vec3::from_array(rm.positions[i2]);
+                let p0 = wm.transform_point(lp0);
+                let p1 = wm.transform_point(lp1);
+                let p2 = wm.transform_point(lp2);
 
                 let n0 = wm.transform_normal(Vec3::from_array(rm.normals[i0]));
                 let n1 = wm.transform_normal(Vec3::from_array(rm.normals[i1]));
@@ -396,6 +409,7 @@ fn render_single_view(scene: &Scene, opts: &RenderOptions) -> Framebuffer {
                     transparent_tris.push(TransparentTri {
                         depth,
                         pts: [p0, p1, p2],
+                        local_pts: [lp0, lp1, lp2],
                         norms: [n0, n1, n2],
                         uvs: [uv0, uv1, uv2],
                         masks: [m0, m1, m2],
@@ -404,15 +418,20 @@ fn render_single_view(scene: &Scene, opts: &RenderOptions) -> Framebuffer {
                         sel,
                     });
                 } else {
+                    let compiled = compiled_graphs
+                        .get(&std::ptr::from_ref(mat))
+                        .and_then(|g| g.as_ref());
                     rasterize_triangle(
                         &mut fb,
                         &vp,
                         [p0, p1, p2],
+                        [lp0, lp1, lp2],
                         [n0, n1, n2],
                         [uv0, uv1, uv2],
                         [m0, m1, m2],
                         [c0, c1, c2],
                         mat,
+                        compiled,
                         sel,
                         opts.cavity,
                         opts.rim_shading,
@@ -470,15 +489,20 @@ fn render_single_view(scene: &Scene, opts: &RenderOptions) -> Framebuffer {
     if !transparent_tris.is_empty() {
         transparent_tris.sort_by(|a, b| b.depth.total_cmp(&a.depth));
         for tri in transparent_tris {
+            let compiled = compiled_graphs
+                .get(&std::ptr::from_ref(tri.mat))
+                .and_then(|g| g.as_ref());
             rasterize_triangle(
                 &mut fb,
                 &vp,
                 tri.pts,
+                tri.local_pts,
                 tri.norms,
                 tri.uvs,
                 tri.masks,
                 tri.curvs,
                 tri.mat,
+                compiled,
                 tri.sel,
                 opts.cavity,
                 opts.rim_shading,

@@ -173,12 +173,10 @@ pub fn render_path_traced(
                 &mut step_pixels,
                 |pixel| pixel,
             );
-            let weight = spp as f32;
             for i in 0..w * h {
-                let c = step_pixels[i].color;
-                accum_color[i] += c * weight;
+                accum_color[i] += step_pixels[i].color;
                 if options.denoise {
-                    accum_luma_sq[i] += denoise::luminance(c).powi(2) * weight;
+                    accum_luma_sq[i] += step_pixels[i].luma_sq_mean;
                 }
                 if step == guide_step {
                     center_guides[i] = step_pixels[i].guide;
@@ -187,19 +185,21 @@ pub fn render_path_traced(
             total_spp += spp;
         }
 
-        let inv_n = 1.0 / total_spp.max(1) as f32;
+        let inv_steps = 1.0 / time_steps.max(1) as f32;
         let out_pixels = if options.denoise {
             let n = total_spp.max(1) as f32;
             let combined: Vec<Pixel> = (0..w * h)
                 .map(|i| {
-                    let color = accum_color[i] * inv_n;
-                    let variance = ((accum_luma_sq[i] * inv_n - denoise::luminance(color).powi(2))
+                    let color = accum_color[i] * inv_steps;
+                    let luma_sq_mean = accum_luma_sq[i] * inv_steps;
+                    let variance = ((luma_sq_mean - denoise::luminance(color).powi(2))
                         / (n - 1.0).max(1.0))
                     .max(0.0);
                     Pixel {
                         color,
                         guide: center_guides[i],
                         variance,
+                        luma_sq_mean,
                     }
                 })
                 .collect();
@@ -210,7 +210,7 @@ pub fn render_path_traced(
         } else {
             accum_color
                 .into_iter()
-                .flat_map(|c| rgba(c * inv_n, exposure))
+                .flat_map(|c| rgba(c * inv_steps, exposure))
                 .collect()
         };
         (out_pixels, prep_ms, total_spp, time_steps)
@@ -362,9 +362,18 @@ fn trace_pixels<T: Send>(
                             let theta = TAU * rng.next();
                             let lens_offset =
                                 camera.right * (r * theta.cos()) + camera.up * (r * theta.sin());
-                            let origin = camera.eye + lens_offset;
-                            let direction = (focus_point - origin).normalized();
-                            (Ray { origin, direction }, (far - near).length())
+                            let lens_origin = camera.eye + lens_offset;
+                            let direction = (focus_point - lens_origin).normalized();
+                            let cos_dir = direction.dot(camera.forward).max(1e-6);
+                            let t_near = (camera.near / cos_dir).max(0.0);
+                            let t_far = (camera.far / cos_dir).max(t_near + 1e-4);
+                            (
+                                Ray {
+                                    origin: lens_origin + direction * t_near,
+                                    direction,
+                                },
+                                t_far - t_near,
+                            )
                         } else {
                             (
                                 Ray {
@@ -393,13 +402,15 @@ fn trace_pixels<T: Send>(
                     }
                     let n = options.samples as f32;
                     let color = sum / n;
-                    let variance = ((luminance_square / n - denoise::luminance(color).powi(2))
+                    let luma_sq_mean = luminance_square / n;
+                    let variance = ((luma_sq_mean - denoise::luminance(color).powi(2))
                         / (n - 1.0).max(1.0))
                     .max(0.0);
                     *pixel = finish(Pixel {
                         color,
                         guide,
                         variance,
+                        luma_sq_mean,
                     });
                 }
             });
@@ -470,7 +481,12 @@ fn fog_density_at(fog: &assets::hdr::VolumetricFog, p: Vec3) -> f32 {
     (fog.extinction * factor).max(0.0)
 }
 
-fn fog_light_transmittance(fog: &assets::hdr::VolumetricFog, p: Vec3, dir: Vec3, dist: f32) -> f32 {
+pub(super) fn fog_light_transmittance(
+    fog: &assets::hdr::VolumetricFog,
+    p: Vec3,
+    dir: Vec3,
+    dist: f32,
+) -> f32 {
     let d = dist.min(fog.max_distance).max(0.0);
     if d <= 0.0 {
         return 1.0;
@@ -752,7 +768,7 @@ fn trace(
             },
             thin: !hit.triangle.closed,
         };
-        let direct = world.direct(hit.point, geom, rng, scratch, |direction| {
+        let direct = world.direct(hit.point, geom, depth == 0, rng, scratch, |direction| {
             bsdf.eval(direction)
         });
         radiance += throughput.comp_mul(direct);
@@ -789,10 +805,11 @@ fn trace(
                     break;
                 };
                 throughput = throughput.comp_mul(weight).comp_mul(attenuation);
-                radiance += throughput.comp_mul(world.direct(point, normal, rng, scratch, |wi| {
-                    let pdf = normal.dot(wi).max(0.0) / std::f32::consts::PI;
-                    (WHITE * pdf, pdf)
-                }));
+                radiance +=
+                    throughput.comp_mul(world.direct(point, normal, true, rng, scratch, |wi| {
+                        let pdf = normal.dot(wi).max(0.0) / std::f32::consts::PI;
+                        (WHITE * pdf, pdf)
+                    }));
                 let direction = cosine(normal, rng);
                 previous = Some((point, normal.dot(direction).max(0.0) / std::f32::consts::PI));
                 ray = spawn(point, normal, direction);

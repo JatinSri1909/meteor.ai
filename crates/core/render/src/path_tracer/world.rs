@@ -255,6 +255,8 @@ impl<'a> World<'a> {
         let mut compiled_graphs: Vec<CompiledGraph> = Vec::new();
         let mut graph_cache: std::collections::HashMap<*const Material, Option<usize>> =
             std::collections::HashMap::new();
+        let mut emissive_cache: std::collections::HashMap<*const Material, f32> =
+            std::collections::HashMap::new();
         for (object, obj) in scene.data.objects.iter().enumerate() {
             if !scene.is_object_visible(&obj.name) {
                 continue;
@@ -305,7 +307,9 @@ impl<'a> World<'a> {
                     });
                 let object_positions = indices.map(|i| Vec3::from_array(mesh.positions[i]));
                 let curvatures = indices.map(|i| mesh.curvatures.get(i).copied().unwrap_or(0.0));
-                let mut emissive_weight = material.estimated_emissive_luminance();
+                let mut emissive_weight = *emissive_cache
+                    .entry(std::ptr::from_ref(material))
+                    .or_insert_with(|| material.estimated_emissive_luminance());
                 if let Some(g_idx) = graph_index {
                     if compiled_graphs[g_idx].emissive_connected {
                         emissive_weight = emissive_weight.max(1.0);
@@ -556,6 +560,7 @@ impl<'a> World<'a> {
         &self,
         point: Vec3,
         geom: Vec3,
+        in_world_air: bool,
         rng: &mut Rng,
         scratch: &mut GraphScratch,
         eval: impl FnOnce(Vec3) -> (Vec3, f32),
@@ -583,7 +588,14 @@ impl<'a> World<'a> {
         } else {
             mis(sample.pdf, bsdf_pdf)
         };
-        sample.radiance.comp_mul(value) * (w / sample.pdf)
+        let fog_tr = if in_world_air {
+            self.fog.as_ref().map_or(1.0, |fog| {
+                super::fog_light_transmittance(fog, point, sample.direction, sample.distance)
+            })
+        } else {
+            1.0
+        };
+        sample.radiance.comp_mul(value) * (w * fog_tr / sample.pdf)
     }
 
     /// Samples a light at a world-space volume point and checks shadow visibility.
@@ -647,7 +659,7 @@ mod tests {
                 mis_sum += radiance * mis(direction.z / PI, world.environment_pdf(direction));
                 let mut scratch = GraphScratch::new();
                 mis_sum += world
-                    .direct(Vec3::ZERO, Vec3::Z, &mut rng, &mut scratch, |wi| {
+                    .direct(Vec3::ZERO, Vec3::Z, true, &mut rng, &mut scratch, |wi| {
                         let pdf = wi.z.max(0.0) / PI;
                         (WHITE * pdf, pdf)
                     })

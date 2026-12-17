@@ -446,7 +446,20 @@ fn write_render(
                     }
                 }
             }
-            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Meteor-Render-Backend: {backend}\r\nX-Meteor-Render-Fallback: {fallback}\r\nX-Meteor-Render-Adapter: {adapter}\r\nServer-Timing: {timings}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: X-Meteor-Render-Backend, X-Meteor-Render-Fallback, X-Meteor-Render-Adapter, Server-Timing\r\nConnection: close\r\n\r\n", png.len())?;
+            let eff_samples = metadata
+                .effective_samples
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            let motion_steps = metadata
+                .motion_time_samples
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            let fog_limited = if metadata.fog_step_limited {
+                "true"
+            } else {
+                "false"
+            };
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Meteor-Render-Backend: {backend}\r\nX-Meteor-Render-Fallback: {fallback}\r\nX-Meteor-Render-Adapter: {adapter}\r\nX-Meteor-Effective-Samples: {eff_samples}\r\nX-Meteor-Motion-Time-Samples: {motion_steps}\r\nX-Meteor-Fog-Step-Limited: {fog_limited}\r\nServer-Timing: {timings}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: X-Meteor-Render-Backend, X-Meteor-Render-Fallback, X-Meteor-Render-Adapter, X-Meteor-Effective-Samples, X-Meteor-Motion-Time-Samples, X-Meteor-Fog-Step-Limited, Server-Timing\r\nConnection: close\r\n\r\n", png.len())?;
             stream.write_all(&png)?;
             stream.flush()
         }

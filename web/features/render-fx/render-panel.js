@@ -233,22 +233,7 @@ export function initRenderPanel() {
     });
   });
 
-  document.getElementById('btn-apply-graph')?.addEventListener('click', () => {
-    const matName = appState.latestState?.objects?.find((o) => o.is_active)?.materials?.[0]?.name || 'DefaultMat';
-    const raw = document.getElementById('graph-json-input')?.value?.trim();
-    if (!raw) return;
-    try {
-      const graph = JSON.parse(raw);
-      callTool('set_material_graph', { material_name: matName, graph });
-    } catch (err) {
-      console.error('Invalid shader graph JSON:', err);
-    }
-  });
-
-  document.getElementById('btn-clear-graph')?.addEventListener('click', () => {
-    const matName = appState.latestState?.objects?.find((o) => o.is_active)?.materials?.[0]?.name || 'DefaultMat';
-    callTool('clear_material_graph', { material_name: matName });
-  });
+  initShaderGraphEditor();
 
   document.getElementById('fx-motion-samples')?.addEventListener('input', () => {
     fxDirty = true;
@@ -409,5 +394,171 @@ function initRenderMaterials() {
     const result = await callTool('set_material', args, { quiet: true });
     submit.disabled = false;
     status.textContent = result.ok ? 'Material settings applied' : result.error || 'Could not update material.';
+  });
+}
+
+
+function initShaderGraphEditor() {
+  const matSel = document.getElementById('graph-material-select');
+  const addKind = document.getElementById('graph-add-kind');
+  const nodesList = document.getElementById('graph-nodes-list');
+  const linksList = document.getElementById('graph-links-list');
+  const jsonInput = document.getElementById('graph-json-input');
+  const badge = document.getElementById('graph-preview-badge');
+  if (!matSel || !jsonInput) return;
+
+  let draft = { nodes: [{ id: 'out', kind: 'surface_output' }], links: [] };
+  let selectedMat = '';
+
+  const defaultNode = (kind, idx) => {
+    const id = `${kind}_${idx}`;
+    switch (kind) {
+      case 'noise': return { id, kind, scale: 6.0, octaves: 4, roughness: 0.55, seed: 0 };
+      case 'voronoi': return { id, kind, scale: 6.0, randomness: 1.0, seed: 0 };
+      case 'mapping': return { id, kind, scale: [1, 1, 1], offset: [0, 0, 0], rotation_deg: [0, 0, 0] };
+      case 'math': return { id, kind, op: 'add', a: 0, b: 0, clamp: false };
+      case 'vector_math': return { id, kind, op: 'normalize', a: [0, 0, 0], b: [0, 0, 0], scale: 1 };
+      case 'fresnel': return { id, kind, ior: 1.45 };
+      case 'color_ramp': return {
+        id, kind, interpolation: 'linear',
+        stops: [
+          { position: 0.2, color: [0.1, 0.1, 0.1], alpha: 0.0 },
+          { position: 0.8, color: [0.9, 0.9, 0.9], alpha: 1.0 },
+        ],
+      };
+      case 'mix': return { id, kind, mode: 'color', factor: 0.5, a_color: [0.7, 0.15, 0.1], b_color: [0.85, 0.85, 0.88], a_scalar: 0, b_scalar: 1 };
+      case 'slot_input': return { id, kind, slot: 'color' };
+      case 'value': return { id, kind, value: 0.5 };
+      case 'color_value': return { id, kind, color: [0.8, 0.8, 0.8] };
+      default: return { id, kind: 'geometry' };
+    }
+  };
+
+  function toHex(rgb) {
+    return '#' + rgb.map((c) => Math.round(Math.min(1, Math.max(0, c)) * 255).toString(16).padStart(2, '0')).join('');
+  }
+  function fromHex(hex) {
+    return [parseInt(hex.slice(1, 3), 16) / 255, parseInt(hex.slice(3, 5), 16) / 255, parseInt(hex.slice(5, 7), 16) / 255];
+  }
+
+  function renderDraft() {
+    jsonInput.value = JSON.stringify(draft, null, 2);
+    nodesList.innerHTML = '';
+    for (let i = 0; i < draft.nodes.length; i++) {
+      const n = draft.nodes[i];
+      const row = document.createElement('div');
+      row.style.cssText = 'border:1px solid var(--border);border-radius:4px;padding:4px;margin-bottom:4px;';
+      const head = document.createElement('div');
+      head.style.cssText = 'display:flex;justify-content:space-between;align-items:center;';
+      head.innerHTML = `<strong>${n.id}</strong> <span>${n.kind}</span>`;
+      if (n.kind !== 'surface_output') {
+        const rm = document.createElement('button');
+        rm.type = 'button';
+        rm.textContent = '×';
+        rm.className = 'tb-btn';
+        rm.onclick = () => {
+          draft.nodes.splice(i, 1);
+          draft.links = draft.links.filter((l) => l.from_node !== n.id && l.to_node !== n.id);
+          renderDraft();
+        };
+        head.appendChild(rm);
+      }
+      row.appendChild(head);
+      if (n.kind === 'color_ramp' && Array.isArray(n.stops)) {
+        const sorted = [...n.stops].sort((a, b) => a.position - b.position);
+        const grad = document.createElement('div');
+        grad.style.cssText = `height:10px;border-radius:2px;margin:4px 0;background:linear-gradient(90deg,${sorted.map((s) => `${toHex(s.color)} ${(s.position * 100).toFixed(1)}%`).join(',')});`;
+        row.appendChild(grad);
+        n.stops.forEach((s, si) => {
+          const sRow = document.createElement('div');
+          sRow.style.cssText = 'display:flex;gap:4px;align-items:center;margin-top:2px;';
+          const pos = document.createElement('input');
+          pos.type = 'number'; pos.min = '0'; pos.max = '1'; pos.step = '0.05'; pos.value = String(s.position);
+          pos.style.width = '54px';
+          pos.onchange = () => { s.position = Math.min(1, Math.max(0, parseFloat(pos.value) || 0)); renderDraft(); };
+          const col = document.createElement('input');
+          col.type = 'color'; col.value = toHex(s.color);
+          col.onchange = () => { s.color = fromHex(col.value); renderDraft(); };
+          sRow.append(pos, col);
+          if (n.stops.length > 1) {
+            const del = document.createElement('button');
+            del.type = 'button'; del.textContent = '-'; del.className = 'tb-btn';
+            del.onclick = () => { n.stops.splice(si, 1); renderDraft(); };
+            sRow.appendChild(del);
+          }
+          row.appendChild(sRow);
+        });
+        const addStop = document.createElement('button');
+        addStop.type = 'button'; addStop.textContent = '+ Stop'; addStop.className = 'tb-btn';
+        addStop.onclick = () => { n.stops.push({ position: 0.5, color: [0.5, 0.5, 0.5], alpha: 0.5 }); renderDraft(); };
+        row.appendChild(addStop);
+      }
+      nodesList.appendChild(row);
+    }
+    linksList.innerHTML = '';
+    draft.links.forEach((l, li) => {
+      const row = document.createElement('div');
+      row.style.cssText = 'display:flex;justify-content:space-between;align-items:center;margin-bottom:2px;';
+      row.innerHTML = `<span>${l.from_node}.${l.from_socket} → ${l.to_node}.${l.to_socket}</span>`;
+      const rm = document.createElement('button');
+      rm.type = 'button'; rm.textContent = '×'; rm.className = 'tb-btn';
+      rm.onclick = () => { draft.links.splice(li, 1); renderDraft(); };
+      row.appendChild(rm);
+      linksList.appendChild(row);
+    });
+  }
+
+  function loadMaterial(name) {
+    selectedMat = name;
+    const mat = appState.latestState?.materials?.[name];
+    if (badge) badge.hidden = !mat?.graph;
+    draft = mat?.graph
+      ? JSON.parse(JSON.stringify(mat.graph))
+      : { nodes: [{ id: 'out', kind: 'surface_output' }], links: [] };
+    renderDraft();
+  }
+
+  on('scene:updated', (payload) => {
+    const names = Object.keys(payload.materials || {}).sort();
+    const prev = matSel.value || selectedMat;
+    matSel.innerHTML = '';
+    for (const n of names) {
+      const opt = document.createElement('option');
+      opt.value = n; opt.textContent = n;
+      matSel.appendChild(opt);
+    }
+    const activeMat = (payload.objects || []).find((o) => o.is_active)?.materials?.[0]?.name;
+    const next = names.includes(prev) ? prev : (names.includes(activeMat) ? activeMat : names[0] || '');
+    if (next) {
+      matSel.value = next;
+      if (next !== selectedMat) loadMaterial(next);
+    }
+  });
+
+  matSel.addEventListener('change', () => loadMaterial(matSel.value));
+  document.getElementById('btn-graph-add-node')?.addEventListener('click', () => {
+    draft.nodes.push(defaultNode(addKind.value, draft.nodes.length));
+    renderDraft();
+  });
+  document.getElementById('btn-graph-add-link')?.addEventListener('click', () => {
+    const [from_node, from_socket] = (document.getElementById('graph-link-from')?.value || '').trim().split('.');
+    const [to_node, to_socket] = (document.getElementById('graph-link-to')?.value || '').trim().split('.');
+    if (!from_node || !from_socket || !to_node || !to_socket) return;
+    draft.links.push({ from_node, from_socket, to_node, to_socket });
+    renderDraft();
+  });
+  document.getElementById('btn-apply-graph')?.addEventListener('click', () => {
+    const matName = matSel.value || 'DefaultMat';
+    try {
+      const graph = JSON.parse(jsonInput.value.trim());
+      draft = graph;
+      callTool('set_material_graph', { material_name: matName, graph });
+    } catch (err) {
+      console.error('Invalid shader graph JSON:', err);
+    }
+  });
+  document.getElementById('btn-clear-graph')?.addEventListener('click', () => {
+    const matName = matSel.value || 'DefaultMat';
+    callTool('clear_material_graph', { material_name: matName });
   });
 }

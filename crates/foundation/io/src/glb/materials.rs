@@ -77,7 +77,10 @@ impl Writer {
                 );
                 let color_cfg = m.slot_config(assets::material::TextureSlot::Color);
                 pbr["baseColorTexture"] = tex_info(tex_idx, color_cfg, &mut used_tex_transform);
-                pbr["baseColorFactor"] = json!([1.0, 1.0, 1.0, m.base_color[3]]);
+                let cm = color_cfg.color_multiplier.unwrap_or([1.0, 1.0, 1.0]);
+                let mult = color_cfg.multiplier.unwrap_or(1.0);
+                pbr["baseColorFactor"] =
+                    json!([cm[0] * mult, cm[1] * mult, cm[2] * mult, m.base_color[3]]);
             }
             let orm_idx = m.bake_orm_png(256).map(|orm_png| {
                 push_png_texture(

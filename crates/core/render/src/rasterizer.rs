@@ -71,11 +71,13 @@ pub(super) fn rasterize_triangle(
     fb: &mut Framebuffer,
     vp: &Mat4,
     pts: [Vec3; 3],
+    local_pts: [Vec3; 3],
     norms: [Vec3; 3],
     uvs: [Vec2; 3],
     masks: [f32; 3],
     curvs: [f32; 3],
     mat: &Material,
+    compiled_graph: Option<&assets::shader_graph::CompiledGraph>,
     selected: bool,
     cavity_enabled: bool,
     rim_enabled: bool,
@@ -114,7 +116,6 @@ pub(super) fn rasterize_triangle(
     let inv_area = 1.0 / area;
     let inverse_w = pts.map(|p| 1.0 / (*vp * math::Vec4::new(p.x, p.y, p.z, 1.0)).w);
 
-    let compiled_graph = mat.compile_graph().ok().flatten();
     let mut graph_scratch = assets::shader_graph::GraphScratch::new();
     // Per-triangle tangent/bitangent basis for normal & bump mapping
     let has_normal_detail =
@@ -172,8 +173,8 @@ pub(super) fn rasterize_triangle(
             let [w0, w1, w2] = weights.map(|v| v / sum);
             let u = uvs[0].x * w0 + uvs[1].x * w1 + uvs[2].x * w2;
             let v = uvs[0].y * w0 + uvs[1].y * w1 + uvs[2].y * w2;
-            let surface = if let Some(graph) = compiled_graph.as_ref() {
-                let interp_pos = pts[0] * w0 + pts[1] * w1 + pts[2] * w2;
+            let surface = if let Some(graph) = compiled_graph {
+                let interp_pos = local_pts[0] * w0 + local_pts[1] * w1 + local_pts[2] * w2;
                 let interp_n =
                     (norms[0] * w0 + norms[1] * w1 + norms[2] * w2).normalized_or(Vec3::Z);
                 let interp_curv = curvs[0] * w0 + curvs[1] * w1 + curvs[2] * w2;

@@ -12,6 +12,7 @@ pub(super) struct Pixel {
     pub color: Vec3,
     pub guide: Guide,
     pub variance: f32,
+    pub luma_sq_mean: f32,
 }
 
 pub(super) fn luminance(value: Vec3) -> f32 {
@@ -103,6 +104,7 @@ mod tests {
                         depth: 2.0,
                     },
                     variance: 0.1,
+                    luma_sq_mean: 0.0,
                 }
             })
             .collect();

@@ -218,8 +218,13 @@ impl Context {
                 let fd = camera.thin_lens().map_or(0.0, |(_, fd)| fd);
                 [camera.right.x, camera.right.y, camera.right.z, fd]
             },
-            lens_up: [camera.up.x, camera.up.y, camera.up.z, 0.0],
-            lens_forward: [camera.forward.x, camera.forward.y, camera.forward.z, 0.0],
+            lens_up: [camera.up.x, camera.up.y, camera.up.z, camera.near],
+            lens_forward: [
+                camera.forward.x,
+                camera.forward.y,
+                camera.forward.z,
+                camera.far,
+            ],
         };
         self.device.push_error_scope(ErrorFilter::Validation);
         self.device.push_error_scope(ErrorFilter::OutOfMemory);

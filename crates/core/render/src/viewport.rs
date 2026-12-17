@@ -29,6 +29,8 @@ pub(super) struct ResolvedCamera {
     pub radius: f32,
     pub is_ortho: bool,
     pub fov_deg: f32,
+    pub near: f32,
+    pub far: f32,
     pub optics: Option<assets::hdr::CameraOptics>,
 }
 
@@ -113,6 +115,8 @@ pub(super) fn resolve_viewport_camera(scene: &Scene, opts: &RenderOptions) -> Re
                         radius,
                         is_ortho: ortho_height.is_some(),
                         fov_deg: *fov_deg,
+                        near: near_c,
+                        far: far_c,
                         optics: *optics,
                     };
                 }
@@ -145,6 +149,12 @@ pub(super) fn resolve_viewport_camera(scene: &Scene, opts: &RenderOptions) -> Re
                     radius,
                     is_ortho: c.ortho_height.is_some(),
                     fov_deg: c.fov_deg,
+                    near: if c.ortho_height.is_some() {
+                        0.001
+                    } else {
+                        0.01
+                    },
+                    far,
                     optics: c.optics,
                 };
             }
@@ -202,6 +212,12 @@ pub(super) fn resolve_viewport_camera(scene: &Scene, opts: &RenderOptions) -> Re
         radius,
         is_ortho: effective_ortho,
         fov_deg: effective_fov,
+        near: if effective_ortho { 0.01 } else { 0.05 },
+        far: if effective_ortho {
+            radius * 20.0
+        } else {
+            radius * 50.0
+        },
         optics: None,
     }
 }

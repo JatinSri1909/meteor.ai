@@ -589,12 +589,50 @@ impl Material {
     }
 
     /// Estimates mean linear emissive luminance across UV space for importance sampling weights.
+    /// Scans all pixels for image textures so sparse bright features (e.g. a small LED) are never missed.
     pub fn estimated_emissive_luminance(&self) -> f32 {
         let luma = |rgb: [f32; 3]| (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]).max(0.0);
-        if self.emissive_map.is_none() {
+        let Some(tex) = &self.emissive_map else {
             return luma(self.emissive);
+        };
+        let cfg = self.slot_config(TextureSlot::Emissive);
+        let mult = cfg.multiplier.unwrap_or(1.0);
+        let cm = cfg.color_multiplier.unwrap_or([1.0, 1.0, 1.0]);
+        if mult <= 0.0 || (cm[0] <= 0.0 && cm[1] <= 0.0 && cm[2] <= 0.0) {
+            return 0.0;
         }
-        const GRID: usize = 8;
+        if let ProceduralTexture::Image {
+            width,
+            height,
+            rgba,
+        } = tex
+        {
+            let pixel_count = (*width as usize).saturating_mul(*height as usize);
+            if pixel_count > 0 && rgba.len() >= pixel_count * 4 {
+                let mut sum = 0.0f64;
+                let mut max_l = 0.0f32;
+                for px in rgba[..pixel_count * 4].as_chunks::<4>().0 {
+                    if px[0] == 0 && px[1] == 0 && px[2] == 0 {
+                        continue;
+                    }
+                    let em = [
+                        (srgb_to_linear(px[0] as f32 / 255.0) * cm[0] * mult).max(0.0),
+                        (srgb_to_linear(px[1] as f32 / 255.0) * cm[1] * mult).max(0.0),
+                        (srgb_to_linear(px[2] as f32 / 255.0) * cm[2] * mult).max(0.0),
+                    ];
+                    let l = luma(em);
+                    sum += f64::from(l);
+                    max_l = max_l.max(l);
+                }
+                if max_l <= 0.0 {
+                    return 0.0;
+                }
+                let mean = (sum / pixel_count as f64) as f32;
+                // Keep a conservative positive floor when sparse bright pixels exist.
+                return mean.max(max_l * 1e-3);
+            }
+        }
+        const GRID: usize = 16;
         let mut sum = 0.0;
         let mut max_v = 0.0f32;
         for y in 0..GRID {
@@ -673,20 +711,27 @@ impl Material {
         if self.ao_map.is_none() && self.roughness_map.is_none() && self.metallic_map.is_none() {
             return None;
         }
-        let (w, h) = [
+        let (mut max_w, mut max_h) = (0u32, 0u32);
+        for tex in [
             self.roughness_map.as_ref(),
             self.metallic_map.as_ref(),
             self.ao_map.as_ref(),
         ]
         .into_iter()
         .flatten()
-        .find_map(|tex| match tex {
-            ProceduralTexture::Image { width, height, .. } if *width > 0 && *height > 0 => {
-                Some((*width, *height))
+        {
+            if let ProceduralTexture::Image { width, height, .. } = tex {
+                if *width > 0 && *height > 0 {
+                    max_w = max_w.max(*width);
+                    max_h = max_h.max(*height);
+                }
             }
-            _ => None,
-        })
-        .unwrap_or((size, size));
+        }
+        let (w, h) = if max_w > 0 && max_h > 0 {
+            (max_w.min(4096), max_h.min(4096))
+        } else {
+            (size, size)
+        };
         let mut rgba = Vec::with_capacity((w * h * 4) as usize);
         for y in 0..h {
             // glTF row 0 is v = 1 in Meteor's bottom-left UV convention (image sampling uses -v).
