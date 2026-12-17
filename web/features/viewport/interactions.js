@@ -446,12 +446,6 @@ export function initInteractions({ onShadingChange }) {
     });
   }
 
-    const val = e.target.value;
-    if (!val) return;
-    callTool('add_primitive', { type: val });
-    e.target.value = '';
-  });
-
   const gridToggle = document.getElementById('btn-grid-toggle');
   gridToggle?.addEventListener('click', () => {
     const next = !isGridVisible();

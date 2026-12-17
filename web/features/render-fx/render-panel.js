@@ -19,6 +19,7 @@ import {
 } from '../viewport/engine.js';
 import { syncSceneLightsAndEnv } from '../viewport/lighting.js';
 import { snapViewportToCameraObject } from '../viewport/camera.js';
+import { refreshFocusGuides } from '../viewport/scene-sync.js';
 
 let fxDirty = false;
 
@@ -260,6 +261,8 @@ function initStillRender() {
   engine.addEventListener('change', () => {
     quality.hidden = quality.disabled = engine.value !== 'path_tracer';
   });
+  byId('still-width')?.addEventListener('input', refreshFocusGuides);
+  byId('still-height')?.addEventListener('input', refreshFocusGuides);
   preset.addEventListener('change', () => {
     if (preset.value === 'fast') {
       samples.value = '4';
@@ -317,7 +320,10 @@ function initStillRender() {
 
     try {
       if (fxDirty) {
-        await syncFxToServer();
+        const syncRes = await syncFxToServer();
+        if (!syncRes?.ok) {
+          throw new Error(syncRes?.error || 'Failed to sync render settings before rendering.');
+        }
       }
       const { blob, backend, fallback } = await fetchRenderPng(args);
       if (imageUrl) URL.revokeObjectURL(imageUrl);
@@ -409,9 +415,47 @@ function initShaderGraphEditor() {
 
   let draft = { nodes: [{ id: 'out', kind: 'surface_output' }], links: [] };
   let selectedMat = '';
+  let graphDirty = false;
+  let jsonDirty = false;
+  let editRevision = 0;
+  let lastSyncedGraphJson = '';
 
-  const defaultNode = (kind, idx) => {
-    const id = `${kind}_${idx}`;
+  function markEdited() {
+    graphDirty = true;
+    editRevision += 1;
+  }
+
+  function syncDraftFromJson() {
+    if (!jsonDirty) return true;
+    const raw = jsonInput.value.trim();
+    if (!raw) return false;
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || !Array.isArray(parsed.nodes)) {
+        console.error('Shader graph JSON must contain a nodes array.');
+        return false;
+      }
+      draft = {
+        nodes: parsed.nodes,
+        links: Array.isArray(parsed.links) ? parsed.links : [],
+      };
+      jsonDirty = false;
+      return true;
+    } catch (err) {
+      console.error('Fix invalid shader graph JSON before using visual controls:', err);
+      return false;
+    }
+  }
+
+  function nextUniqueNodeId(kind) {
+    const used = new Set(draft.nodes.map((n) => n.id));
+    let n = 1;
+    while (used.has(`${kind}_${n}`)) n++;
+    return `${kind}_${n}`;
+  }
+
+  const defaultNode = (kind) => {
+    const id = nextUniqueNodeId(kind);
     switch (kind) {
       case 'noise': return { id, kind, scale: 6.0, octaves: 4, roughness: 0.55, seed: 0 };
       case 'voronoi': return { id, kind, scale: 6.0, randomness: 1.0, seed: 0 };
@@ -446,19 +490,26 @@ function initShaderGraphEditor() {
     nodesList.innerHTML = '';
     for (let i = 0; i < draft.nodes.length; i++) {
       const n = draft.nodes[i];
+      const nodeId = n.id;
       const row = document.createElement('div');
       row.style.cssText = 'border:1px solid var(--border);border-radius:4px;padding:4px;margin-bottom:4px;';
       const head = document.createElement('div');
       head.style.cssText = 'display:flex;justify-content:space-between;align-items:center;';
-      head.innerHTML = `<strong>${n.id}</strong> <span>${n.kind}</span>`;
+      const idEl = document.createElement('strong');
+      idEl.textContent = String(nodeId ?? '');
+      const kindEl = document.createElement('span');
+      kindEl.textContent = String(n.kind ?? '');
+      head.append(idEl, document.createTextNode(' '), kindEl);
       if (n.kind !== 'surface_output') {
         const rm = document.createElement('button');
         rm.type = 'button';
         rm.textContent = '×';
         rm.className = 'tb-btn';
         rm.onclick = () => {
-          draft.nodes.splice(i, 1);
-          draft.links = draft.links.filter((l) => l.from_node !== n.id && l.to_node !== n.id);
+          if (!syncDraftFromJson()) return;
+          draft.nodes = draft.nodes.filter((x) => x.id !== nodeId);
+          draft.links = draft.links.filter((l) => l.from_node !== nodeId && l.to_node !== nodeId);
+          markEdited();
           renderDraft();
         };
         head.appendChild(rm);
@@ -475,48 +526,100 @@ function initShaderGraphEditor() {
           const pos = document.createElement('input');
           pos.type = 'number'; pos.min = '0'; pos.max = '1'; pos.step = '0.05'; pos.value = String(s.position);
           pos.style.width = '54px';
-          pos.onchange = () => { s.position = Math.min(1, Math.max(0, parseFloat(pos.value) || 0)); renderDraft(); };
+          pos.onchange = () => {
+            if (!syncDraftFromJson()) return;
+            const target = draft.nodes.find((x) => x.id === nodeId);
+            if (!target?.stops?.[si]) return;
+            target.stops[si].position = Math.min(1, Math.max(0, parseFloat(pos.value) || 0));
+            markEdited();
+            renderDraft();
+          };
           const col = document.createElement('input');
           col.type = 'color'; col.value = toHex(s.color);
-          col.onchange = () => { s.color = fromHex(col.value); renderDraft(); };
+          col.onchange = () => {
+            if (!syncDraftFromJson()) return;
+            const target = draft.nodes.find((x) => x.id === nodeId);
+            if (!target?.stops?.[si]) return;
+            target.stops[si].color = fromHex(col.value);
+            markEdited();
+            renderDraft();
+          };
           sRow.append(pos, col);
           if (n.stops.length > 1) {
             const del = document.createElement('button');
             del.type = 'button'; del.textContent = '-'; del.className = 'tb-btn';
-            del.onclick = () => { n.stops.splice(si, 1); renderDraft(); };
+            del.onclick = () => {
+              if (!syncDraftFromJson()) return;
+              const target = draft.nodes.find((x) => x.id === nodeId);
+              if (!Array.isArray(target?.stops) || target.stops.length <= 1 || si >= target.stops.length) return;
+              target.stops.splice(si, 1);
+              markEdited();
+              renderDraft();
+            };
             sRow.appendChild(del);
           }
           row.appendChild(sRow);
         });
         const addStop = document.createElement('button');
         addStop.type = 'button'; addStop.textContent = '+ Stop'; addStop.className = 'tb-btn';
-        addStop.onclick = () => { n.stops.push({ position: 0.5, color: [0.5, 0.5, 0.5], alpha: 0.5 }); renderDraft(); };
+        addStop.onclick = () => {
+          if (!syncDraftFromJson()) return;
+          const target = draft.nodes.find((x) => x.id === nodeId);
+          if (!Array.isArray(target?.stops)) return;
+          target.stops.push({ position: 0.5, color: [0.5, 0.5, 0.5], alpha: 0.5 });
+          markEdited();
+          renderDraft();
+        };
         row.appendChild(addStop);
       }
       nodesList.appendChild(row);
     }
     linksList.innerHTML = '';
-    draft.links.forEach((l, li) => {
+    draft.links.forEach((l) => {
+      const linkSnapshot = { ...l };
       const row = document.createElement('div');
       row.style.cssText = 'display:flex;justify-content:space-between;align-items:center;margin-bottom:2px;';
-      row.innerHTML = `<span>${l.from_node}.${l.from_socket} → ${l.to_node}.${l.to_socket}</span>`;
+      const linkSpan = document.createElement('span');
+      linkSpan.textContent = `${l.from_node}.${l.from_socket} → ${l.to_node}.${l.to_socket}`;
+      row.appendChild(linkSpan);
       const rm = document.createElement('button');
       rm.type = 'button'; rm.textContent = '×'; rm.className = 'tb-btn';
-      rm.onclick = () => { draft.links.splice(li, 1); renderDraft(); };
+      rm.onclick = () => {
+        if (!syncDraftFromJson()) return;
+        const idx = draft.links.findIndex(
+          (x) =>
+            x.from_node === linkSnapshot.from_node &&
+            x.from_socket === linkSnapshot.from_socket &&
+            x.to_node === linkSnapshot.to_node &&
+            x.to_socket === linkSnapshot.to_socket
+        );
+        if (idx >= 0) draft.links.splice(idx, 1);
+        markEdited();
+        renderDraft();
+      };
       row.appendChild(rm);
       linksList.appendChild(row);
     });
   }
 
-  function loadMaterial(name) {
+  function loadMaterial(name, payload = appState.latestState) {
     selectedMat = name;
-    const mat = appState.latestState?.materials?.[name];
+    const mat = payload?.materials?.[name];
     if (badge) badge.hidden = !mat?.graph;
+    const serverJson = JSON.stringify(mat?.graph ?? null);
+    lastSyncedGraphJson = serverJson;
+    graphDirty = false;
+    jsonDirty = false;
     draft = mat?.graph
       ? JSON.parse(JSON.stringify(mat.graph))
       : { nodes: [{ id: 'out', kind: 'surface_output' }], links: [] };
     renderDraft();
   }
+
+  jsonInput.addEventListener('input', () => {
+    jsonDirty = true;
+    markEdited();
+  });
 
   on('scene:updated', (payload) => {
     const names = Object.keys(payload.materials || {}).sort();
@@ -531,34 +634,74 @@ function initShaderGraphEditor() {
     const next = names.includes(prev) ? prev : (names.includes(activeMat) ? activeMat : names[0] || '');
     if (next) {
       matSel.value = next;
-      if (next !== selectedMat) loadMaterial(next);
+      const serverJson = JSON.stringify(payload.materials?.[next]?.graph ?? null);
+      if (badge) badge.hidden = !payload.materials?.[next]?.graph;
+      if (next !== selectedMat || (!graphDirty && serverJson !== lastSyncedGraphJson)) {
+        loadMaterial(next, payload);
+      }
     }
   });
 
   matSel.addEventListener('change', () => loadMaterial(matSel.value));
   document.getElementById('btn-graph-add-node')?.addEventListener('click', () => {
-    draft.nodes.push(defaultNode(addKind.value, draft.nodes.length));
+    if (!syncDraftFromJson()) return;
+    draft.nodes.push(defaultNode(addKind.value));
+    markEdited();
     renderDraft();
   });
   document.getElementById('btn-graph-add-link')?.addEventListener('click', () => {
+    if (!syncDraftFromJson()) return;
     const [from_node, from_socket] = (document.getElementById('graph-link-from')?.value || '').trim().split('.');
     const [to_node, to_socket] = (document.getElementById('graph-link-to')?.value || '').trim().split('.');
     if (!from_node || !from_socket || !to_node || !to_socket) return;
     draft.links.push({ from_node, from_socket, to_node, to_socket });
+    markEdited();
     renderDraft();
   });
-  document.getElementById('btn-apply-graph')?.addEventListener('click', () => {
+  document.getElementById('btn-apply-graph')?.addEventListener('click', async () => {
     const matName = matSel.value || 'DefaultMat';
+    let graph;
     try {
-      const graph = JSON.parse(jsonInput.value.trim());
-      draft = graph;
-      callTool('set_material_graph', { material_name: matName, graph });
+      const parsed = JSON.parse(jsonInput.value.trim());
+      if (!parsed || !Array.isArray(parsed.nodes)) {
+        console.error('Shader graph JSON must contain a nodes array.');
+        return;
+      }
+      graph = {
+        nodes: parsed.nodes,
+        links: Array.isArray(parsed.links) ? parsed.links : [],
+      };
     } catch (err) {
       console.error('Invalid shader graph JSON:', err);
+      return;
+    }
+    const rev = editRevision;
+    const res = await callTool('set_material_graph', { material_name: matName, graph });
+    if (res?.ok && (matSel.value || selectedMat) === matName) {
+      const serialized = JSON.stringify(graph);
+      lastSyncedGraphJson = serialized;
+      if (badge) badge.hidden = false;
+      if (editRevision === rev) {
+        draft = JSON.parse(serialized);
+        graphDirty = false;
+        jsonDirty = false;
+        renderDraft();
+      }
     }
   });
-  document.getElementById('btn-clear-graph')?.addEventListener('click', () => {
+  document.getElementById('btn-clear-graph')?.addEventListener('click', async () => {
     const matName = matSel.value || 'DefaultMat';
-    callTool('clear_material_graph', { material_name: matName });
+    const rev = editRevision;
+    const res = await callTool('clear_material_graph', { material_name: matName });
+    if (res?.ok && (matSel.value || selectedMat) === matName) {
+      lastSyncedGraphJson = 'null';
+      if (badge) badge.hidden = true;
+      if (editRevision === rev) {
+        draft = { nodes: [{ id: 'out', kind: 'surface_output' }], links: [] };
+        graphDirty = false;
+        jsonDirty = false;
+        renderDraft();
+      }
+    }
   });
 }

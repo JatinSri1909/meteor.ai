@@ -6,7 +6,7 @@ import * as THREE from 'three';
 import { acceleratePicking } from './picking.js';
 import { emit } from '../../shared/events.js';
 import { appState } from '../../shared/state.js';
-import { setSceneLoading, cursorRing, sceneGroup, renderer } from './engine.js';
+import { setSceneLoading, cursorRing, sceneGroup, renderer, requestViewportRender } from './engine.js';
 import { buildSurfaceGeoAndMat, releaseUnusedTextures } from './materials.js';
 import { syncSceneLightsAndEnv } from './lighting.js';
 import { frameScene } from './camera.js';
@@ -312,24 +312,14 @@ export function rebuildThreeScene(payload, { syncModeAndGizmoUI, partial = false
       const opt = obj.camera.optics;
       const fd = opt.focus_distance || 5.0;
       const fov = obj.camera.fov_deg || 45.0;
-      retain('focus:' + obj.name, null, JSON.stringify([fd, fov, obj.world_matrix, obj.is_active]), () => {
-        const group = new THREE.Group();
-        const halfH = fd * Math.tan((fov * Math.PI / 180) * 0.5);
-        const halfW = halfH * 1.333;
-        const pts = [
-          new THREE.Vector3(-halfW, -halfH, -fd),
-          new THREE.Vector3(halfW, -halfH, -fd),
-          new THREE.Vector3(halfW, halfH, -fd),
-          new THREE.Vector3(-halfW, halfH, -fd),
-          new THREE.Vector3(-halfW, -halfH, -fd),
-        ];
-        const geo = new THREE.BufferGeometry().setFromPoints(pts);
+      const target = obj.camera.target || null;
+      const aspect = currentRenderAspect();
+      retain('focus:' + obj.name, null, JSON.stringify([fd, fov, target, aspect, obj.world_matrix, obj.is_active]), () => {
+        const geo = buildFocusGuideGeometry(obj.world_matrix, fd, fov, target, aspect);
         const mat = new THREE.LineBasicMaterial({ color: obj.is_active ? 0x22d3ee : 0x64748b });
-        group.add(new THREE.Line(geo, mat));
-        group.matrixAutoUpdate = false;
-        group.matrix.copy(matrixFromColumns(obj.world_matrix));
-        group.matrixWorldNeedsUpdate = true;
-        return group;
+        const line = new THREE.Line(geo, mat);
+        line.userData.focusParams = { world_matrix: obj.world_matrix, fd, fov, target };
+        return line;
       });
     }
     const rm = obj.render_mesh;
@@ -462,7 +452,6 @@ export function rebuildThreeScene(payload, { syncModeAndGizmoUI, partial = false
   }
   syncModeAndGizmoUI(payload);
 
-  if (hudActive) hudActive.textContent = payload.active_object || 'No selection';
   document.getElementById('hud-stats').textContent =
     totalVerts.toLocaleString() + ' vertices \u2022 ' + totalTris.toLocaleString() + ' triangles';
   document.getElementById('viewport-empty').hidden = payload.objects.length > 0;
@@ -521,4 +510,60 @@ export function previewGeometry(payload, name, mesh, syncModeAndGizmoUI) {
     render_mesh: object.name === name && mesh ? mesh : object.render_mesh,
   }));
   rebuildThreeScene({ ...payload, objects }, { syncModeAndGizmoUI, partial: true, preview: true });
+}
+
+function currentRenderAspect() {
+  const stillW = Number(document.getElementById('still-width')?.value) || 0;
+  const stillH = Number(document.getElementById('still-height')?.value) || 0;
+  return stillW > 0 && stillH > 0 ? stillW / stillH : 1.0;
+}
+
+function buildFocusGuideGeometry(worldMatrix, fd, fov, target, aspect) {
+  const wm = matrixFromColumns(worldMatrix);
+  const eye = new THREE.Vector3(0, 0, 0).applyMatrix4(wm);
+  let dir, up;
+  if (Array.isArray(target) && target.length === 3) {
+    dir = new THREE.Vector3(target[0], target[1], target[2]).sub(eye);
+    if (dir.lengthSq() > 1e-10) dir.normalize();
+    else dir.set(0, 1, 0);
+    up = Math.abs(dir.z) > 0.999 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(0, 0, 1);
+  } else {
+    dir = new THREE.Vector3(0, 0, -1).applyMatrix4(wm).sub(eye);
+    if (dir.lengthSq() > 1e-10) dir.normalize();
+    else dir.set(0, 1, 0);
+    up = new THREE.Vector3(0, 1, 0).applyMatrix4(wm).sub(eye);
+    if (up.lengthSq() > 1e-10) up.normalize();
+    else up.set(0, 0, 1);
+  }
+  const right = new THREE.Vector3().crossVectors(dir, up);
+  if (right.lengthSq() > 1e-10) right.normalize();
+  else right.set(1, 0, 0);
+  const orthoUp = new THREE.Vector3().crossVectors(right, dir).normalize();
+  const halfH = fd * Math.tan((fov * Math.PI / 180) * 0.5);
+  const halfW = halfH * aspect;
+  const center = eye.clone().addScaledVector(dir, fd);
+  const corner = (sx, sy) =>
+    center.clone().addScaledVector(right, sx * halfW).addScaledVector(orthoUp, sy * halfH);
+  return new THREE.BufferGeometry().setFromPoints([
+    corner(-1, -1),
+    corner(1, -1),
+    corner(1, 1),
+    corner(-1, 1),
+    corner(-1, -1),
+  ]);
+}
+
+export function refreshFocusGuides() {
+  const aspect = currentRenderAspect();
+  let updated = false;
+  for (const [id, node] of nodes) {
+    if (!id.startsWith('focus:')) continue;
+    const params = node.root?.userData?.focusParams;
+    if (!params) continue;
+    const nextGeo = buildFocusGuideGeometry(params.world_matrix, params.fd, params.fov, params.target, aspect);
+    node.root.geometry?.dispose();
+    node.root.geometry = nextGeo;
+    updated = true;
+  }
+  if (updated) requestViewportRender();
 }

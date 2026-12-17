@@ -819,9 +819,44 @@ impl World<'_> {
             }
         }
         const MAP_SIZE: usize = 256;
+        let is_unit_periodic = |m: &Material, has_graph: bool| -> bool {
+            if has_graph {
+                return false;
+            }
+            use assets::material::{ProceduralTexture, TextureSlot};
+            let slots = [
+                (TextureSlot::Color, m.texture.as_ref()),
+                (TextureSlot::Normal, m.normal_map.as_ref()),
+                (TextureSlot::Bump, m.bump_map.as_ref()),
+                (TextureSlot::Roughness, m.roughness_map.as_ref()),
+                (TextureSlot::Metallic, m.metallic_map.as_ref()),
+                (TextureSlot::Emissive, m.emissive_map.as_ref()),
+            ];
+            for (slot, tex) in slots {
+                let Some(tex) = tex else { continue };
+                if !matches!(tex, ProceduralTexture::Image { .. }) {
+                    return false;
+                }
+                let cfg = m.slot_config(slot);
+                for s in cfg.uv_scale {
+                    if s.abs() < 1.0 - 1e-4 || (s - s.round()).abs() > 1e-4 {
+                        return false;
+                    }
+                }
+            }
+            true
+        };
         let mut scratch = GraphScratch::new();
-        for (material, graph_index, _limits, triangles) in maps {
-            // Bake in unit [0, 1] UV space with repeat wrapping in WGSL so tiled UVs keep full texel resolution.
+        for (material, graph_index, [u0, v0, u1, v1], triangles) in maps {
+            let unit_repeat = is_unit_periodic(material, graph_index.is_some());
+            let du = (u1 - u0).max(1e-6);
+            let dv = (v1 - v0).max(1e-6);
+            if !unit_repeat && du.max(dv) > 4.0 {
+                return Err(
+                    "GPU path tracing cannot accurately bake fractional-scale or non-periodic textures spanning more than 4 UV units. Use CPU or auto."
+                        .into(),
+                );
+            }
             let max_img_dim = [
                 material.texture.as_ref(),
                 material.normal_map.as_ref(),
@@ -853,15 +888,35 @@ impl World<'_> {
                 return Err("GPU scene texture tables exceed 128 MiB. Select CPU or auto".into());
             }
             let offset = f32::from_bits(data.len() as u32);
+            // Positive w = unit [0, 1] repeat-wrapped mode; negative w = exact [u0..u1, v0..v1] domain mode.
+            let mode_size = if unit_repeat {
+                map_size as f32
+            } else {
+                -(map_size as f32)
+            };
             for start in triangles {
                 data[start + 15][2] = offset;
+                data[start + 15][3] = mode_size;
             }
-            data.push([0.0, 0.0, map_size as f32, 1.0]);
+            if unit_repeat {
+                data.push([0.0, 0.0, 1.0, 1.0]);
+            } else {
+                data.push([u0, v0, du, dv]);
+            }
             let compiled = graph_index.and_then(|idx| self.compiled_graphs.get(idx));
             for y in 0..map_size {
                 for x in 0..map_size {
-                    let u = (x as f32 + 0.5) / map_size as f32;
-                    let v_coord = (y as f32 + 0.5) / map_size as f32;
+                    let (u, v_coord) = if unit_repeat {
+                        (
+                            (x as f32 + 0.5) / map_size as f32,
+                            (y as f32 + 0.5) / map_size as f32,
+                        )
+                    } else {
+                        (
+                            u0 + du * x as f32 / (map_size - 1) as f32,
+                            v0 + dv * y as f32 / (map_size - 1) as f32,
+                        )
+                    };
                     let surface = if let Some(graph) = compiled {
                         let input = GraphEvalInput {
                             uv: [u, v_coord],

@@ -66,24 +66,35 @@ fn material_map(t: u32, bary: vec2<f32>, channel: u32) -> vec4<f32> {
         return scene[t+7u];
     }
     let bounds = scene[offset];
-    let size_f = max(bounds.z, 1.0);
+    let mode_size = scene[t + 15u].w;
+    let size_f = max(abs(mode_size), 1.0);
     let size = u32(size_f);
-    let size_i = i32(size);
-    let uv = fract(uv_at(t, bary));
-    let pos = uv * size_f - vec2(0.5);
-    let ix = i32(floor(pos.x));
-    let iy = i32(floor(pos.y));
-    let ax = u32(((ix % size_i) + size_i) % size_i);
-    let ay = u32(((iy % size_i) + size_i) % size_i);
-    let bx = (ax + 1u) % size;
-    let by = (ay + 1u) % size;
-    let fx = pos.x - floor(pos.x);
-    let fy = pos.y - floor(pos.y);
     let p = offset + 1u + channel;
+    if mode_size > 0.0 {
+        let size_i = i32(size);
+        let uv = fract(uv_at(t, bary));
+        let pos = uv * size_f - vec2(0.5);
+        let ix = i32(floor(pos.x));
+        let iy = i32(floor(pos.y));
+        let ax = u32(((ix % size_i) + size_i) % size_i);
+        let ay = u32(((iy % size_i) + size_i) % size_i);
+        let bx = (ax + 1u) % size;
+        let by = (ay + 1u) % size;
+        let fx = pos.x - floor(pos.x);
+        let fy = pos.y - floor(pos.y);
+        return mix(
+            mix(scene[p + 3u * (ay * size + ax)], scene[p + 3u * (ay * size + bx)], fx),
+            mix(scene[p + 3u * (by * size + ax)], scene[p + 3u * (by * size + bx)], fx),
+            fy,
+        );
+    }
+    let pos = clamp((uv_at(t, bary) - bounds.xy) / bounds.zw, vec2(0.0), vec2(1.0)) * (size_f - 1.0);
+    let a = vec2<u32>(pos);
+    let b = min(a + vec2(1u), vec2(size - 1u));
     return mix(
-        mix(scene[p + 3u * (ay * size + ax)], scene[p + 3u * (ay * size + bx)], fx),
-        mix(scene[p + 3u * (by * size + ax)], scene[p + 3u * (by * size + bx)], fx),
-        fy,
+        mix(scene[p + 3u * (a.y * size + a.x)], scene[p + 3u * (a.y * size + b.x)], fract(pos.x)),
+        mix(scene[p + 3u * (b.y * size + a.x)], scene[p + 3u * (b.y * size + b.x)], fract(pos.x)),
+        fract(pos.y),
     );
 }
 fn mapped_normal(t: u32, bary: vec2<f32>, normal: vec3<f32>, geom: vec3<f32>) -> vec3<f32> {
