@@ -45,6 +45,10 @@ pub struct RenderOptions {
     pub target: Option<[f32; 3]>,
     #[serde(default)]
     pub camera_object: Option<String>,
+    #[serde(default)]
+    pub fov_deg: Option<f32>,
+    #[serde(default)]
+    pub ortho_height: Option<f32>,
     #[serde(default = "default_true")]
     pub show_grid: bool,
     #[serde(default = "default_true")]
@@ -83,6 +87,8 @@ impl Default for RenderOptions {
             eye: None,
             target: None,
             camera_object: None,
+            fov_deg: None,
+            ortho_height: None,
             show_grid: true,
             show_axes: true,
             show_selection: true,

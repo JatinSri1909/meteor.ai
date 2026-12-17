@@ -66,13 +66,25 @@ fn material_map(t: u32, bary: vec2<f32>, channel: u32) -> vec4<f32> {
         return scene[t+7u];
     }
     let bounds = scene[offset];
-    let pos = clamp((uv_at(t,bary)-bounds.xy)/bounds.zw,vec2(0.0),vec2(1.0))*255.0;
-    let a = vec2<u32>(pos);
-    let b = min(a+vec2(1u),vec2(255u));
-    let p = offset+1u+channel;
+    let size_f = max(bounds.z, 1.0);
+    let size = u32(size_f);
+    let size_i = i32(size);
+    let uv = fract(uv_at(t, bary));
+    let pos = uv * size_f - vec2(0.5);
+    let ix = i32(floor(pos.x));
+    let iy = i32(floor(pos.y));
+    let ax = u32(((ix % size_i) + size_i) % size_i);
+    let ay = u32(((iy % size_i) + size_i) % size_i);
+    let bx = (ax + 1u) % size;
+    let by = (ay + 1u) % size;
+    let fx = pos.x - floor(pos.x);
+    let fy = pos.y - floor(pos.y);
+    let p = offset + 1u + channel;
     return mix(
-        mix(scene[p+3u*(a.y*256u+a.x)],scene[p+3u*(a.y*256u+b.x)],fract(pos.x)),
-        mix(scene[p+3u*(b.y*256u+a.x)],scene[p+3u*(b.y*256u+b.x)],fract(pos.x)),fract(pos.y));
+        mix(scene[p + 3u * (ay * size + ax)], scene[p + 3u * (ay * size + bx)], fx),
+        mix(scene[p + 3u * (by * size + ax)], scene[p + 3u * (by * size + bx)], fx),
+        fy,
+    );
 }
 fn mapped_normal(t: u32, bary: vec2<f32>, normal: vec3<f32>, geom: vec3<f32>) -> vec3<f32> {
     if bitcast<u32>(scene[t+15u].z)==0u { return normal; }
@@ -155,7 +167,22 @@ fn sky_index(d: vec3<f32>) -> u32 {
 }
 fn sky_color(d: vec3<f32>) -> vec3<f32> {
     if config.sky.y == 0u { return vec3(0.0); }
-    return scene[config.sky.x + sky_index(d)].xyz;
+    var phi = atan2(d.y, d.x);
+    if phi < 0.0 { phi += 2.0 * PI; }
+    let fx = phi * (256.0 / (2.0 * PI)) - 0.5;
+    let fy = clamp((d.z + 1.0) * 64.0 - 0.5, 0.0, 127.0);
+    let ix = i32(floor(fx));
+    let x0 = u32(((ix % 256) + 256) % 256);
+    let x1 = (x0 + 1u) % 256u;
+    let y0 = u32(floor(fy));
+    let y1 = min(y0 + 1u, 127u);
+    let tx = fx - floor(fx);
+    let ty = fy - f32(y0);
+    let c00 = scene[config.sky.x + x0 + 256u * y0].xyz;
+    let c10 = scene[config.sky.x + x1 + 256u * y0].xyz;
+    let c01 = scene[config.sky.x + x0 + 256u * y1].xyz;
+    let c11 = scene[config.sky.x + x1 + 256u * y1].xyz;
+    return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
 }
 fn cell_probability(index: u32) -> f32 {
     var before = 0.0;

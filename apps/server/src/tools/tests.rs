@@ -1414,3 +1414,79 @@ fn pbr_slots_shader_graph_optics_motion_and_fog_mcp_round_trip() {
     .expect("set fog");
     assert!(scene.data.render.fog.as_ref().unwrap().is_active());
 }
+
+#[test]
+fn selection_and_render_settings_respect_three_tier_revisions() {
+    use std::sync::atomic::Ordering;
+
+    let state = EngineState::new();
+    state
+        .execute_tool("add_primitive", json!({"type": "cube", "name": "A"}))
+        .unwrap();
+    state
+        .execute_tool("add_primitive", json!({"type": "cube", "name": "B"}))
+        .unwrap();
+    let proj_after_model = state.revision.load(Ordering::Relaxed);
+    let model_after_model = state.model_revision.load(Ordering::Relaxed);
+    assert!(proj_after_model >= 2);
+    assert_eq!(proj_after_model, model_after_model);
+
+    // Viewport-only selection/cursor/mode must NOT bump project revision or model_revision
+    state
+        .execute_tool(
+            "object_ops",
+            json!({"operation": "select_active", "object": "A"}),
+        )
+        .unwrap();
+    state
+        .execute_tool(
+            "object_ops",
+            json!({"operation": "set_cursor", "location": [1.0, 2.0, 3.0]}),
+        )
+        .unwrap();
+    assert_eq!(state.revision.load(Ordering::Relaxed), proj_after_model);
+    assert_eq!(
+        state.model_revision.load(Ordering::Relaxed),
+        model_after_model
+    );
+    assert_eq!(
+        state.scene.lock().unwrap().data.active_object.as_deref(),
+        Some("A")
+    );
+
+    // Render settings bump project revision (dirty state) without invalidating model_revision
+    state
+        .execute_tool("set_render_settings", json!({"lighting": true}))
+        .unwrap();
+    assert_eq!(state.revision.load(Ordering::Relaxed), proj_after_model + 1);
+    assert_eq!(
+        state.model_revision.load(Ordering::Relaxed),
+        model_after_model
+    );
+}
+
+#[test]
+fn png_output_is_compressed_well_below_uncompressed_size() {
+    let w = 1920u32;
+    let h = 1080u32;
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = ((y * w + x) * 4) as usize;
+            rgba[idx] = (x % 256) as u8;
+            rgba[idx + 1] = (y % 256) as u8;
+            rgba[idx + 2] = 128;
+            rgba[idx + 3] = 255;
+        }
+    }
+    let png = meteor::assets::png::encode_rgba_png(w, h, &rgba);
+    // Uncompressed 1080p RGBA is ~8.3 MB; compressed should be well under 500 KB
+    assert!(
+        png.len() < 500_000,
+        "expected compressed 1080p PNG < 500 KB, got {} bytes",
+        png.len()
+    );
+    let decoded = image::load_from_memory(&png).expect("valid compressed PNG");
+    assert_eq!(decoded.width(), w);
+    assert_eq!(decoded.height(), h);
+}

@@ -446,7 +446,6 @@ export function initInteractions({ onShadingChange }) {
     });
   }
 
-  document.getElementById('add-primitive-select')?.addEventListener('change', (e) => {
     const val = e.target.value;
     if (!val) return;
     callTool('add_primitive', { type: val });

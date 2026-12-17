@@ -175,12 +175,20 @@ pub(super) fn resolve_viewport_camera(scene: &Scene, opts: &RenderOptions) -> Re
     };
 
     let view_mat = Mat4::look_at_rh(eye, center, up);
-    let proj_mat = if is_ortho {
-        let half_h = radius * 1.35;
+    let effective_ortho = is_ortho || opts.ortho_height.is_some_and(|h| h.is_finite() && h > 0.0);
+    let effective_fov = opts
+        .fov_deg
+        .filter(|f| f.is_finite() && (1.0..179.0).contains(f))
+        .unwrap_or(45.0);
+    let proj_mat = if effective_ortho {
+        let half_h = opts
+            .ortho_height
+            .filter(|h| h.is_finite() && *h > 0.0)
+            .map_or(radius * 1.35, |h| h * 0.5);
         let half_w = half_h * aspect;
         Mat4::orthographic_rh(half_w, half_h, 0.01, radius * 20.0)
     } else {
-        Mat4::perspective_rh(45.0f32.to_radians(), aspect, 0.05, radius * 50.0)
+        Mat4::perspective_rh(effective_fov.to_radians(), aspect, 0.05, radius * 50.0)
     };
     let forward = (center - eye).normalized_or(Vec3::Y);
     let right = forward.cross(up).normalized_or(Vec3::X);
@@ -192,8 +200,8 @@ pub(super) fn resolve_viewport_camera(scene: &Scene, opts: &RenderOptions) -> Re
         right,
         up: ortho_up,
         radius,
-        is_ortho,
-        fov_deg: 45.0,
+        is_ortho: effective_ortho,
+        fov_deg: effective_fov,
         optics: None,
     }
 }

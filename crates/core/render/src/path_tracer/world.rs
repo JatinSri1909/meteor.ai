@@ -808,22 +808,48 @@ impl World<'_> {
         }
         const MAP_SIZE: usize = 256;
         let mut scratch = GraphScratch::new();
-        for (material, graph_index, [u0, v0, u1, v1], triangles) in maps {
-            if data.len() + 1 + 3 * MAP_SIZE * MAP_SIZE > (128 << 20) / 16 {
+        for (material, graph_index, _limits, triangles) in maps {
+            // Bake in unit [0, 1] UV space with repeat wrapping in WGSL so tiled UVs keep full texel resolution.
+            let max_img_dim = [
+                material.texture.as_ref(),
+                material.normal_map.as_ref(),
+                material.roughness_map.as_ref(),
+                material.metallic_map.as_ref(),
+                material.emissive_map.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .filter_map(|t| match t {
+                assets::material::ProceduralTexture::Image { width, height, .. } => {
+                    Some((*width).max(*height) as usize)
+                }
+                _ => None,
+            })
+            .max()
+            .unwrap_or(MAP_SIZE);
+            let desired = if max_img_dim > MAP_SIZE {
+                512
+            } else {
+                MAP_SIZE
+            };
+            let map_size = if data.len() + 1 + 3 * desired * desired <= (128 << 20) / 16 {
+                desired
+            } else {
+                MAP_SIZE
+            };
+            if data.len() + 1 + 3 * map_size * map_size > (128 << 20) / 16 {
                 return Err("GPU scene texture tables exceed 128 MiB. Select CPU or auto".into());
             }
             let offset = f32::from_bits(data.len() as u32);
             for start in triangles {
                 data[start + 15][2] = offset;
             }
-            let du = (u1 - u0).max(1e-6);
-            let dv = (v1 - v0).max(1e-6);
-            data.push([u0, v0, du, dv]);
+            data.push([0.0, 0.0, map_size as f32, 1.0]);
             let compiled = graph_index.and_then(|idx| self.compiled_graphs.get(idx));
-            for y in 0..MAP_SIZE {
-                for x in 0..MAP_SIZE {
-                    let u = u0 + du * x as f32 / (MAP_SIZE - 1) as f32;
-                    let v_coord = v0 + dv * y as f32 / (MAP_SIZE - 1) as f32;
+            for y in 0..map_size {
+                for x in 0..map_size {
+                    let u = (x as f32 + 0.5) / map_size as f32;
+                    let v_coord = (y as f32 + 0.5) / map_size as f32;
                     let surface = if let Some(graph) = compiled {
                         let input = GraphEvalInput {
                             uv: [u, v_coord],

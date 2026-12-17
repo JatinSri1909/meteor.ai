@@ -438,7 +438,6 @@ export function rebuildThreeScene(payload, { syncModeAndGizmoUI, partial = false
   }
   syncModeAndGizmoUI(payload);
 
-  const hudActive = document.getElementById('hud-active');
   if (hudActive) hudActive.textContent = payload.active_object || 'No selection';
   document.getElementById('hud-stats').textContent =
     totalVerts.toLocaleString() + ' vertices \u2022 ' + totalTris.toLocaleString() + ' triangles';

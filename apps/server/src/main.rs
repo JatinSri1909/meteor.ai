@@ -110,7 +110,8 @@ fn main() {
 
         "exec" => {
             let json_output = args.iter().skip(1).any(|arg| arg == "--json");
-            let Some(path) = args.get(1).filter(|arg| arg.as_str() != "--json") else {
+            let fast = args.iter().skip(1).any(|arg| arg == "--fast");
+            let Some(path) = args.iter().skip(1).find(|arg| !arg.starts_with("--")) else {
                 exec_error(
                     json_output,
                     None,
@@ -131,7 +132,7 @@ fn main() {
                     &format!("Expected a JSON array in '{path}': {err}"),
                 )
             });
-            if args.iter().skip(2).any(|arg| arg == "--fast") {
+            if fast {
                 if steps
                     .iter()
                     .any(|step| matches!(step["name"].as_str(), Some("undo" | "redo")))

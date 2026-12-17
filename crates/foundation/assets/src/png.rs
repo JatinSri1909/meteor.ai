@@ -1,23 +1,33 @@
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::{ExtendedColorType, ImageEncoder};
+
 pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(((width as usize) * (height as usize)).max(1024));
+    let encoder =
+        PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Adaptive);
+    if encoder
+        .write_image(rgba, width, height, ExtendedColorType::Rgba8)
+        .is_ok()
+    {
+        return out;
+    }
+    encode_rgba_png_uncompressed(width, height, rgba)
+}
+
+fn encode_rgba_png_uncompressed(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     let stride = (width as usize) * 4;
     let mut raw = Vec::with_capacity((stride + 1) * (height as usize));
     for y in 0..(height as usize) {
         raw.push(0); // filter type 0 (None)
         raw.extend_from_slice(&rgba[y * stride..(y + 1) * stride]);
     }
-
-    // Wrap raw scanlines in zlib stored blocks
     let mut zlib = Vec::with_capacity(raw.len() + 64);
-    zlib.push(0x78); // CMF
-    zlib.push(0x01); // FLG
+    zlib.push(0x78);
+    zlib.push(0x01);
     let mut pos = 0;
     while pos < raw.len() {
         let chunk_len = (raw.len() - pos).min(65535);
-        let is_final = if pos + chunk_len >= raw.len() {
-            1u8
-        } else {
-            0u8
-        };
+        let is_final = u8::from(pos + chunk_len >= raw.len());
         zlib.push(is_final);
         let len_u16 = chunk_len as u16;
         zlib.extend_from_slice(&len_u16.to_le_bytes());
@@ -27,18 +37,12 @@ pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     }
     let adler = adler32(&raw);
     zlib.extend_from_slice(&adler.to_be_bytes());
-
     let mut out = Vec::with_capacity(zlib.len() + 64);
-    out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]); // PNG signature
-
+    out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
     let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&width.to_be_bytes());
     ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.push(8); // bit depth
-    ihdr.push(6); // color type RGBA
-    ihdr.push(0); // compression
-    ihdr.push(0); // filter
-    ihdr.push(0); // interlace
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
     write_png_chunk(&mut out, b"IHDR", &ihdr);
     write_png_chunk(&mut out, b"IDAT", &zlib);
     write_png_chunk(&mut out, b"IEND", &[]);
@@ -56,7 +60,6 @@ fn write_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
 fn adler32(data: &[u8]) -> u32 {
     let mut a: u32 = 1;
     let mut b: u32 = 0;
-    // Up to 5552 bytes fit in the Adler-32 accumulator before reduction.
     for block in data.chunks(5552) {
         for &byte in block {
             a += u32::from(byte);
@@ -87,7 +90,7 @@ const CRC_TABLE: [u32; 256] = {
 
 fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     for &byte in data {
-        crc = (crc >> 8) ^ CRC_TABLE[(crc as u8 ^ byte) as usize];
+        crc = (crc >> 8) ^ CRC_TABLE[((crc ^ u32::from(byte)) & 0xFF) as usize];
     }
     crc
 }

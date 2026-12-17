@@ -20,9 +20,29 @@ import {
 import { syncSceneLightsAndEnv } from '../viewport/lighting.js';
 import { snapViewportToCameraObject } from '../viewport/camera.js';
 
+let fxDirty = false;
+
+async function syncFxToServer() {
+  const fx = appState.fx;
+  const motionSamples = parseInt(document.getElementById('fx-motion-samples')?.value || '8', 10) || 8;
+  const res = await callTool('set_render_settings', {
+    lighting: fx.lighting,
+    shadows: fx.shadows,
+    ao: fx.ao,
+    bloom: fx.bloom,
+    pixel_size: fx.pixel_size,
+    exposure: fx.exposure,
+    shutter_frames: fx.shutter_frames ?? 0.0,
+    motion_samples: motionSamples,
+  });
+  if (res?.ok) fxDirty = false;
+  return res;
+}
+
 function syncRenderPanel(payload) {
   const r = payload.render || {};
   const fx = appState.fx;
+  if (!fxDirty) {
   fx.lighting = Boolean(r.lighting);
   fx.shadows = r.shadows !== false;
   fx.ao = r.ao ?? 0.0;
@@ -39,6 +59,7 @@ function syncRenderPanel(payload) {
   }
   const elMotionSamples = document.getElementById('fx-motion-samples');
   if (elMotionSamples) elMotionSamples.value = String(fx.motion_samples);
+  }
   const fog = r.fog || {};
   const elFogEn = document.getElementById('fx-fog-enabled');
   if (elFogEn) elFogEn.checked = Boolean(fog.enabled);
@@ -119,6 +140,7 @@ export function initRenderPanel() {
   const camSelectEl = document.getElementById('render-camera-select');
 
   fxLightingEl?.addEventListener('change', () => {
+    fxDirty = true;
     fx.lighting = fxLightingEl.checked;
     if (appState.latestState) {
       appState.latestState.render = { ...(appState.latestState.render || {}), lighting: fx.lighting };
@@ -128,6 +150,7 @@ export function initRenderPanel() {
   });
 
   fxShadowsEl?.addEventListener('change', () => {
+    fxDirty = true;
     fx.shadows = fxShadowsEl.checked;
     applyPostFxPreview();
   });
@@ -141,6 +164,7 @@ export function initRenderPanel() {
 
   for (const { el, key, valId, parse, fmt } of sliderBindings) {
     el?.addEventListener('input', () => {
+      fxDirty = true;
       const parsed = parse(el.value);
       fx[key] = Number.isNaN(parsed) ? 0 : parsed;
       const valEl = document.getElementById(valId);
@@ -183,6 +207,7 @@ export function initRenderPanel() {
   });
 
   document.getElementById('fx-shutter')?.addEventListener('input', (e) => {
+    fxDirty = true;
     fx.shutter_frames = parseFloat(e.target.value) || 0.0;
     const sv = document.getElementById('fx-shutter-val');
     if (sv) sv.textContent = fx.shutter_frames.toFixed(2);
@@ -225,18 +250,12 @@ export function initRenderPanel() {
     callTool('clear_material_graph', { material_name: matName });
   });
 
+  document.getElementById('fx-motion-samples')?.addEventListener('input', () => {
+    fxDirty = true;
+  });
+
   document.getElementById('btn-sync-render')?.addEventListener('click', () => {
-    const motionSamples = parseInt(document.getElementById('fx-motion-samples')?.value || '8', 10) || 8;
-    callTool('set_render_settings', {
-      lighting: fx.lighting,
-      shadows: fx.shadows,
-      ao: fx.ao,
-      bloom: fx.bloom,
-      pixel_size: fx.pixel_size,
-      exposure: fx.exposure,
-      shutter_frames: fx.shutter_frames ?? 0.0,
-      motion_samples: motionSamples,
-    });
+    syncFxToServer();
   });
 }
 
@@ -293,8 +312,15 @@ function initStillRender() {
     if (camera) {
       args.camera_object = camera;
     } else {
-      args.eye = getActiveCamera().position.toArray();
+      const activeCam = getActiveCamera();
+      const orthoH = getActiveOrthoHeight();
+      args.eye = activeCam.position.toArray();
       args.target = controls.target.toArray();
+      if (activeCam.isOrthographicCamera && orthoH) {
+        args.ortho_height = orthoH / Math.max(activeCam.zoom, 0.01);
+      } else {
+        args.fov_deg = perspCamera.fov;
+      }
     }
     if (args.engine === 'path_tracer') {
       args.samples = samples.valueAsNumber;
@@ -305,6 +331,9 @@ function initStillRender() {
     }
 
     try {
+      if (fxDirty) {
+        await syncFxToServer();
+      }
       const { blob, backend, fallback } = await fetchRenderPng(args);
       if (imageUrl) URL.revokeObjectURL(imageUrl);
       imageUrl = URL.createObjectURL(blob);

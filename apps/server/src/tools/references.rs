@@ -85,10 +85,23 @@ fn quality(q: &str) -> Result<(usize, usize, usize, usize), String> {
     }
 }
 fn decode(s: &str) -> Result<Vec<u8>, String> {
+    let trimmed = s.trim();
+    let payload = if let Some(idx) = trimmed.find(";base64,") {
+        if trimmed[..idx].starts_with("data:") {
+            &trimmed[idx + ";base64,".len()..]
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
     let mut out = Vec::new();
     let mut bits = 0;
     let mut value = 0u32;
-    for c in s.bytes() {
+    for c in payload.bytes() {
+        if c.is_ascii_whitespace() {
+            continue;
+        }
         let digit = match c {
             b'A'..=b'Z' => c - b'A',
             b'a'..=b'z' => c - b'a' + 26,
@@ -264,7 +277,7 @@ fn control(state: &EngineState, s: &mut Session, a: &Value) -> Result<ToolOutput
         "accept" if !s.running => {
             let model = s.current.model.as_ref().ok_or("No preview")?;
             let mut scene = state.scene.lock().unwrap();
-            if s.revision != state.revision.load(Ordering::Relaxed) {
+            if s.revision != state.model_revision.load(Ordering::Relaxed) {
                 return Err(
                     "Scene changed. Refit or reload the saved session before accepting".into(),
                 );
@@ -411,7 +424,7 @@ pub(super) fn execute(state: &EngineState, name: &str, a: Value) -> Result<ToolO
     if s.running && !matches!(name, "compare_reference" | "reference_analyze") {
         return Err("A reconstruction is running".into());
     }
-    let revision = state.revision.load(Ordering::Relaxed);
+    let revision = state.model_revision.load(Ordering::Relaxed);
     if name == "reference_ops" {
         return manage(&mut s, &a, revision);
     }

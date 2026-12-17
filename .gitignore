@@ -24,3 +24,5 @@ Thumbs.db
 *_patch.txt
 # Local Meteor projects
 /projects/
+__pycache__/
+*.pyc

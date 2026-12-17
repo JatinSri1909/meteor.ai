@@ -99,6 +99,12 @@ export function initReferences() {
   let features = {}, marking = false, sourceBounds;
   function redrawFeatures() {
     ctx.clearRect(0,0,512,512);
+    for (const [sx, sy, sr] of strokes) {
+      ctx.fillStyle = sr > 0 ? '#58b870aa' : '#ff5738aa';
+      ctx.beginPath();
+      ctx.arc(sx * 512, sy * 512, Math.abs(sr) * 512, 0, Math.PI * 2);
+      ctx.fill();
+    }
     el('feature-list').textContent=Object.keys(features).join(', ');
     if (!sourceBounds) return;
     const [left,top,width,height]=sourceBounds;
@@ -133,6 +139,10 @@ export function initReferences() {
       const [left,top,width,height]=sourceBounds;
       const scale=Math.max(width,height)/.85;
       const feature=el('feature').value.trim();
+      if (!feature) {
+        message('Enter a feature name before placing a point.');
+        return;
+      }
       features[feature]=[
         left+width*.5+((e.clientX-rect.left)/rect.width-.5)*scale,
         top+height*.5+((e.clientY-rect.top)/rect.height-.5)*scale,

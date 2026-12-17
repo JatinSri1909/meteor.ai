@@ -216,7 +216,7 @@ fn handle_connection(
         ("GET" | "POST", "/api/projects") => {
             let result = if method == "GET" {
                 crate::projects::request(&state, &json!({}))
-            } else if headers.get("content-type").map(String::as_str) != Some("application/json") {
+            } else if !has_media_type(&headers, "application/json") {
                 Err("Expected application/json".into())
             } else {
                 serde_json::from_slice(&body)
@@ -226,7 +226,7 @@ fn handle_connection(
             write_result(&mut stream, result)
         }
         ("POST", "/api/import") => {
-            if headers.get("content-type").map(String::as_str) != Some("application/octet-stream") {
+            if !has_media_type(&headers, "application/octet-stream") {
                 return write_result(&mut stream, Err("Expected a binary file upload".into()));
             }
             let params = parse_query(query_str);
@@ -293,7 +293,7 @@ fn handle_connection(
                     let resp = json!({ "ok": false, "error": e });
                     write_http_response(
                         &mut stream,
-                        "200 OK",
+                        "400 Bad Request",
                         "application/json",
                         resp.to_string().as_bytes(),
                     )
@@ -446,7 +446,7 @@ fn write_render(
                     }
                 }
             }
-            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Meteor-Render-Backend: {backend}\r\nX-Meteor-Render-Fallback: {fallback}\r\nX-Meteor-Render-Adapter: {adapter}\r\nServer-Timing: {timings}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: X-Meteor-Render-Backend, X-Meteor-Render-Fallback\r\nConnection: close\r\n\r\n", png.len())?;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Meteor-Render-Backend: {backend}\r\nX-Meteor-Render-Fallback: {fallback}\r\nX-Meteor-Render-Adapter: {adapter}\r\nServer-Timing: {timings}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: X-Meteor-Render-Backend, X-Meteor-Render-Fallback, X-Meteor-Render-Adapter, Server-Timing\r\nConnection: close\r\n\r\n", png.len())?;
             stream.write_all(&png)?;
             stream.flush()
         }
@@ -474,11 +474,55 @@ fn render_query(params: &HashMap<String, String>) -> Result<Value, String> {
     Ok(Value::Object(args))
 }
 
+fn has_media_type(headers: &HashMap<String, String>, expected: &str) -> bool {
+    headers
+        .get("content-type")
+        .and_then(|v| v.split(';').next())
+        .map(str::trim)
+        .is_some_and(|mt| mt.eq_ignore_ascii_case(expected))
+}
+
+fn url_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex = |b: u8| -> Option<u8> {
+                    match b {
+                        b'0'..=b'9' => Some(b - b'0'),
+                        b'a'..=b'f' => Some(b - b'a' + 10),
+                        b'A'..=b'F' => Some(b - b'A' + 10),
+                        _ => None,
+                    }
+                };
+                if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn parse_query(q: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     for pair in q.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
-            map.insert(k.to_string(), v.to_string());
+            map.insert(url_decode(k), url_decode(v));
         }
     }
     map
@@ -542,13 +586,23 @@ fn handle_websocket(
 
     let (tx, rx) = mpsc::channel::<String>();
     let initial = state.register_ws(tx, binary);
-    let mut write_stream = stream.try_clone()?;
+    let write_stream = Arc::new(std::sync::Mutex::new(stream));
+    let writer_handle = Arc::clone(&write_stream);
 
-    // Writer thread pushes scene updates to client
+    // Writer thread pushes scene updates to client under mutex so Pongs never interleave mid-frame
     thread::spawn(move || {
-        let _ = write_ws_frame(&mut write_stream, 0x1, initial.as_bytes());
+        if let Ok(mut guard) = writer_handle.lock() {
+            if write_ws_frame(&mut guard, 0x1, initial.as_bytes()).is_err() {
+                return;
+            }
+        }
         while let Ok(msg) = rx.recv() {
-            if write_ws_frame(&mut write_stream, 0x1, msg.as_bytes()).is_err() {
+            let ok = writer_handle
+                .lock()
+                .ok()
+                .and_then(|mut guard| write_ws_frame(&mut guard, 0x1, msg.as_bytes()).ok())
+                .is_some();
+            if !ok {
                 break;
             }
         }
@@ -559,7 +613,9 @@ fn handle_websocket(
         match opcode {
             0x8 => break, // Close
             0x9 => {
-                let _ = write_ws_frame(&mut stream, 0xA, &payload);
+                if let Ok(mut guard) = write_stream.lock() {
+                    let _ = write_ws_frame(&mut guard, 0xA, &payload);
+                }
             }
             0x1 => {
                 if let Ok(msg) = serde_json::from_slice::<Value>(&payload) {
@@ -578,20 +634,20 @@ fn handle_websocket(
 }
 
 fn write_ws_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> std::io::Result<()> {
-    let mut header = Vec::with_capacity(10);
-    header.push(0x80 | (opcode & 0x0F));
     let len = payload.len();
+    let mut frame = Vec::with_capacity(10 + len);
+    frame.push(0x80 | (opcode & 0x0F));
     if len < 126 {
-        header.push(len as u8);
+        frame.push(len as u8);
     } else if len <= 65535 {
-        header.push(126);
-        header.extend_from_slice(&(len as u16).to_be_bytes());
+        frame.push(126);
+        frame.extend_from_slice(&(len as u16).to_be_bytes());
     } else {
-        header.push(127);
-        header.extend_from_slice(&(len as u64).to_be_bytes());
+        frame.push(127);
+        frame.extend_from_slice(&(len as u64).to_be_bytes());
     }
-    stream.write_all(&header)?;
-    stream.write_all(payload)?;
+    frame.extend_from_slice(payload);
+    stream.write_all(&frame)?;
     stream.flush()
 }
 

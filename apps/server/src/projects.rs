@@ -69,7 +69,7 @@ fn name(args: &Value) -> Result<&str, String> {
         )
     {
         return Err(
-            "Use 1?80 letters, digits, spaces, hyphens or underscores for the project name.".into(),
+            "Use 1–80 letters, digits, spaces, hyphens or underscores for the project name.".into(),
         );
     }
     Ok(name)

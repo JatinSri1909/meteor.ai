@@ -89,6 +89,7 @@ pub struct EngineState {
     pub scene: Mutex<Scene>,
     pub projects: Mutex<crate::projects::Library>,
     pub revision: std::sync::atomic::AtomicU64,
+    pub model_revision: std::sync::atomic::AtomicU64,
     pub log: Mutex<Vec<ToolLogEntry>>,
     ws_clients: Mutex<Vec<(Sender<String>, bool)>>,
     meshes: Mutex<binary::MeshStore>,
@@ -107,6 +108,7 @@ impl EngineState {
             scene: Mutex::new(Scene::new()),
             projects: Default::default(),
             revision: Default::default(),
+            model_revision: Default::default(),
             log: Mutex::new(Vec::new()),
             meshes: Default::default(),
             references: Default::default(),
@@ -114,8 +116,15 @@ impl EngineState {
         }
     }
 
+    pub fn mark_project_changed(&self) {
+        self.revision
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn mark_changed(&self) {
         self.revision
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.model_revision
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -195,7 +204,19 @@ impl EngineState {
     }
 
     pub fn execute_tool(&self, name: &str, args: Value) -> Result<ToolOutput, String> {
-        let frame_only = args["operation"] == "set_frame";
+        let op_str = args["operation"].as_str().unwrap_or("");
+        let viewport_only = (name == "animation_ops" && op_str == "set_frame")
+            || (name == "object_ops"
+                && matches!(op_str, "select_active" | "select" | "set_cursor"))
+            || matches!(name, "set_mode" | "select_elements");
+        let project_settings_only = matches!(
+            name,
+            "set_render_settings"
+                | "set_environment"
+                | "set_camera"
+                | "set_camera_optics"
+                | "set_active_camera"
+        );
         let operation = if name == "object_ops" {
             args["operation"].as_str().map(str::to_owned)
         } else {
@@ -218,10 +239,12 @@ impl EngineState {
         } else {
             let mut scene = self.scene.lock().unwrap();
             let outcome = dispatch_tool(&mut scene, name, args);
-            if outcome.as_ref().is_ok_and(|out| out.mutated)
-                && !(name == "animation_ops" && frame_only)
-            {
-                self.mark_changed();
+            if outcome.as_ref().is_ok_and(|out| out.mutated) && !viewport_only {
+                if project_settings_only {
+                    self.mark_project_changed();
+                } else {
+                    self.mark_changed();
+                }
             }
             outcome
         };
