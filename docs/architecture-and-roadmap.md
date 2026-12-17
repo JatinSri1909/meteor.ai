@@ -129,6 +129,9 @@ The [implementation plan](pbr-nodes-and-optics.md) divides this work into five m
 - **Physical Camera Optics & Volumetrics:** Add thin-lens Depth of Field (aperture/f-stop and focus distance on `ObjectData::Camera`), temporal motion blur across `animation_ops` keyframes, and heterogeneous/homogeneous volumetric fog and god-rays.
 
 ### D. Agent-Native Diagnostic & Sequence Rendering
+
+The [implementation plan](diagnostic-and-sequence-rendering.md) defines the pass formats, frame scheduling, turntable cameras, review exports and acceptance tests.
+
 - **Multi-Pass AOV Output:** Allow `render_viewport` and `set_render_settings` to emit machine-readable Arbitrary Output Variables (`depth`, `normal`, `albedo`, `object_id`, `roughness`, `uv`) alongside the `beauty` pass so AI agents can programmatically verify silhouettes, scale, grounding, and material separation.
 - **Batch Sequence & Turntable Rendering:** Add first-class sequence rendering across `animation_ops` frame ranges, automated multi-angle camera turntables, and direct frame-sheet / GIF / MP4 export for visual review without external post-processing scripts.
 
