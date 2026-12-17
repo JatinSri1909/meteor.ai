@@ -1,5 +1,7 @@
 mod motion;
-use assets::material::{AlphaMode, Material, ProceduralTexture};
+use assets::material::{
+    AlphaMode, Material, ProceduralTexture, TextureChannel, TextureSlot, TextureSlotConfig,
+};
 use gltf::{buffer, camera::Projection, image as gltf_image, mesh::Mode};
 use math::{Mat4, Vec2, Vec3};
 use mesh::bmesh::BMesh;
@@ -264,6 +266,7 @@ impl Importer<'_> {
                 near: p.znear().max(0.001),
                 far: p.zfar().unwrap_or(200.0).max(p.znear() + 1.0),
                 target: None,
+                optics: None,
             },
             Projection::Orthographic(o) => ObjectData::Camera {
                 fov_deg: 45.0,
@@ -271,6 +274,7 @@ impl Importer<'_> {
                 near: o.znear().max(0.001),
                 far: o.zfar().max(o.znear() + 1.0),
                 target: None,
+                optics: None,
             },
         });
 
@@ -403,38 +407,150 @@ impl Importer<'_> {
             name = format!("{base}.{suffix:03}");
             suffix += 1;
         }
-        let pbr = source.pbr_metallic_roughness();
-        let texture = pbr
-            .base_color_texture()
-            .map(|t| self.image(t.texture().source()))
-            .transpose()?;
-        let normal = source.normal_texture();
-        let normal_map = normal
-            .as_ref()
-            .map(|t| self.image(t.texture().source()))
-            .transpose()?;
-        let alpha_mode = match source.alpha_mode() {
-            gltf::material::AlphaMode::Opaque => AlphaMode::Opaque,
-            gltf::material::AlphaMode::Blend => AlphaMode::Blend,
-            gltf::material::AlphaMode::Mask => AlphaMode::Mask {
-                cutoff: source.alpha_cutoff().unwrap_or(0.5),
-            },
+        let parse_tt = |warnings: &mut Vec<String>,
+                        exts: Option<&serde_json::Map<String, serde_json::Value>>,
+                        tex_coord: u32,
+                        slot_label: &str|
+         -> TextureSlotConfig {
+            let mut cfg = TextureSlotConfig::default();
+            if tex_coord != 0 {
+                let msg = format!(
+                    "GLB material '{name}' {slot_label} uses TEXCOORD_{tex_coord}; falling back to TEXCOORD_0."
+                );
+                if !warnings.iter().any(|w| w == &msg) {
+                    warnings.push(msg);
+                }
+            }
+            if let Some(tt) = exts.and_then(|e| e.get("KHR_texture_transform")) {
+                if let Some(arr) = tt.get("scale").and_then(|v| v.as_array()) {
+                    if arr.len() == 2 {
+                        cfg.uv_scale = [
+                            arr[0].as_f64().unwrap_or(1.0) as f32,
+                            arr[1].as_f64().unwrap_or(1.0) as f32,
+                        ];
+                    }
+                }
+                if let Some(arr) = tt.get("offset").and_then(|v| v.as_array()) {
+                    if arr.len() == 2 {
+                        let ox = arr[0].as_f64().unwrap_or(0.0) as f32;
+                        let oy_gltf = arr[1].as_f64().unwrap_or(0.0) as f32;
+                        cfg.uv_offset = [ox, 1.0 - cfg.uv_scale[1] - oy_gltf];
+                    }
+                }
+                if tt
+                    .get("rotation")
+                    .and_then(|v| v.as_f64())
+                    .is_some_and(|r| r.abs() > 1e-6)
+                {
+                    let msg = format!(
+                        "GLB material '{name}' {slot_label} KHR_texture_transform rotation is not supported and was ignored."
+                    );
+                    if !warnings.iter().any(|w| w == &msg) {
+                        warnings.push(msg);
+                    }
+                }
+                if tt
+                    .get("texCoord")
+                    .and_then(|v| v.as_u64())
+                    .is_some_and(|c| c != 0)
+                {
+                    let msg = format!(
+                        "GLB material '{name}' {slot_label} KHR_texture_transform texCoord override was mapped to TEXCOORD_0."
+                    );
+                    if !warnings.iter().any(|w| w == &msg) {
+                        warnings.push(msg);
+                    }
+                }
+            }
+            cfg
         };
-        self.scene.data.materials.insert(
-            name.clone(),
-            Material {
-                name: name.clone(),
-                base_color: pbr.base_color_factor(),
-                metallic: pbr.metallic_factor(),
-                roughness: pbr.roughness_factor(),
-                emissive: source.emissive_factor(),
-                texture,
-                normal_map,
-                alpha_mode,
-                normal_strength: normal.map_or(1.0, |t| t.scale()),
-                ..Material::default()
+
+        let pbr = source.pbr_metallic_roughness();
+        let mut mat = Material {
+            name: name.clone(),
+            base_color: pbr.base_color_factor(),
+            metallic: pbr.metallic_factor(),
+            roughness: pbr.roughness_factor(),
+            emissive: source.emissive_factor(),
+            alpha_mode: match source.alpha_mode() {
+                gltf::material::AlphaMode::Opaque => AlphaMode::Opaque,
+                gltf::material::AlphaMode::Blend => AlphaMode::Blend,
+                gltf::material::AlphaMode::Mask => AlphaMode::Mask {
+                    cutoff: source.alpha_cutoff().unwrap_or(0.5),
+                },
             },
-        );
+            ..Material::default()
+        };
+
+        if let Some(t) = pbr.base_color_texture() {
+            mat.texture = Some(self.image(t.texture().source())?);
+            let mut cfg = parse_tt(
+                self.warnings,
+                t.extensions(),
+                t.tex_coord(),
+                "baseColorTexture",
+            );
+            let f = pbr.base_color_factor();
+            if (f[0] - 1.0).abs() > 1e-4 || (f[1] - 1.0).abs() > 1e-4 || (f[2] - 1.0).abs() > 1e-4 {
+                cfg.color_multiplier = Some([f[0], f[1], f[2]]);
+            }
+            mat.set_slot_config(TextureSlot::Color, cfg);
+        }
+        if let Some(t) = source.normal_texture() {
+            mat.normal_map = Some(self.image(t.texture().source())?);
+            mat.normal_strength = t.scale();
+            let cfg = parse_tt(
+                self.warnings,
+                t.extensions(),
+                t.tex_coord(),
+                "normalTexture",
+            );
+            mat.set_slot_config(TextureSlot::Normal, cfg);
+        }
+        if let Some(t) = pbr.metallic_roughness_texture() {
+            let img = self.image(t.texture().source())?;
+            let base_cfg = parse_tt(
+                self.warnings,
+                t.extensions(),
+                t.tex_coord(),
+                "metallicRoughnessTexture",
+            );
+            mat.roughness_map = Some(img.clone());
+            let mut r_cfg = base_cfg;
+            r_cfg.channel = TextureChannel::G;
+            r_cfg.multiplier = Some(pbr.roughness_factor());
+            mat.set_slot_config(TextureSlot::Roughness, r_cfg);
+
+            mat.metallic_map = Some(img);
+            let mut m_cfg = base_cfg;
+            m_cfg.channel = TextureChannel::B;
+            m_cfg.multiplier = Some(pbr.metallic_factor());
+            mat.set_slot_config(TextureSlot::Metallic, m_cfg);
+        }
+        if let Some(t) = source.occlusion_texture() {
+            mat.ao_map = Some(self.image(t.texture().source())?);
+            let mut cfg = parse_tt(
+                self.warnings,
+                t.extensions(),
+                t.tex_coord(),
+                "occlusionTexture",
+            );
+            cfg.channel = TextureChannel::R;
+            cfg.multiplier = Some(t.strength());
+            mat.set_slot_config(TextureSlot::Ao, cfg);
+        }
+        if let Some(t) = source.emissive_texture() {
+            mat.emissive_map = Some(self.image(t.texture().source())?);
+            let mut cfg = parse_tt(
+                self.warnings,
+                t.extensions(),
+                t.tex_coord(),
+                "emissiveTexture",
+            );
+            cfg.color_multiplier = Some(source.emissive_factor());
+            mat.set_slot_config(TextureSlot::Emissive, cfg);
+        }
+        self.scene.data.materials.insert(name.clone(), mat);
         self.materials.insert(index, name.clone());
         Ok(name)
     }

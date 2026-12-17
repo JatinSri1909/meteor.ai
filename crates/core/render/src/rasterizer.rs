@@ -114,8 +114,11 @@ pub(super) fn rasterize_triangle(
     let inv_area = 1.0 / area;
     let inverse_w = pts.map(|p| 1.0 / (*vp * math::Vec4::new(p.x, p.y, p.z, 1.0)).w);
 
+    let compiled_graph = mat.compile_graph().ok().flatten();
+    let mut graph_scratch = assets::shader_graph::GraphScratch::new();
     // Per-triangle tangent/bitangent basis for normal & bump mapping
-    let has_normal_detail = mat.normal_map.is_some() || mat.bump_map.is_some();
+    let has_normal_detail =
+        mat.normal_map.is_some() || mat.bump_map.is_some() || compiled_graph.is_some();
     let (tri_t, tri_b) = if has_normal_detail {
         let e1 = pts[1] - pts[0];
         let e2 = pts[2] - pts[0];
@@ -169,7 +172,23 @@ pub(super) fn rasterize_triangle(
             let [w0, w1, w2] = weights.map(|v| v / sum);
             let u = uvs[0].x * w0 + uvs[1].x * w1 + uvs[2].x * w2;
             let v = uvs[0].y * w0 + uvs[1].y * w1 + uvs[2].y * w2;
-            let rgba = mat.sample_rgba(u, v);
+            let surface = if let Some(graph) = compiled_graph.as_ref() {
+                let interp_pos = pts[0] * w0 + pts[1] * w1 + pts[2] * w2;
+                let interp_n =
+                    (norms[0] * w0 + norms[1] * w1 + norms[2] * w2).normalized_or(Vec3::Z);
+                let interp_curv = curvs[0] * w0 + curvs[1] * w1 + curvs[2] * w2;
+                let input = assets::shader_graph::GraphEvalInput {
+                    uv: [u, v],
+                    object_position: interp_pos,
+                    normal: interp_n,
+                    view: -cam_dir,
+                    curvature: interp_curv,
+                };
+                mat.evaluate_surface(Some(graph), &input, &mut graph_scratch)
+            } else {
+                mat.sample_surface(u, v)
+            };
+            let rgba = surface.base_color;
             let alpha = rgba[3].clamp(0.0, 1.0);
             if let AlphaMode::Mask { cutoff } = mat.alpha_mode {
                 if alpha < cutoff {
@@ -200,7 +219,7 @@ pub(super) fn rasterize_triangle(
                 n = -n;
             }
             if has_normal_detail {
-                if let Some(tn) = mat.sample_normal_tangent(u, v) {
+                if let Some(tn) = surface.normal_tangent {
                     let t = (tri_t - n * n.dot(tri_t)).normalized_or(Vec3::X);
                     let mut b = n.cross(t).normalized_or(Vec3::Y);
                     if b.dot(tri_b) < 0.0 {
@@ -210,7 +229,7 @@ pub(super) fn rasterize_triangle(
                 }
             }
 
-            let hemi = 0.22 + 0.14 * (n.z * 0.5 + 0.5);
+            let hemi = (0.22 + 0.14 * (n.z * 0.5 + 0.5)) * surface.ao;
             let kd = n.dot(key_l).max(0.0) * 0.72;
             let fd = n.dot(fill_l).max(0.0) * 0.28;
             let rd = n.dot(rim_l).max(0.0) * 0.22;
@@ -243,14 +262,15 @@ pub(super) fn rasterize_triangle(
                     let refl_dir = (cam_dir - n * (2.0 * cam_dir.dot(n))).normalized_or(n);
                     let env_spec = env.sample(refl_dir);
                     let ndotv = n.dot(view).clamp(0.0, 1.0);
-                    let f0 =
-                        Vec3::new(0.04, 0.04, 0.04) * (1.0 - mat.metallic) + base * mat.metallic;
+                    let f0 = Vec3::new(0.04, 0.04, 0.04) * (1.0 - surface.metallic)
+                        + base * surface.metallic;
                     let fresnel = f0 + (Vec3::new(1.0, 1.0, 1.0) - f0) * (1.0 - ndotv).powf(5.0);
-                    let kd_ibl = (1.0 - mat.metallic) * (1.0 - mat.transmission).max(0.0);
-                    let spec_att = (1.0 - mat.roughness * 0.75).clamp(0.1, 1.0);
-                    mul3(base, irr) * (0.45 * kd_ibl) + mul3(env_spec, fresnel) * spec_att
+                    let kd_ibl = (1.0 - surface.metallic) * (1.0 - mat.transmission).max(0.0);
+                    let spec_att = (1.0 - surface.roughness * 0.75).clamp(0.1, 1.0);
+                    mul3(base, irr) * (0.45 * kd_ibl * surface.ao)
+                        + mul3(env_spec, fresnel) * (spec_att * surface.ao)
                 } else {
-                    base * (0.28 + 0.1 * n.z)
+                    base * ((0.28 + 0.1 * n.z) * surface.ao)
                 };
                 if lighting {
                     for source in lights {
@@ -259,8 +279,8 @@ pub(super) fn rasterize_triangle(
                             n,
                             view,
                             base,
-                            mat.metallic,
-                            mat.roughness,
+                            surface.metallic,
+                            surface.roughness,
                             mat.subsurface,
                             sss_color,
                         );
@@ -279,7 +299,7 @@ pub(super) fn rasterize_triangle(
                 acc
             };
 
-            rgb += Vec3::from_array(mat.emissive);
+            rgb += Vec3::from_array(surface.emissive);
             if let Some(env) = hdr_env {
                 rgb = aces_tonemap(rgb, env.exposure);
             } else {

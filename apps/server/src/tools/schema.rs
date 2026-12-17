@@ -78,6 +78,9 @@ pub fn mcp_tool_definitions() -> Value {
                     "ortho_height": { "type": ["number", "null"] },
                     "near": { "type": "number" },
                     "far": { "type": "number" },
+                    "focus_distance": { "type": "number" },
+                    "f_stop": { "type": ["number", "null"] },
+                    "sensor_height_mm": { "type": "number" },
                     "set_active": { "type": "boolean" }
                 }
             }

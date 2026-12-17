@@ -200,4 +200,11 @@ export function syncSceneLightsAndEnv(payload) {
     scene.background = bgCol;
     scene.fog = new THREE.Fog(bgCol, 22, 65);
   }
+
+  const volFog = payload.render?.fog;
+  if (volFog && volFog.enabled && volFog.extinction > 0) {
+    const alb = Array.isArray(volFog.albedo) ? volFog.albedo : [0.9, 0.92, 0.95];
+    const fogColor = new THREE.Color(alb[0], alb[1], alb[2]);
+    scene.fog = new THREE.FogExp2(fogColor, volFog.extinction);
+  }
 }

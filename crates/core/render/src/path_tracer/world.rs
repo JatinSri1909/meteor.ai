@@ -1,6 +1,7 @@
 use super::{covered, epsilon, max_channel, mis, spawn, Rng};
 use crate::studio::{HdrEnvironment, Light};
-use assets::material::Material;
+use assets::material::{Material, SampledSurface};
+use assets::shader_graph::{CompiledGraph, GraphEvalInput, GraphScratch};
 use math::{
     bvh::{Ray, TriangleBvh},
     orthonormal_basis, ray_triangle_intersect, Vec2, Vec3,
@@ -10,13 +11,17 @@ use std::f32::consts::{PI, TAU};
 
 pub(super) struct Triangle<'a> {
     positions: [Vec3; 3],
+    object_positions: [Vec3; 3],
     normals: [Vec3; 3],
     uvs: [Vec2; 3],
+    curvatures: [f32; 3],
     pub normal: Vec3,
     pub material: Option<&'a Material>,
+    pub graph_index: Option<usize>,
     pub object: usize,
     pub closed: bool,
     pub emission: Vec3,
+    pub emissive_weight: f32,
     area: f32,
     light_probability: f32,
 }
@@ -41,18 +46,87 @@ impl Hit<'_> {
             .map_or([1.0; 4], |material| material.sample_rgba(uv.x, uv.y))
     }
 
-    pub fn shading_normal(&self, geom: Vec3) -> Vec3 {
+    pub fn object_position(&self) -> Vec3 {
+        let [a, b, c] = self.triangle.object_positions;
+        a * self.bary[0] + b * self.bary[1] + c * self.bary[2]
+    }
+
+    pub fn curvature(&self) -> f32 {
+        let [a, b, c] = self.triangle.curvatures;
+        a * self.bary[0] + b * self.bary[1] + c * self.bary[2]
+    }
+
+    pub fn smooth_normal(&self, geom: Vec3) -> Vec3 {
         let [a, b, c] = self.triangle.normals;
         let mut n = (a * self.bary[0] + b * self.bary[1] + c * self.bary[2]).normalized_or(geom);
         if n.dot(geom) < 0.0 {
             n = -n;
         }
+        n
+    }
+
+    pub fn surface_with(
+        &self,
+        world: &World<'_>,
+        view: Vec3,
+        geom: Vec3,
+        scratch: &mut GraphScratch,
+    ) -> SampledSurface {
         let uv = self.uv();
-        let Some(tangent_normal) = self
+        let Some(material) = self.triangle.material else {
+            return SampledSurface {
+                base_color: [1.0; 4],
+                normal_tangent: None,
+                roughness: 0.5,
+                metallic: 0.0,
+                emissive: self.triangle.emission.to_array(),
+                ao: 1.0,
+            };
+        };
+        let compiled = self
             .triangle
-            .material
-            .and_then(|mat| mat.sample_normal_tangent(uv.x, uv.y))
-        else {
+            .graph_index
+            .and_then(|idx| world.compiled_graphs.get(idx));
+        if compiled.is_some() {
+            let input = GraphEvalInput {
+                uv: [uv.x, uv.y],
+                object_position: self.object_position(),
+                normal: self.smooth_normal(geom),
+                view,
+                curvature: self.curvature(),
+            };
+            material.evaluate_surface(compiled, &input, scratch)
+        } else {
+            material.sample_surface(uv.x, uv.y)
+        }
+    }
+
+    pub fn emission_with(
+        &self,
+        world: &World<'_>,
+        view: Vec3,
+        geom: Vec3,
+        scratch: &mut GraphScratch,
+    ) -> Vec3 {
+        if let Some(material) = self.triangle.material {
+            if self.triangle.graph_index.is_some() {
+                let surface = self.surface_with(world, view, geom, scratch);
+                return Vec3::from_array(surface.emissive).max(Vec3::ZERO);
+            }
+            let uv = self.uv();
+            Vec3::from_array(material.sample_emissive(uv.x, uv.y)).max(Vec3::ZERO)
+        } else {
+            self.triangle.emission
+        }
+    }
+
+    pub fn shading_normal_with(&self, geom: Vec3, tangent_normal: Option<Vec3>) -> Vec3 {
+        let [a, b, c] = self.triangle.normals;
+        let mut n = (a * self.bary[0] + b * self.bary[1] + c * self.bary[2]).normalized_or(geom);
+        if n.dot(geom) < 0.0 {
+            n = -n;
+        }
+        let Some(tangent_normal) = tangent_normal else {
             return n;
         };
         let [a, b, c] = self.triangle.positions;
@@ -156,26 +230,31 @@ enum Source {
     Triangle(usize),
 }
 
-struct LightSample {
-    direction: Vec3,
-    distance: f32,
-    radiance: Vec3,
-    pdf: f32,
-    delta: bool,
+pub(super) struct LightSample {
+    pub direction: Vec3,
+    pub distance: f32,
+    pub radiance: Vec3,
+    pub pdf: f32,
+    pub delta: bool,
 }
 
 pub(super) struct World<'a> {
     triangles: Vec<Triangle<'a>>,
+    compiled_graphs: Vec<CompiledGraph>,
     tree: TriangleBvh,
     sky: Option<Sky>,
     sources: Vec<Source>,
     distribution: Distribution,
+    pub fog: Option<assets::hdr::VolumetricFog>,
 }
 
 impl<'a> World<'a> {
     pub fn new(scene: &'a Scene) -> Self {
         static DEFAULT: std::sync::LazyLock<Material> = std::sync::LazyLock::new(Material::default);
         let mut triangles = Vec::new();
+        let mut compiled_graphs: Vec<CompiledGraph> = Vec::new();
+        let mut graph_cache: std::collections::HashMap<*const Material, Option<usize>> =
+            std::collections::HashMap::new();
         for (object, obj) in scene.data.objects.iter().enumerate() {
             if !scene.is_object_visible(&obj.name) {
                 continue;
@@ -215,16 +294,37 @@ impl<'a> World<'a> {
                     .get(mesh.material_indices.get(face).copied().unwrap_or(0))
                     .copied()
                     .unwrap_or(&DEFAULT);
+                let graph_index = *graph_cache
+                    .entry(std::ptr::from_ref(material))
+                    .or_insert_with(|| {
+                        material.compile_graph().ok().flatten().map(|g| {
+                            let idx = compiled_graphs.len();
+                            compiled_graphs.push(g);
+                            idx
+                        })
+                    });
+                let object_positions = indices.map(|i| Vec3::from_array(mesh.positions[i]));
+                let curvatures = indices.map(|i| mesh.curvatures.get(i).copied().unwrap_or(0.0));
+                let mut emissive_weight = material.estimated_emissive_luminance();
+                if let Some(g_idx) = graph_index {
+                    if compiled_graphs[g_idx].emissive_connected {
+                        emissive_weight = emissive_weight.max(1.0);
+                    }
+                }
                 triangles.push(Triangle {
                     positions,
+                    object_positions,
                     normals: indices
                         .map(|i| matrix.transform_normal(Vec3::from_array(mesh.normals[i]))),
                     uvs: indices.map(|i| Vec2::new(mesh.uvs[i][0], mesh.uvs[i][1])),
+                    curvatures,
                     normal: normal * (orientation / (2.0 * area)),
                     material: Some(material),
+                    graph_index,
                     object,
                     closed,
                     emission: Vec3::from_array(material.emissive).max(Vec3::ZERO),
+                    emissive_weight,
                     area,
                     light_probability: 0.0,
                 });
@@ -232,7 +332,7 @@ impl<'a> World<'a> {
         }
         let lights = Light::collect(scene);
         let has_lights = lights.iter().any(|light| light.energy > 0.0)
-            || triangles.iter().any(|t| max_channel(t.emission) > 0.0);
+            || triangles.iter().any(|t| t.emissive_weight > 0.0);
         let sky = scene
             .data
             .render
@@ -260,13 +360,17 @@ impl<'a> World<'a> {
                 ] {
                     triangles.push(Triangle {
                         positions,
+                        object_positions: positions,
                         normals: [-light.direction; 3],
                         uvs: [Vec2::ZERO; 3],
+                        curvatures: [0.0; 3],
                         normal: -light.direction,
                         material: None,
+                        graph_index: None,
                         object: usize::MAX,
                         closed: false,
                         emission: light.color * light.energy,
+                        emissive_weight: luminance(light.color * light.energy),
                         area: light.size_x * light.size_y * 0.5,
                         light_probability: 0.0,
                     });
@@ -278,7 +382,7 @@ impl<'a> World<'a> {
         }
         let tree = TriangleBvh::build_by(&mut triangles, |t| t.positions);
         for (i, triangle) in triangles.iter().enumerate() {
-            let weight = luminance(triangle.emission) * triangle.area;
+            let weight = triangle.emissive_weight * triangle.area;
             if weight > 0.0 {
                 weights.push(weight);
                 sources.push(Source::Triangle(i));
@@ -290,12 +394,15 @@ impl<'a> World<'a> {
                 triangles[*i].light_probability = distribution.probability(index);
             }
         }
+        let fog = scene.data.render.fog.clone().filter(|f| f.is_active());
         Self {
             triangles,
+            compiled_graphs,
             tree,
             sky,
             sources,
             distribution,
+            fog,
         }
     }
 
@@ -367,7 +474,12 @@ impl<'a> World<'a> {
         self.closest(ray, far, Some(object))
     }
 
-    fn sample(&self, origin: Vec3, rng: &mut Rng) -> Option<LightSample> {
+    fn sample(
+        &self,
+        origin: Vec3,
+        rng: &mut Rng,
+        scratch: &mut GraphScratch,
+    ) -> Option<LightSample> {
         let (index, probability) = self.distribution.sample(rng)?;
         match &self.sources[index] {
             Source::Sky => {
@@ -410,23 +522,29 @@ impl<'a> World<'a> {
                 let point = a * bary[0] + b * bary[1] + c * bary[2];
                 let delta = point - origin;
                 let distance = delta.length();
-                if distance <= epsilon(origin)
-                    || !covered(
-                        &Hit {
-                            triangle,
-                            point,
-                            distance,
-                            bary,
-                        },
-                        rng,
-                    )
-                {
+                let hit = Hit {
+                    triangle,
+                    point,
+                    distance,
+                    bary,
+                };
+                if distance <= epsilon(origin) || !covered(&hit, rng) {
+                    return None;
+                }
+                let dir = delta / distance;
+                let light_geom = if dir.dot(triangle.normal) < 0.0 {
+                    triangle.normal
+                } else {
+                    -triangle.normal
+                };
+                let radiance = hit.emission_with(self, -dir, light_geom, scratch);
+                if max_channel(radiance) <= 0.0 {
                     return None;
                 }
                 Some(LightSample {
                     direction: delta / distance,
                     distance,
-                    radiance: triangle.emission,
+                    radiance,
                     pdf: self.area_pdf(triangle, delta),
                     delta: false,
                 })
@@ -439,9 +557,10 @@ impl<'a> World<'a> {
         point: Vec3,
         geom: Vec3,
         rng: &mut Rng,
+        scratch: &mut GraphScratch,
         eval: impl FnOnce(Vec3) -> (Vec3, f32),
     ) -> Vec3 {
-        let Some(sample) = self.sample(point, rng) else {
+        let Some(sample) = self.sample(point, rng, scratch) else {
             return Vec3::ZERO;
         };
         let (value, bsdf_pdf) = eval(sample.direction);
@@ -465,6 +584,34 @@ impl<'a> World<'a> {
             mis(sample.pdf, bsdf_pdf)
         };
         sample.radiance.comp_mul(value) * (w / sample.pdf)
+    }
+
+    /// Samples a light at a world-space volume point and checks shadow visibility.
+    pub fn sample_volume_light(
+        &self,
+        point: Vec3,
+        rng: &mut Rng,
+        scratch: &mut GraphScratch,
+    ) -> Option<LightSample> {
+        let sample = self.sample(point, rng, scratch)?;
+        if sample.pdf <= 0.0 || !sample.pdf.is_finite() || max_channel(sample.radiance) <= 0.0 {
+            return None;
+        }
+        let ray = Ray {
+            origin: point,
+            direction: sample.direction,
+        };
+        let mut far = sample.distance - 4.0 * epsilon(point);
+        let blocked = self.tree.traverse(&ray, &mut far, &mut |range, far| {
+            range.into_iter().any(|i| {
+                self.candidate(&ray, i, *far)
+                    .is_some_and(|hit| covered(&hit, rng))
+            })
+        });
+        if blocked {
+            return None;
+        }
+        Some(sample)
     }
 }
 
@@ -498,8 +645,9 @@ mod tests {
                 let radiance = world.environment(direction).x;
                 bsdf_sum += radiance + world.environment(cosine(Vec3::Z, &mut rng)).x;
                 mis_sum += radiance * mis(direction.z / PI, world.environment_pdf(direction));
+                let mut scratch = GraphScratch::new();
                 mis_sum += world
-                    .direct(Vec3::ZERO, Vec3::Z, &mut rng, |wi| {
+                    .direct(Vec3::ZERO, Vec3::Z, &mut rng, &mut scratch, |wi| {
                         let pdf = wi.z.max(0.0) / PI;
                         (WHITE * pdf, pdf)
                     })
@@ -535,6 +683,11 @@ mod tests {
 impl World<'_> {
     pub(super) fn gpu_scene(&self) -> Result<super::gpu::PackedScene, String> {
         use super::gpu::PackedScene;
+        if self.fog.is_some() {
+            return Err(
+                "GPU path tracing does not support volumetric fog. Use CPU or auto.".into(),
+            );
+        }
         let v = |v: Vec3, w| [v.x, v.y, v.z, w];
         let mut order: Vec<_> = (0..self.triangles.len()).collect();
         let nodes =
@@ -542,18 +695,25 @@ impl World<'_> {
         let mut remap = vec![0; order.len()];
         let mut data = Vec::new();
         let mut lookup = std::collections::HashMap::new();
-        let mut maps: Vec<(&Material, [f32; 4], Vec<usize>)> = Vec::new();
+        let mut maps: Vec<(&Material, Option<usize>, [f32; 4], Vec<usize>)> = Vec::new();
         for (index, original) in order.into_iter().enumerate() {
             remap[original] = index;
             let tri = &self.triangles[original];
+            if let Some(g_idx) = tri.graph_index {
+                if !self.compiled_graphs[g_idx].is_uv_only() {
+                    return Err(
+                        "GPU path tracing does not support view-, position-, normal-, or curvature-dependent shader graphs. Use CPU or auto."
+                            .into(),
+                    );
+                }
+            }
             let mat = tri.material;
             let start = data.len();
-            if let Some(m) = mat
-                .filter(|m| m.texture.is_some() || m.normal_map.is_some() || m.bump_map.is_some())
-            {
+            if let Some(m) = mat.filter(|m| m.has_any_map() || tri.graph_index.is_some()) {
                 let index = *lookup.entry(std::ptr::from_ref(m)).or_insert_with(|| {
                     maps.push((
                         m,
+                        tri.graph_index,
                         [
                             f32::INFINITY,
                             f32::INFINITY,
@@ -564,7 +724,7 @@ impl World<'_> {
                     ));
                     maps.len() - 1
                 });
-                let (_, limits, triangle_offsets) = &mut maps[index];
+                let (_, _, limits, triangle_offsets) = &mut maps[index];
                 for uv in tri.uvs {
                     limits[0] = limits[0].min(uv.x);
                     limits[1] = limits[1].min(uv.y);
@@ -647,8 +807,9 @@ impl World<'_> {
             }
         }
         const MAP_SIZE: usize = 256;
-        for (material, [u0, v0, u1, v1], triangles) in maps {
-            if data.len() + 1 + 2 * MAP_SIZE * MAP_SIZE > (128 << 20) / 16 {
+        let mut scratch = GraphScratch::new();
+        for (material, graph_index, [u0, v0, u1, v1], triangles) in maps {
+            if data.len() + 1 + 3 * MAP_SIZE * MAP_SIZE > (128 << 20) / 16 {
                 return Err("GPU scene texture tables exceed 128 MiB. Select CPU or auto".into());
             }
             let offset = f32::from_bits(data.len() as u32);
@@ -658,15 +819,27 @@ impl World<'_> {
             let du = (u1 - u0).max(1e-6);
             let dv = (v1 - v0).max(1e-6);
             data.push([u0, v0, du, dv]);
+            let compiled = graph_index.and_then(|idx| self.compiled_graphs.get(idx));
             for y in 0..MAP_SIZE {
                 for x in 0..MAP_SIZE {
                     let u = u0 + du * x as f32 / (MAP_SIZE - 1) as f32;
                     let v_coord = v0 + dv * y as f32 / (MAP_SIZE - 1) as f32;
-                    data.push(material.sample_rgba(u, v_coord));
-                    let normal = material
-                        .sample_normal_tangent(u, v_coord)
-                        .unwrap_or(Vec3::Z);
-                    data.push(v(normal, 0.0));
+                    let surface = if let Some(graph) = compiled {
+                        let input = GraphEvalInput {
+                            uv: [u, v_coord],
+                            object_position: Vec3::ZERO,
+                            normal: Vec3::Z,
+                            view: Vec3::Z,
+                            curvature: 0.0,
+                        };
+                        material.evaluate_surface(Some(graph), &input, &mut scratch)
+                    } else {
+                        material.sample_surface(u, v_coord)
+                    };
+                    data.push(surface.base_color);
+                    let normal = surface.normal_tangent.unwrap_or(Vec3::Z);
+                    data.push(v(normal, surface.roughness));
+                    data.push(v(Vec3::from_array(surface.emissive), surface.metallic));
                 }
             }
         }

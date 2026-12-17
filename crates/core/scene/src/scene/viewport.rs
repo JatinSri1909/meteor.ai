@@ -115,6 +115,10 @@ impl Scene {
                         &mut material.texture,
                         &mut material.normal_map,
                         &mut material.bump_map,
+                        &mut material.roughness_map,
+                        &mut material.metallic_map,
+                        &mut material.emissive_map,
+                        &mut material.ao_map,
                     ] {
                         if matches!(slot, Some(ProceduralTexture::Image { .. })) {
                             *slot = None;
@@ -146,12 +150,14 @@ impl Scene {
                     near,
                     far,
                     target,
+                    optics,
                 } => Some(ViewportCameraPayload {
                     fov_deg: *fov_deg,
                     ortho_height: *ortho_height,
                     near: *near,
                     far: *far,
                     target: *target,
+                    optics: *optics,
                 }),
                 _ => None,
             };

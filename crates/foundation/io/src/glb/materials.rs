@@ -37,6 +37,28 @@ impl Writer {
         let mut mat_names: Vec<String> = scene.data.materials.keys().cloned().collect();
         mat_names.sort();
 
+        let mut used_tex_transform = false;
+        let tex_info = |tex_idx: usize,
+                        cfg: assets::material::TextureSlotConfig,
+                        used_tt: &mut bool|
+         -> serde_json::Value {
+            let mut info = json!({ "index": tex_idx });
+            let has_scale =
+                (cfg.uv_scale[0] - 1.0).abs() > 1e-6 || (cfg.uv_scale[1] - 1.0).abs() > 1e-6;
+            let has_offset = cfg.uv_offset[0].abs() > 1e-6 || cfg.uv_offset[1].abs() > 1e-6;
+            if has_scale || has_offset {
+                *used_tt = true;
+                let gltf_oy = 1.0 - cfg.uv_scale[1] - cfg.uv_offset[1];
+                info["extensions"] = json!({
+                    "KHR_texture_transform": {
+                        "scale": cfg.uv_scale,
+                        "offset": [cfg.uv_offset[0], gltf_oy]
+                    }
+                });
+            }
+            info
+        };
+
         for (idx, mname) in mat_names.iter().enumerate() {
             self.mat_index_map.insert(mname.clone(), idx);
             let m = &scene.data.materials[mname];
@@ -53,14 +75,39 @@ impl Writer {
                     &mut self.gltf_images,
                     &mut self.gltf_textures,
                 );
-                pbr["baseColorTexture"] = json!({ "index": tex_idx });
+                let color_cfg = m.slot_config(assets::material::TextureSlot::Color);
+                pbr["baseColorTexture"] = tex_info(tex_idx, color_cfg, &mut used_tex_transform);
                 pbr["baseColorFactor"] = json!([1.0, 1.0, 1.0, m.base_color[3]]);
+            }
+            let orm_idx = m.bake_orm_png(256).map(|orm_png| {
+                push_png_texture(
+                    &orm_png,
+                    &mut self.bin,
+                    &mut self.buffer_views,
+                    &mut self.gltf_images,
+                    &mut self.gltf_textures,
+                )
+            });
+            if let Some(tex_idx) = orm_idx {
+                if m.roughness_map.is_some() || m.metallic_map.is_some() {
+                    pbr["metallicRoughnessTexture"] = json!({ "index": tex_idx });
+                    pbr["roughnessFactor"] = json!(1.0);
+                    pbr["metallicFactor"] = json!(1.0);
+                }
             }
             let mut mat_obj = json!({
                 "name": m.name,
                 "pbrMetallicRoughness": pbr,
                 "doubleSided": m.is_transparent()
             });
+            if let Some(tex_idx) = orm_idx {
+                if m.ao_map.is_some() {
+                    mat_obj["occlusionTexture"] = json!({
+                        "index": tex_idx,
+                        "strength": 1.0
+                    });
+                }
+            }
             if let Some(normal_png) = m.bake_normal_png(256) {
                 let tex_idx = push_png_texture(
                     &normal_png,
@@ -93,7 +140,17 @@ impl Writer {
                     mat_obj["alphaCutoff"] = json!(cutoff);
                 }
             }
-            if m.emissive[0] > 0.0 || m.emissive[1] > 0.0 || m.emissive[2] > 0.0 {
+            if let Some(em_png) = m.bake_emissive_png(256) {
+                let tex_idx = push_png_texture(
+                    &em_png,
+                    &mut self.bin,
+                    &mut self.buffer_views,
+                    &mut self.gltf_images,
+                    &mut self.gltf_textures,
+                );
+                mat_obj["emissiveTexture"] = json!({ "index": tex_idx });
+                mat_obj["emissiveFactor"] = json!([1.0, 1.0, 1.0]);
+            } else if m.emissive[0] > 0.0 || m.emissive[1] > 0.0 || m.emissive[2] > 0.0 {
                 mat_obj["emissiveFactor"] = json!(m.emissive);
             }
 
@@ -134,6 +191,15 @@ impl Writer {
                 });
             }
             self.gltf_materials.push(mat_obj);
+        }
+        if used_tex_transform
+            && !self
+                .extensions_used
+                .iter()
+                .any(|s| s == "KHR_texture_transform")
+        {
+            self.extensions_used
+                .push("KHR_texture_transform".to_string());
         }
     }
 }

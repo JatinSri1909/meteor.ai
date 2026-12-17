@@ -11,6 +11,9 @@ pub(crate) struct RenderMetadata {
     pub gpu_timings: Option<GpuTimings>,
     pub preparation_ms: f64,
     pub png_ms: f64,
+    pub effective_samples: Option<u32>,
+    pub motion_time_samples: Option<u32>,
+    pub fog_step_limited: bool,
 }
 
 pub(crate) fn render_request(
@@ -62,6 +65,9 @@ pub(crate) fn render_request(
                 gpu_timings: result.gpu_timings,
                 preparation_ms: result.preparation_ms,
                 png_ms: result.png_ms,
+                effective_samples: Some(result.effective_samples),
+                motion_time_samples: Some(result.motion_time_samples),
+                fog_step_limited: result.fog_step_limited,
             },
         )
     } else {
@@ -73,6 +79,9 @@ pub(crate) fn render_request(
                 gpu_timings: None,
                 preparation_ms: 0.0,
                 png_ms: 0.0,
+                effective_samples: None,
+                motion_time_samples: None,
+                fog_step_limited: false,
             },
         )
     };
@@ -157,6 +166,33 @@ pub(super) fn dispatch(scene: &mut Scene, name: &str, args: Value) -> Result<Too
                 .get("set_active")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
+            let optics = if args.get("optics").is_some_and(|v| !v.is_null()) {
+                let opt: meteor::studio::CameraOptics = parse_field(&args, "optics")?;
+                opt.validate(fov_deg)?;
+                Some(opt)
+            } else if args.get("focus_distance").is_some()
+                || args.get("f_stop").is_some()
+                || args.get("sensor_height_mm").is_some()
+            {
+                let mut opt = meteor::studio::CameraOptics::default();
+                if let Some(fd) = args.get("focus_distance").and_then(|v| v.as_f64()) {
+                    opt.focus_distance = fd as f32;
+                }
+                if let Some(fs) = args.get("f_stop") {
+                    opt.f_stop = if fs.is_null() {
+                        None
+                    } else {
+                        Some(parse_field(&args, "f_stop")?)
+                    };
+                }
+                if let Some(sh) = args.get("sensor_height_mm").and_then(|v| v.as_f64()) {
+                    opt.sensor_height_mm = sh as f32;
+                }
+                opt.validate(fov_deg)?;
+                Some(opt)
+            } else {
+                None
+            };
             let created = scene.add_camera(
                 obj_name,
                 location,
@@ -168,11 +204,19 @@ pub(super) fn dispatch(scene: &mut Scene, name: &str, args: Value) -> Result<Too
                 far,
                 set_active,
             )?;
+            if let Some(opt) = optics {
+                if let Some(obj) = scene.find_object_mut(&created) {
+                    if let ObjectData::Camera { optics: dst, .. } = &mut obj.data {
+                        *dst = Some(opt);
+                    }
+                }
+            }
             Ok(ToolOutput::ok(
                 format!("Added camera '{}'", created),
                 json!({
                     "name": created,
-                    "active_camera": scene.data.active_camera
+                    "active_camera": scene.data.active_camera,
+                    "optics": optics
                 }),
                 true,
             ))
@@ -455,6 +499,9 @@ pub(super) fn dispatch(scene: &mut Scene, name: &str, args: Value) -> Result<Too
                     "gpu_timings": metadata.gpu_timings,
                     "preparation_ms": metadata.preparation_ms,
                     "png_ms": metadata.png_ms,
+                    "effective_samples": metadata.effective_samples,
+                    "motion_time_samples": metadata.motion_time_samples,
+                    "fog_step_limited": metadata.fog_step_limited,
                     "base64_preview_len": png.len().div_ceil(3) * 4,
                     "scene": summary
                 }),

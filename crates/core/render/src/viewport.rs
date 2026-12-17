@@ -19,7 +19,40 @@ pub(super) fn scene_world_aabb(scene: &Scene) -> Aabb {
     b
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ResolvedCamera {
+    pub view_proj: Mat4,
+    pub eye: Vec3,
+    pub forward: Vec3,
+    pub right: Vec3,
+    pub up: Vec3,
+    pub radius: f32,
+    pub is_ortho: bool,
+    pub fov_deg: f32,
+    pub optics: Option<assets::hdr::CameraOptics>,
+}
+
+impl ResolvedCamera {
+    pub fn thin_lens(&self) -> Option<(f32, f32)> {
+        if self.is_ortho {
+            return None;
+        }
+        let optics = self.optics?;
+        let radius = optics.lens_radius(self.fov_deg)?;
+        if radius > 0.0 && optics.focus_distance > 0.0 {
+            Some((radius, optics.focus_distance))
+        } else {
+            None
+        }
+    }
+}
+
 pub(super) fn viewport_camera(scene: &Scene, opts: &RenderOptions) -> (Mat4, Vec3, f32) {
+    let cam = resolve_viewport_camera(scene, opts);
+    (cam.view_proj, cam.forward, cam.radius)
+}
+
+pub(super) fn resolve_viewport_camera(scene: &Scene, opts: &RenderOptions) -> ResolvedCamera {
     let aabb = scene_world_aabb(scene);
     let center = opts
         .target
@@ -41,6 +74,7 @@ pub(super) fn viewport_camera(scene: &Scene, opts: &RenderOptions) -> (Mat4, Vec
                     near,
                     far,
                     target,
+                    optics,
                 } = &obj.data
                 {
                     let wm = scene.object_world_matrix(&obj.name);
@@ -60,6 +94,8 @@ pub(super) fn viewport_camera(scene: &Scene, opts: &RenderOptions) -> (Mat4, Vec
                         let up = (wm.transform_point(Vec3::Y) - eye).normalized_or(Vec3::Z);
                         (eye + dir, dir, up)
                     };
+                    let right = direction.cross(up).normalized_or(Vec3::X);
+                    let ortho_up = right.cross(direction).normalized_or(Vec3::Z);
                     let near_c = near.max(0.001);
                     let far_c = far
                         .max((eye - aabb.center()).length() + radius * 3.0)
@@ -68,11 +104,17 @@ pub(super) fn viewport_camera(scene: &Scene, opts: &RenderOptions) -> (Mat4, Vec
                         Some(h) => Mat4::orthographic_rh(h * aspect * 0.5, h * 0.5, near_c, far_c),
                         None => Mat4::perspective_rh(fov_deg.to_radians(), aspect, near_c, far_c),
                     };
-                    return (
-                        projection * Mat4::look_at_rh(eye, aim, up),
-                        direction,
+                    return ResolvedCamera {
+                        view_proj: projection * Mat4::look_at_rh(eye, aim, up),
+                        eye,
+                        forward: direction,
+                        right,
+                        up: ortho_up,
                         radius,
-                    );
+                        is_ortho: ortho_height.is_some(),
+                        fov_deg: *fov_deg,
+                        optics: *optics,
+                    };
                 }
             }
         }
@@ -92,11 +134,19 @@ pub(super) fn viewport_camera(scene: &Scene, opts: &RenderOptions) -> (Mat4, Vec
                     Some(h) => Mat4::orthographic_rh(h * aspect * 0.5, h * 0.5, 0.001, far),
                     None => Mat4::perspective_rh(c.fov_deg.to_radians(), aspect, 0.01, far),
                 };
-                return (
-                    projection * Mat4::look_at_rh(eye, aim, up),
-                    direction,
+                let right = direction.cross(up).normalized_or(Vec3::X);
+                let ortho_up = right.cross(direction).normalized_or(Vec3::Z);
+                return ResolvedCamera {
+                    view_proj: projection * Mat4::look_at_rh(eye, aim, up),
+                    eye,
+                    forward: direction,
+                    right,
+                    up: ortho_up,
                     radius,
-                );
+                    is_ortho: c.ortho_height.is_some(),
+                    fov_deg: c.fov_deg,
+                    optics: c.optics,
+                };
             }
         }
     }
@@ -132,7 +182,20 @@ pub(super) fn viewport_camera(scene: &Scene, opts: &RenderOptions) -> (Mat4, Vec
     } else {
         Mat4::perspective_rh(45.0f32.to_radians(), aspect, 0.05, radius * 50.0)
     };
-    (proj_mat * view_mat, (center - eye).normalized(), radius)
+    let forward = (center - eye).normalized_or(Vec3::Y);
+    let right = forward.cross(up).normalized_or(Vec3::X);
+    let ortho_up = right.cross(forward).normalized_or(Vec3::Z);
+    ResolvedCamera {
+        view_proj: proj_mat * view_mat,
+        eye,
+        forward,
+        right,
+        up: ortho_up,
+        radius,
+        is_ortho,
+        fov_deg: 45.0,
+        optics: None,
+    }
 }
 
 /// Project pixels from a single viewport onto an evaluated object mesh.

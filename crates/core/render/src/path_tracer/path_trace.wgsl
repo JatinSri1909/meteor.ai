@@ -9,6 +9,10 @@ struct Config {
     options: vec4<u32>,
     offsets: vec4<u32>,
     sky: vec4<u32>,
+    lens_eye: vec4<f32>,
+    lens_right: vec4<f32>,
+    lens_up: vec4<f32>,
+    lens_forward: vec4<f32>,
 }
 struct Guide { albedo_depth: vec4<f32>, normal: vec4<f32> }
 @group(0) @binding(0) var<uniform> config: Config;
@@ -56,15 +60,19 @@ fn uv_at(t: u32, bary: vec2<f32>) -> vec2<f32> {
 }
 fn material_map(t: u32, bary: vec2<f32>, channel: u32) -> vec4<f32> {
     let offset = bitcast<u32>(scene[t+15u].z);
-    if offset==0u { return select(scene[t+7u],vec4(0.0,0.0,1.0,0.0),channel==1u); }
+    if offset==0u {
+        if channel==1u { return vec4(0.0,0.0,1.0,scene[t+9u].x); }
+        if channel==2u { return vec4(scene[t+8u].xyz,scene[t+9u].y); }
+        return scene[t+7u];
+    }
     let bounds = scene[offset];
     let pos = clamp((uv_at(t,bary)-bounds.xy)/bounds.zw,vec2(0.0),vec2(1.0))*255.0;
     let a = vec2<u32>(pos);
     let b = min(a+vec2(1u),vec2(255u));
     let p = offset+1u+channel;
     return mix(
-        mix(scene[p+2u*(a.y*256u+a.x)],scene[p+2u*(a.y*256u+b.x)],fract(pos.x)),
-        mix(scene[p+2u*(b.y*256u+a.x)],scene[p+2u*(b.y*256u+b.x)],fract(pos.x)),fract(pos.y));
+        mix(scene[p+3u*(a.y*256u+a.x)],scene[p+3u*(a.y*256u+b.x)],fract(pos.x)),
+        mix(scene[p+3u*(b.y*256u+a.x)],scene[p+3u*(b.y*256u+b.x)],fract(pos.x)),fract(pos.y));
 }
 fn mapped_normal(t: u32, bary: vec2<f32>, normal: vec3<f32>, geom: vec3<f32>) -> vec3<f32> {
     if bitcast<u32>(scene[t+15u].z)==0u { return normal; }
@@ -190,12 +198,14 @@ fn sample_light(p: vec3<f32>, rng: ptr<function,u32>) -> LightSample {
             let t = bitcast<u32>(header.w)*16u;
             let u = sqrt(random(rng));
             let v = random(rng);
-            if !covered(t,vec2(u*(1.0-v),u*v),rng) { return none; }
+            let tri_bary = vec2(u*(1.0-v),u*v);
+            if !covered(t,tri_bary,rng) { return none; }
             let q = scene[t].xyz*(1.0-u) + scene[t+1u].xyz*u*(1.0-v) + scene[t+2u].xyz*u*v;
             let delta = q-p;
             let len = length(delta);
             if len < 1e-6 { return none; }
-            return LightSample(delta/len,len,scene[t+8u].xyz,area_pdf(t,delta),false);
+            let em = max(material_map(t,tri_bary,2u).xyz,vec3(0.0));
+            return LightSample(delta/len,len,em,area_pdf(t,delta),false);
         }
         if header.z == 2.0 {
             return LightSample(scene[at+1u].xyz,FAR,scene[at+2u].xyz,header.y,true);
@@ -308,13 +318,16 @@ fn integrate(origin: vec3<f32>, direction: vec3<f32>, limit: f32, rng: ptr<funct
         let gn = select(-normal,normal,front);
         let properties = scene[t+13u];
         let base = clamp(material_map(t,hit.uv,0u).xyz,vec3(0.0),vec3(1.0));
+        let m1 = material_map(t,hit.uv,1u);
+        let m2 = material_map(t,hit.uv,2u);
         var n = normalize(scene[t+3u].xyz*(1.0-hit.uv.x-hit.uv.y)+scene[t+4u].xyz*hit.uv.x+scene[t+5u].xyz*hit.uv.y);
         if dot(n,gn)<0.0 { n = -n; }
         n = mapped_normal(t,hit.uv,n,gn);
         if dot(n,-d)<=0.0 { n = gn; }
         if bounce == 0u { *guide = Guide(vec4(base,hit.t),vec4(n,0.0)); }
         if front || properties.z == 0.0 {
-            result += weight*scene[t+8u].xyz*select(power(pdf,area_pdf(t,p-previous)),1.0,pdf<=0.0);
+            let em = select(max(m2.xyz,vec3(0.0)),scene[t+8u].xyz,properties.z > 0.5);
+            result += weight*em*select(power(pdf,area_pdf(t,p-previous)),1.0,pdf<=0.0);
         }
         if properties.z > 0.5 || bounce == config.image.w { break; }
         let mat = scene[t+9u];
@@ -338,7 +351,7 @@ fn integrate(origin: vec3<f32>, direction: vec3<f32>, limit: f32, rng: ptr<funct
                 if exiting + 1u < depth { eta = 1.0; }
             }
         }
-        let surface = Surface(n,gn,-d,base,clamp(mat.x,0.0,1.0),clamp(mat.y,0.0,1.0),
+        let surface = Surface(n,gn,-d,base,clamp(m1.w,0.0,1.0),clamp(m2.w,0.0,1.0),
             clamp(mat.z,0.0,1.0),select(0.0,clamp(scene[t+11u].w,0.0,1.0),front&&closed),eta,!closed);
         let w = weights(surface);
         let light = sample_light(p,rng);
@@ -444,10 +457,20 @@ fn trace_image(@builtin(global_invocation_id) invocation: vec3<u32>) {
         let xy = (vec2<f32>(id.xy)+vec2(random(&rng),random(&rng)))/vec2<f32>(config.image.xy)*vec2(2.0,-2.0)+vec2(-1.0,1.0);
         let near4 = config.inverse*vec4(xy,-1.0,1.0);
         let far4 = config.inverse*vec4(xy,1.0,1.0);
-        let o = near4.xyz/near4.w;
-        let d = far4.xyz/far4.w-o;
+        var o = near4.xyz/near4.w;
+        var d = far4.xyz/far4.w-o;
+        let max_dist = length(d);
+        var dir = normalize(d);
+        if config.lens_eye.w > 0.0 && config.lens_right.w > 0.0 {
+            let cos_theta = max(dot(dir, config.lens_forward.xyz), 1e-6);
+            let focus_point = config.lens_eye.xyz + dir * (config.lens_right.w / cos_theta);
+            let r = config.lens_eye.w * sqrt(random(&rng));
+            let theta = 2.0 * PI * random(&rng);
+            o = config.lens_eye.xyz + config.lens_right.xyz * (r * cos(theta)) + config.lens_up.xyz * (r * sin(theta));
+            dir = normalize(focus_point - o);
+        }
         var guide = Guide(vec4(0.0),vec4(0.0));
-        let value = integrate(o,normalize(d),length(d),&rng,&guide);
+        let value = integrate(o,dir,max_dist,&rng,&guide);
         if all(abs(value)<vec3(FAR)) {
             sum += value;
             let lum = luminance(value);

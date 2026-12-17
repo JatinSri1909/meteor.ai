@@ -1242,3 +1242,175 @@ fn path_preview_settings_are_discoverable_and_preserve_legacy_defaults() {
     assert_eq!(schema["backend"]["default"], "cpu");
     assert_eq!(schema["denoise"]["default"], false);
 }
+
+#[test]
+fn pbr_slots_shader_graph_optics_motion_and_fog_mcp_round_trip() {
+    let mut scene = Scene::new();
+    let tools = mcp_tool_definitions();
+    let names: std::collections::HashSet<&str> = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    for expected in [
+        "load_texture",
+        "set_material_graph",
+        "clear_material_graph",
+        "set_camera_optics",
+        "set_environment",
+        "set_render_settings",
+    ] {
+        assert!(names.contains(expected), "missing schema for {expected}");
+    }
+
+    // Create a tiny temporary PNG for load_texture
+    let png_path = std::env::temp_dir().join("meteor_pbr_slot_test.png");
+    let png_bytes = meteor::assets::png::encode_rgba_png(
+        2,
+        2,
+        &[
+            255, 64, 192, 255, 0, 255, 128, 255, 128, 0, 255, 255, 64, 128, 0, 255,
+        ],
+    );
+    std::fs::write(&png_path, png_bytes).unwrap();
+
+    // Load roughness map with UV transform and channel selection
+    dispatch_tool(
+        &mut scene,
+        "load_texture",
+        json!({
+            "material_name": "TestPbr",
+            "slot": "roughness",
+            "path": png_path.to_str().unwrap(),
+            "uv_scale": [2.0, 2.0],
+            "uv_offset": [-0.25, 0.5],
+            "channel": "g"
+        }),
+    )
+    .expect("load roughness");
+    assert!(scene.data.materials["TestPbr"].roughness_map.is_some());
+
+    // Edit UV transform without reloading image
+    dispatch_tool(
+        &mut scene,
+        "load_texture",
+        json!({
+            "material_name": "TestPbr",
+            "slot": "roughness",
+            "uv_scale": [3.0, 3.0]
+        }),
+    )
+    .expect("edit uv transform");
+    assert_eq!(
+        scene.data.materials["TestPbr"]
+            .slot_config(meteor::material::TextureSlot::Roughness)
+            .uv_scale,
+        [3.0, 3.0]
+    );
+
+    // Clear slot and undo restores it
+    dispatch_tool(
+        &mut scene,
+        "load_texture",
+        json!({
+            "material_name": "TestPbr",
+            "slot": "roughness",
+            "clear": true
+        }),
+    )
+    .expect("clear slot");
+    assert!(scene.data.materials["TestPbr"].roughness_map.is_none());
+    scene.undo().expect("undo clear");
+    assert!(scene.data.materials["TestPbr"].roughness_map.is_some());
+    let _ = std::fs::remove_file(&png_path);
+
+    // Invalid shader graph must fail AND leave undo history untouched
+    let undo_before = scene.summary().undo_depth;
+    let err = dispatch_tool(
+        &mut scene,
+        "set_material_graph",
+        json!({
+            "material_name": "TestPbr",
+            "graph": {
+                "nodes": [
+                    {"id": "g", "kind": "geometry"},
+                    {"id": "out", "kind": "surface_output"}
+                ],
+                "links": [
+                    {"from_node": "g", "from_socket": "position", "to_node": "out", "to_socket": "roughness"}
+                ]
+            }
+        }),
+    )
+    .err()
+    .expect("type mismatch should fail");
+    assert!(err.contains("roughness"));
+    assert_eq!(scene.summary().undo_depth, undo_before);
+    assert!(scene.data.materials["TestPbr"].graph.is_none());
+
+    // Valid shader graph succeeds and can be cleared
+    dispatch_tool(
+        &mut scene,
+        "set_material_graph",
+        json!({
+            "material_name": "TestPbr",
+            "graph": {
+                "nodes": [
+                    {"id": "fres", "kind": "fresnel", "ior": 1.5},
+                    {"id": "out", "kind": "surface_output"}
+                ],
+                "links": [
+                    {"from_node": "fres", "from_socket": "fac", "to_node": "out", "to_socket": "roughness"}
+                ]
+            }
+        }),
+    )
+    .expect("valid graph");
+    assert!(scene.data.materials["TestPbr"].graph.is_some());
+    dispatch_tool(
+        &mut scene,
+        "clear_material_graph",
+        json!({"material_name": "TestPbr"}),
+    )
+    .expect("clear graph");
+    assert!(scene.data.materials["TestPbr"].graph.is_none());
+
+    // Camera optics, motion blur, and volumetric fog
+    dispatch_tool(
+        &mut scene,
+        "add_camera",
+        json!({"name": "DofCam", "location": [0.0, -5.0, 1.0], "target": [0.0, 0.0, 0.0], "focus_distance": 5.0, "f_stop": 2.8}),
+    )
+    .expect("add camera with optics");
+    dispatch_tool(
+        &mut scene,
+        "set_camera_optics",
+        json!({"camera": "DofCam", "focus_distance": 3.5, "f_stop": 1.4}),
+    )
+    .expect("update camera optics");
+    dispatch_tool(
+        &mut scene,
+        "set_render_settings",
+        json!({"shutter_frames": 1.5, "motion_samples": 6}),
+    )
+    .expect("set motion blur");
+    assert!((scene.data.render.shutter_frames - 1.5).abs() < 1e-6);
+    assert_eq!(scene.data.render.motion_samples, 6);
+
+    dispatch_tool(
+        &mut scene,
+        "set_environment",
+        json!({
+            "fog": {
+                "enabled": true,
+                "extinction": 0.08,
+                "albedo": [0.9, 0.92, 0.95],
+                "anisotropy": 0.4,
+                "max_distance": 30.0
+            }
+        }),
+    )
+    .expect("set fog");
+    assert!(scene.data.render.fog.as_ref().unwrap().is_active());
+}

@@ -129,51 +129,238 @@ pub(super) fn dispatch(scene: &mut Scene, name: &str, args: Value) -> Result<Too
     let result = match name {
         "compare_reference" => return compare(scene, &args),
         "load_texture" => {
-            let path: String = parse_field(&args, "path")?;
+            use meteor::material::{Material, TextureChannel, TextureSlot};
             let material: String = parse_field(&args, "material_name")?;
-            let slot = args.get("slot").and_then(|v| v.as_str()).unwrap_or("color");
-            let image = load_image(&path)?.into_rgba8();
-            let (width, height) = image.dimensions();
-            let tex = ProceduralTexture::Image {
-                width,
-                height,
-                rgba: image.into_raw().into(),
+            let slot_str = args.get("slot").and_then(|v| v.as_str()).unwrap_or("color");
+            let slot = TextureSlot::parse(slot_str)?;
+            let clear = parse_field_or(&args, "clear", false)?;
+            let path_opt: Option<String> = match args.get("path") {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(parse_field(&args, "path")?),
             };
-            match slot {
-                "color" | "base_color" => {
-                    scene.set_material_with_texture(
-                        &material,
-                        None,
-                        None,
-                        None,
-                        None,
-                        Some(Some(tex)),
-                    );
+            if clear {
+                if !scene.data.materials.contains_key(&material) {
+                    return Err(format!("Material '{material}' not found"));
                 }
-                "normal" => {
-                    scene.set_material_with_texture(&material, None, None, None, None, None);
-                    if let Some(m) = scene.data.materials.get_mut(&material) {
-                        m.normal_map = Some(tex);
+                scene.push_undo("load_texture");
+                if let Some(m) = scene.data.materials.get_mut(&material) {
+                    m.clear_slot(slot);
+                }
+                json!({"material": material, "slot": slot.as_str(), "cleared": true})
+            } else {
+                let mut cfg = scene
+                    .data
+                    .materials
+                    .get(&material)
+                    .map(|m| m.slot_config(slot))
+                    .unwrap_or_default();
+                if args.get("uv_scale").is_some() {
+                    cfg.uv_scale = parse_field(&args, "uv_scale")?;
+                }
+                if args.get("uv_offset").is_some() {
+                    cfg.uv_offset = parse_field(&args, "uv_offset")?;
+                }
+                if let Some(ch_val) = args.get("channel") {
+                    if let Some(ch_str) = ch_val.as_str() {
+                        cfg.channel = TextureChannel::parse(ch_str)?;
+                    } else if !ch_val.is_null() {
+                        return Err("channel must be a string".into());
                     }
                 }
-                "bump" => {
-                    scene.set_material_with_texture(&material, None, None, None, None, None);
-                    if let Some(m) = scene.data.materials.get_mut(&material) {
-                        m.bump_map = Some(tex);
+                if let Some(m_val) = args.get("multiplier") {
+                    if m_val.is_null() {
+                        cfg.multiplier = None;
+                    } else {
+                        cfg.multiplier = Some(parse_field(&args, "multiplier")?);
                     }
                 }
-                other => return Err(format!("Unknown texture slot '{}'", other)),
+                if let Some(cm_val) = args.get("color_multiplier") {
+                    if cm_val.is_null() {
+                        cfg.color_multiplier = None;
+                    } else {
+                        cfg.color_multiplier = Some(parse_field(&args, "color_multiplier")?);
+                    }
+                }
+                cfg.validate()?;
+
+                let loaded = if let Some(path) = path_opt {
+                    let image = load_image(&path)?.into_rgba8();
+                    let (width, height) = image.dimensions();
+                    let tex = ProceduralTexture::Image {
+                        width,
+                        height,
+                        rgba: image.into_raw().into(),
+                    };
+                    Some((tex, width, height))
+                } else {
+                    if !scene
+                        .data
+                        .materials
+                        .get(&material)
+                        .is_some_and(|m| m.slot_texture(slot).is_some())
+                    {
+                        return Err(format!(
+                            "Provide 'path' to load an image into '{}' slot '{}' (no existing map to update)",
+                            material,
+                            slot.as_str()
+                        ));
+                    }
+                    None
+                };
+
+                scene.push_undo("load_texture");
+                let entry = scene
+                    .data
+                    .materials
+                    .entry(material.clone())
+                    .or_insert_with(|| Material {
+                        name: material.clone(),
+                        ..Material::default()
+                    });
+                let (width, height) = if let Some((tex, w, h)) = loaded {
+                    entry.set_slot_texture(slot, Some(tex));
+                    (Some(w), Some(h))
+                } else {
+                    match entry.slot_texture(slot) {
+                        Some(ProceduralTexture::Image { width, height, .. }) => {
+                            (Some(*width), Some(*height))
+                        }
+                        _ => (None, None),
+                    }
+                };
+                entry.set_slot_config(slot, cfg);
+                json!({
+                    "material": material,
+                    "slot": slot.as_str(),
+                    "width": width,
+                    "height": height,
+                    "uv_scale": cfg.uv_scale,
+                    "uv_offset": cfg.uv_offset,
+                    "channel": cfg.channel,
+                    "multiplier": cfg.multiplier,
+                    "color_multiplier": cfg.color_multiplier
+                })
             }
-            json!({"material":material,"slot":slot,"width":width,"height":height})
+        }
+        "set_material_graph" => {
+            let material: String = parse_field(&args, "material_name")?;
+            let graph: meteor::shader_graph::MaterialGraph = parse_field(&args, "graph")?;
+            let compiled = graph.validate_and_compile()?;
+            let node_count = graph.nodes.len();
+            let link_count = graph.links.len();
+            let uv_only = compiled.is_uv_only();
+            let uses_view = compiled.uses_view;
+            let uses_curvature = compiled.uses_curvature;
+            scene.push_undo("set_material_graph");
+            let entry = scene
+                .data
+                .materials
+                .entry(material.clone())
+                .or_insert_with(|| meteor::material::Material {
+                    name: material.clone(),
+                    ..meteor::material::Material::default()
+                });
+            entry.graph = Some(graph);
+            json!({
+                "material": material,
+                "nodes": node_count,
+                "links": link_count,
+                "uv_only": uv_only,
+                "uses_view": uses_view,
+                "uses_curvature": uses_curvature
+            })
+        }
+        "set_camera_optics" => {
+            let cam_name = args
+                .get("camera")
+                .or_else(|| args.get("object"))
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+                .or_else(|| scene.data.active_camera.clone());
+            let clear = parse_field_or(&args, "clear", false)?;
+            let build_optics = |existing: Option<meteor::studio::CameraOptics>| -> Result<Option<meteor::studio::CameraOptics>, String> {
+                if clear {
+                    return Ok(None);
+                }
+                if args.get("optics").is_some_and(|v| !v.is_null()) {
+                    return Ok(Some(parse_field(&args, "optics")?));
+                }
+                let mut opt = existing.unwrap_or_default();
+                if args.get("focus_distance").is_some() {
+                    opt.focus_distance = parse_field(&args, "focus_distance")?;
+                }
+                if let Some(fs) = args.get("f_stop") {
+                    opt.f_stop = if fs.is_null() {
+                        None
+                    } else {
+                        Some(parse_field(&args, "f_stop")?)
+                    };
+                }
+                if args.get("sensor_height_mm").is_some() {
+                    opt.sensor_height_mm = parse_field(&args, "sensor_height_mm")?;
+                }
+                Ok(Some(opt))
+            };
+            if let Some(name) = cam_name {
+                let existing = scene.find_object(&name).and_then(|o| match &o.data {
+                    ObjectData::Camera { optics, .. } => *optics,
+                    _ => None,
+                });
+                let next = build_optics(existing)?;
+                scene.set_camera_optics(&name, next)?;
+                json!({"camera": name, "optics": next})
+            } else if let Some(mut cam) = scene.data.render.camera.clone() {
+                let next = build_optics(cam.optics)?;
+                if let Some(opt) = &next {
+                    opt.validate(cam.fov_deg)?;
+                }
+                scene.push_undo("set_camera_optics");
+                cam.optics = next;
+                scene.data.render.camera = Some(cam);
+                json!({"camera": "studio", "optics": next})
+            } else {
+                return Err("No active camera object or studio camera found".into());
+            }
+        }
+        "clear_material_graph" => {
+            let material: String = parse_field(&args, "material_name")?;
+            if !scene.data.materials.contains_key(&material) {
+                return Err(format!("Material '{material}' not found"));
+            }
+            scene.push_undo("clear_material_graph");
+            if let Some(m) = scene.data.materials.get_mut(&material) {
+                m.graph = None;
+            }
+            json!({"material": material, "cleared": true})
         }
         "set_camera" | "set_environment" | "set_render_settings" => {
             let mut settings = scene.data.render.clone();
             match name {
                 "set_camera" => {
-                    settings.camera = Some(
-                        serde_json::from_value::<Camera>(args.clone())
-                            .map_err(|e| e.to_string())?,
-                    )
+                    let mut cam = serde_json::from_value::<Camera>(args.clone())
+                        .map_err(|e| e.to_string())?;
+                    if cam.optics.is_none()
+                        && (args.get("focus_distance").is_some()
+                            || args.get("f_stop").is_some()
+                            || args.get("sensor_height_mm").is_some())
+                    {
+                        let mut opt = meteor::studio::CameraOptics::default();
+                        if args.get("focus_distance").is_some() {
+                            opt.focus_distance = parse_field(&args, "focus_distance")?;
+                        }
+                        if let Some(fs) = args.get("f_stop") {
+                            opt.f_stop = if fs.is_null() {
+                                None
+                            } else {
+                                Some(parse_field(&args, "f_stop")?)
+                            };
+                        }
+                        if args.get("sensor_height_mm").is_some() {
+                            opt.sensor_height_mm = parse_field(&args, "sensor_height_mm")?;
+                        }
+                        cam.optics = Some(opt);
+                    }
+                    settings.camera = Some(cam);
                 }
                 "set_environment" => {
                     if args.get("background").is_some() {
@@ -241,6 +428,53 @@ pub(super) fn dispatch(scene: &mut Scene, name: &str, args: Value) -> Result<Too
                             settings.hdr_environment = Some(env);
                         }
                     }
+                    let clear_fog = args
+                        .get("clear_fog")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                        || args.get("fog").is_some_and(|v| v.is_null());
+                    if clear_fog {
+                        settings.fog = None;
+                    } else if let Some(fog_val) = args.get("fog").filter(|v| v.is_object()) {
+                        let mut fog = settings.fog.clone().unwrap_or_default();
+                        if fog_val.get("enabled").is_some() {
+                            fog.enabled = parse_field(fog_val, "enabled")?;
+                        }
+                        if fog_val.get("extinction").is_some() {
+                            fog.extinction = parse_field(fog_val, "extinction")?;
+                        }
+                        if fog_val.get("albedo").is_some() {
+                            fog.albedo = parse_field(fog_val, "albedo")?;
+                        }
+                        if fog_val.get("anisotropy").is_some() {
+                            fog.anisotropy = parse_field(fog_val, "anisotropy")?;
+                        }
+                        if fog_val.get("max_distance").is_some() {
+                            fog.max_distance = parse_field(fog_val, "max_distance")?;
+                        }
+                        if fog_val.get("heterogeneous").is_some() {
+                            fog.heterogeneous = parse_field(fog_val, "heterogeneous")?;
+                        }
+                        if fog_val.get("noise_scale").is_some() {
+                            fog.noise_scale = parse_field(fog_val, "noise_scale")?;
+                        }
+                        if fog_val.get("noise_octaves").is_some() {
+                            fog.noise_octaves = parse_field(fog_val, "noise_octaves")?;
+                        }
+                        if fog_val.get("noise_contrast").is_some() {
+                            fog.noise_contrast = parse_field(fog_val, "noise_contrast")?;
+                        }
+                        if fog_val.get("noise_seed").is_some() {
+                            fog.noise_seed = parse_field(fog_val, "noise_seed")?;
+                        }
+                        if fog_val.get("max_steps").is_some() {
+                            fog.max_steps = parse_field(fog_val, "max_steps")?;
+                        }
+                        if fog_val.get("step_size").is_some() {
+                            fog.step_size = parse_field(fog_val, "step_size")?;
+                        }
+                        settings.fog = Some(fog);
+                    }
                 }
                 _ => {
                     settings.lighting = parse_field_or(&args, "lighting", settings.lighting)?;
@@ -248,6 +482,10 @@ pub(super) fn dispatch(scene: &mut Scene, name: &str, args: Value) -> Result<Too
                     settings.ao = parse_field_or(&args, "ao", settings.ao)?;
                     settings.bloom = parse_field_or(&args, "bloom", settings.bloom)?;
                     settings.pixel_size = parse_field_or(&args, "pixel_size", settings.pixel_size)?;
+                    settings.shutter_frames =
+                        parse_field_or(&args, "shutter_frames", settings.shutter_frames)?;
+                    settings.motion_samples =
+                        parse_field_or(&args, "motion_samples", settings.motion_samples)?;
                     if let Some(exp) = args.get("exposure").and_then(|v| v.as_f64()) {
                         let env = settings
                             .hdr_environment
@@ -638,9 +876,41 @@ pub(super) fn register(definitions: &mut Vec<Value>) {
     );
     tool(
         "load_texture",
-        "Embed a PNG/JPEG in a material slot (color, normal, or bump), then assign with set_material.",
-        json!({"path":string,"material_name":string,"slot":{"enum":["color","normal","bump"]}}),
-        &["path", "material_name"],
+        "Embed a PNG/JPEG in a material slot (color/base_color, normal, bump, roughness, metallic, emissive, ao), update its UV transform/channel/multiplier without reloading, or clear the slot.",
+        json!({
+            "path":string,
+            "material_name":string,
+            "slot":{"enum":["color","base_color","normal","bump","roughness","metallic","emissive","ao","occlusion"]},
+            "uv_scale":pair,
+            "uv_offset":pair,
+            "channel":{"enum":["r","g","b","a","luma"]},
+            "multiplier":{"type":["number","null"]},
+            "color_multiplier":{"type":["array","null"],"items":number,"minItems":3,"maxItems":3},
+            "clear":boolean
+        }),
+        &["material_name"],
+    );
+    tool(
+        "set_material_graph",
+        "Atomically validate and replace a material's shader node graph (nodes, links, ColorRamp, Noise, Voronoi, Math, VectorMath, Fresnel, Mix, Mapping, SlotInput, Geometry, SurfaceOutput).",
+        json!({
+            "material_name": string,
+            "graph": {
+                "type": "object",
+                "properties": {
+                    "nodes": {"type": "array", "items": {"type": "object"}},
+                    "links": {"type": "array", "items": {"type": "object"}}
+                },
+                "required": ["nodes"]
+            }
+        }),
+        &["material_name", "graph"],
+    );
+    tool(
+        "clear_material_graph",
+        "Remove the shader node graph from a material, reverting to its base PBR properties and texture slots.",
+        json!({"material_name": string}),
+        &["material_name"],
     );
     tool(
         "uv_project",
@@ -648,7 +918,34 @@ pub(super) fn register(definitions: &mut Vec<Value>) {
         json!({"object":string,"mode":{"enum":["box","xy","xz","yz","cylindrical"]},"scale":number,"offset":pair}),
         &["object"],
     );
-    tool("set_camera","Set scene camera for view=camera. Specify ortho_height for orthographic projection, omit for perspective.",json!({"eye":triple,"target":triple,"ortho_height":number,"fov_deg":number}),&["eye","target"]);
+    tool(
+        "set_camera",
+        "Set scene camera for view=camera. Specify ortho_height for orthographic projection, omit for perspective. Optionally configure thin-lens depth of field (focus_distance, f_stop, sensor_height_mm).",
+        json!({
+            "eye":triple,
+            "target":triple,
+            "ortho_height":number,
+            "fov_deg":number,
+            "focus_distance":number,
+            "f_stop":{"type":["number","null"]},
+            "sensor_height_mm":number,
+            "optics":{"type":["object","null"]}
+        }),
+        &["eye","target"],
+    );
+    tool(
+        "set_camera_optics",
+        "Set or clear thin-lens depth of field optics (focus_distance, f_stop, sensor_height_mm) on a camera object or the studio camera.",
+        json!({
+            "camera":string,
+            "focus_distance":number,
+            "f_stop":{"type":["number","null"]},
+            "sensor_height_mm":number,
+            "optics":{"type":["object","null"]},
+            "clear":boolean
+        }),
+        &[],
+    );
     tool(
         "set_environment",
         "Set radial background colors and/or an HDR environment (procedural physical sky dome or Radiance .hdr/PNG/JPEG equirectangular map) with IBL and ACES Filmic exposure.",
@@ -664,9 +961,11 @@ pub(super) fn register(definitions: &mut Vec<Value>) {
             "intensity":number,
             "exposure":number,
             "rotation_deg":number,
-            "clear_hdr":boolean
+            "clear_hdr":boolean,
+            "fog":{"type":["object","null"]},
+            "clear_fog":boolean
         }),
         &[],
     );
-    tool("set_render_settings","Enable scene lights, shadow maps, screen-space ambient occlusion (0..1), bloom (0..4), pixel blocks (0..64), and HDR exposure.",json!({"lighting":boolean,"shadows":boolean,"ao":number,"bloom":number,"pixel_size":integer,"exposure":number}),&[]);
+    tool("set_render_settings","Enable scene lights, shadow maps, screen-space ambient occlusion (0..1), bloom (0..4), pixel blocks (0..64), HDR exposure, and motion blur (shutter_frames, motion_samples).",json!({"lighting":boolean,"shadows":boolean,"ao":number,"bloom":number,"pixel_size":integer,"exposure":number,"shutter_frames":number,"motion_samples":integer}),&[]);
 }

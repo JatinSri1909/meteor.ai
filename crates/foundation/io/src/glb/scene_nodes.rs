@@ -44,6 +44,7 @@ impl Writer {
                     near,
                     far,
                     target,
+                    ..
                 } => {
                     let cam_idx = self.gltf_cameras.len();
                     let znear = near.max(0.001);

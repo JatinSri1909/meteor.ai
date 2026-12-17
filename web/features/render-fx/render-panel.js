@@ -29,6 +29,38 @@ function syncRenderPanel(payload) {
   fx.bloom = r.bloom ?? 0.0;
   fx.pixel_size = r.pixel_size ?? 0;
   fx.exposure = r.hdr_environment?.exposure ?? 1.08;
+  fx.shutter_frames = r.shutter_frames ?? 0.0;
+  fx.motion_samples = r.motion_samples ?? 8;
+  const elShutter = document.getElementById('fx-shutter');
+  if (elShutter) {
+    elShutter.value = fx.shutter_frames;
+    const sv = document.getElementById('fx-shutter-val');
+    if (sv) sv.textContent = Number(fx.shutter_frames).toFixed(2);
+  }
+  const elMotionSamples = document.getElementById('fx-motion-samples');
+  if (elMotionSamples) elMotionSamples.value = String(fx.motion_samples);
+  const fog = r.fog || {};
+  const elFogEn = document.getElementById('fx-fog-enabled');
+  if (elFogEn) elFogEn.checked = Boolean(fog.enabled);
+  const elFogExt = document.getElementById('fx-fog-extinction');
+  if (elFogExt && fog.extinction !== undefined) elFogExt.value = String(fog.extinction);
+  const elFogAni = document.getElementById('fx-fog-anisotropy');
+  if (elFogAni && fog.anisotropy !== undefined) elFogAni.value = String(fog.anisotropy);
+  const elFogMax = document.getElementById('fx-fog-maxdist');
+  if (elFogMax && fog.max_distance !== undefined) elFogMax.value = String(fog.max_distance);
+  const elFogHet = document.getElementById('fx-fog-hetero');
+  if (elFogHet) elFogHet.checked = Boolean(fog.heterogeneous);
+  const activeCamObj = (payload.objects || []).find((o) => o.name === payload.active_camera && o.kind === 'camera');
+  const optics = activeCamObj?.camera?.optics || r.camera?.optics || null;
+  const elFocus = document.getElementById('fx-focus-dist');
+  const elFstop = document.getElementById('fx-fstop');
+  if (elFocus && optics?.focus_distance) elFocus.value = String(optics.focus_distance);
+  if (elFstop) elFstop.value = optics?.f_stop != null ? String(optics.f_stop) : '';
+  const activeObj = (payload.objects || []).find((o) => o.is_active);
+  const activeMatName = activeObj?.materials?.[0]?.name;
+  const activeMat = activeMatName ? payload.materials?.[activeMatName] : null;
+  const badge = document.getElementById('graph-preview-badge');
+  if (badge) badge.hidden = !activeMat?.graph;
 
   const elLight = document.getElementById('fx-lighting');
   const elShad = document.getElementById('fx-shadows');
@@ -150,7 +182,51 @@ export function initRenderPanel() {
     callTool('add_camera', args);
   });
 
+  document.getElementById('fx-shutter')?.addEventListener('input', (e) => {
+    fx.shutter_frames = parseFloat(e.target.value) || 0.0;
+    const sv = document.getElementById('fx-shutter-val');
+    if (sv) sv.textContent = fx.shutter_frames.toFixed(2);
+  });
+
+  document.getElementById('btn-apply-optics')?.addEventListener('click', () => {
+    const focusDist = parseFloat(document.getElementById('fx-focus-dist')?.value || '5.0');
+    const fstopRaw = document.getElementById('fx-fstop')?.value?.trim();
+    const args = { focus_distance: focusDist, f_stop: fstopRaw ? parseFloat(fstopRaw) : null };
+    if (camSelectEl?.value) args.camera = camSelectEl.value;
+    callTool('set_camera_optics', args);
+  });
+
+  document.getElementById('btn-apply-fog')?.addEventListener('click', () => {
+    callTool('set_environment', {
+      fog: {
+        enabled: Boolean(document.getElementById('fx-fog-enabled')?.checked),
+        extinction: parseFloat(document.getElementById('fx-fog-extinction')?.value || '0.05'),
+        anisotropy: parseFloat(document.getElementById('fx-fog-anisotropy')?.value || '0.0'),
+        max_distance: parseFloat(document.getElementById('fx-fog-maxdist')?.value || '50.0'),
+        heterogeneous: Boolean(document.getElementById('fx-fog-hetero')?.checked),
+      },
+    });
+  });
+
+  document.getElementById('btn-apply-graph')?.addEventListener('click', () => {
+    const matName = appState.latestState?.objects?.find((o) => o.is_active)?.materials?.[0]?.name || 'DefaultMat';
+    const raw = document.getElementById('graph-json-input')?.value?.trim();
+    if (!raw) return;
+    try {
+      const graph = JSON.parse(raw);
+      callTool('set_material_graph', { material_name: matName, graph });
+    } catch (err) {
+      console.error('Invalid shader graph JSON:', err);
+    }
+  });
+
+  document.getElementById('btn-clear-graph')?.addEventListener('click', () => {
+    const matName = appState.latestState?.objects?.find((o) => o.is_active)?.materials?.[0]?.name || 'DefaultMat';
+    callTool('clear_material_graph', { material_name: matName });
+  });
+
   document.getElementById('btn-sync-render')?.addEventListener('click', () => {
+    const motionSamples = parseInt(document.getElementById('fx-motion-samples')?.value || '8', 10) || 8;
     callTool('set_render_settings', {
       lighting: fx.lighting,
       shadows: fx.shadows,
@@ -158,6 +234,8 @@ export function initRenderPanel() {
       bloom: fx.bloom,
       pixel_size: fx.pixel_size,
       exposure: fx.exposure,
+      shutter_frames: fx.shutter_frames ?? 0.0,
+      motion_samples: motionSamples,
     });
   });
 }

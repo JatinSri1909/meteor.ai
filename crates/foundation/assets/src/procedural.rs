@@ -70,7 +70,7 @@ pub fn voronoi_f1_2d(u: f32, v: f32, scale: f32, randomness: f32, seed: u32) -> 
     best_d2.sqrt().clamp(0.0, 1.0)
 }
 
-pub(super) fn sample_procedural_rgba(
+pub(crate) fn sample_procedural_rgba(
     tex: &ProceduralTexture,
     base_rgb: [f32; 3],
     base_a: f32,

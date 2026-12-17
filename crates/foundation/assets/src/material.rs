@@ -1,6 +1,7 @@
 use crate::png::encode_rgba_png;
 use math::Vec3;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -46,6 +47,170 @@ pub enum ProceduralTexture {
         #[serde(default)]
         seed: u32,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextureSlot {
+    Color,
+    Normal,
+    Bump,
+    Roughness,
+    Metallic,
+    Emissive,
+    Ao,
+}
+
+impl TextureSlot {
+    pub fn parse(slot: &str) -> Result<Self, String> {
+        match slot {
+            "color" | "base_color" => Ok(Self::Color),
+            "normal" => Ok(Self::Normal),
+            "bump" => Ok(Self::Bump),
+            "roughness" => Ok(Self::Roughness),
+            "metallic" => Ok(Self::Metallic),
+            "emissive" => Ok(Self::Emissive),
+            "ao" | "occlusion" => Ok(Self::Ao),
+            other => Err(format!("Unknown texture slot '{other}'")),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Color => "color",
+            Self::Normal => "normal",
+            Self::Bump => "bump",
+            Self::Roughness => "roughness",
+            Self::Metallic => "metallic",
+            Self::Emissive => "emissive",
+            Self::Ao => "ao",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TextureChannel {
+    #[default]
+    R,
+    G,
+    B,
+    A,
+    Luma,
+}
+
+impl TextureChannel {
+    pub fn parse(channel: &str) -> Result<Self, String> {
+        match channel.to_ascii_lowercase().as_str() {
+            "r" | "red" => Ok(Self::R),
+            "g" | "green" => Ok(Self::G),
+            "b" | "blue" => Ok(Self::B),
+            "a" | "alpha" => Ok(Self::A),
+            "luma" | "luminance" => Ok(Self::Luma),
+            other => Err(format!("Unknown texture channel '{other}'")),
+        }
+    }
+
+    #[inline]
+    pub fn extract(self, rgba: [f32; 4]) -> f32 {
+        match self {
+            Self::R => rgba[0],
+            Self::G => rgba[1],
+            Self::B => rgba[2],
+            Self::A => rgba[3],
+            Self::Luma => 0.2126 * rgba[0] + 0.7152 * rgba[1] + 0.0722 * rgba[2],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TextureSlotConfig {
+    pub uv_scale: [f32; 2],
+    pub uv_offset: [f32; 2],
+    pub channel: TextureChannel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multiplier: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_multiplier: Option<[f32; 3]>,
+}
+
+impl Default for TextureSlotConfig {
+    fn default() -> Self {
+        Self {
+            uv_scale: [1.0, 1.0],
+            uv_offset: [0.0, 0.0],
+            channel: TextureChannel::R,
+            multiplier: None,
+            color_multiplier: None,
+        }
+    }
+}
+
+impl TextureSlotConfig {
+    #[inline]
+    pub fn apply_uv(&self, u: f32, v: f32) -> (f32, f32) {
+        (
+            u * self.uv_scale[0] + self.uv_offset[0],
+            v * self.uv_scale[1] + self.uv_offset[1],
+        )
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.uv_scale.iter().all(|v| v.is_finite()) {
+            return Err("uv_scale values must be finite".into());
+        }
+        if !self.uv_offset.iter().all(|v| v.is_finite()) {
+            return Err("uv_offset values must be finite".into());
+        }
+        if let Some(m) = self.multiplier {
+            if !m.is_finite() || m < 0.0 {
+                return Err("Texture multiplier must be finite and nonnegative".into());
+            }
+        }
+        if let Some(cm) = self.color_multiplier {
+            if !cm.iter().all(|v| v.is_finite() && *v >= 0.0) {
+                return Err(
+                    "Texture color_multiplier values must be finite and nonnegative".into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SampledSurface {
+    pub base_color: [f32; 4],
+    pub normal_tangent: Option<Vec3>,
+    pub roughness: f32,
+    pub metallic: f32,
+    pub emissive: [f32; 3],
+    pub ao: f32,
+}
+
+#[inline]
+pub fn srgb_to_linear(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+pub fn linear_to_srgb(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
@@ -127,6 +292,16 @@ pub struct Material {
     pub bump_map: Option<ProceduralTexture>,
     #[serde(default)]
     pub bump_strength: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roughness_map: Option<ProceduralTexture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metallic_map: Option<ProceduralTexture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emissive_map: Option<ProceduralTexture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ao_map: Option<ProceduralTexture>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub slot_configs: BTreeMap<TextureSlot, TextureSlotConfig>,
     #[serde(default)]
     pub alpha_mode: AlphaMode,
     #[serde(default)]
@@ -143,6 +318,8 @@ pub struct Material {
     pub absorption_distance: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subsurface_radius: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph: Option<crate::shader_graph::MaterialGraph>,
 }
 
 fn default_base_color() -> [f32; 4] {
@@ -166,6 +343,11 @@ impl Default for Material {
             normal_strength: 1.0,
             bump_map: None,
             bump_strength: 0.0,
+            roughness_map: None,
+            metallic_map: None,
+            emissive_map: None,
+            ao_map: None,
+            slot_configs: BTreeMap::new(),
             alpha_mode: AlphaMode::Opaque,
             transmission: 0.0,
             ior: default_ior(),
@@ -174,6 +356,7 @@ impl Default for Material {
             absorption_color: None,
             absorption_distance: None,
             subsurface_radius: None,
+            graph: None,
         }
     }
 }
@@ -185,18 +368,143 @@ impl Material {
             || self.transmission > 0.001
     }
 
+    pub fn has_any_map(&self) -> bool {
+        self.texture.is_some()
+            || self.normal_map.is_some()
+            || self.bump_map.is_some()
+            || self.roughness_map.is_some()
+            || self.metallic_map.is_some()
+            || self.emissive_map.is_some()
+            || self.ao_map.is_some()
+    }
+
+    pub fn has_emissive(&self) -> bool {
+        self.emissive_map.is_some()
+            || self.emissive[0] > 0.0
+            || self.emissive[1] > 0.0
+            || self.emissive[2] > 0.0
+    }
+
+    pub fn slot_config(&self, slot: TextureSlot) -> TextureSlotConfig {
+        self.slot_configs.get(&slot).copied().unwrap_or_default()
+    }
+
+    pub fn set_slot_config(&mut self, slot: TextureSlot, cfg: TextureSlotConfig) {
+        if cfg.is_default() {
+            self.slot_configs.remove(&slot);
+        } else {
+            self.slot_configs.insert(slot, cfg);
+        }
+    }
+
+    pub fn slot_texture(&self, slot: TextureSlot) -> Option<&ProceduralTexture> {
+        match slot {
+            TextureSlot::Color => self.texture.as_ref(),
+            TextureSlot::Normal => self.normal_map.as_ref(),
+            TextureSlot::Bump => self.bump_map.as_ref(),
+            TextureSlot::Roughness => self.roughness_map.as_ref(),
+            TextureSlot::Metallic => self.metallic_map.as_ref(),
+            TextureSlot::Emissive => self.emissive_map.as_ref(),
+            TextureSlot::Ao => self.ao_map.as_ref(),
+        }
+    }
+
+    pub fn set_slot_texture(&mut self, slot: TextureSlot, tex: Option<ProceduralTexture>) {
+        match slot {
+            TextureSlot::Color => self.texture = tex,
+            TextureSlot::Normal => self.normal_map = tex,
+            TextureSlot::Bump => self.bump_map = tex,
+            TextureSlot::Roughness => self.roughness_map = tex,
+            TextureSlot::Metallic => self.metallic_map = tex,
+            TextureSlot::Emissive => self.emissive_map = tex,
+            TextureSlot::Ao => self.ao_map = tex,
+        }
+    }
+
+    pub fn clear_slot(&mut self, slot: TextureSlot) {
+        self.set_slot_texture(slot, None);
+        self.slot_configs.remove(&slot);
+    }
+
     pub fn sample_rgba(&self, u: f32, v: f32) -> [f32; 4] {
         let c0 = [self.base_color[0], self.base_color[1], self.base_color[2]];
         let a0 = self.base_color[3].clamp(0.0, 1.0);
         let Some(tex) = &self.texture else {
             return [c0[0], c0[1], c0[2], a0];
         };
-        sample_procedural_rgba(tex, c0, a0, u, v)
+        let cfg = self.slot_config(TextureSlot::Color);
+        let (su, sv) = cfg.apply_uv(u, v);
+        let mut rgba = sample_procedural_rgba(tex, c0, a0, su, sv);
+        if let Some(m) = cfg.multiplier {
+            rgba[0] *= m;
+            rgba[1] *= m;
+            rgba[2] *= m;
+        }
+        if let Some(cm) = cfg.color_multiplier {
+            rgba[0] *= cm[0];
+            rgba[1] *= cm[1];
+            rgba[2] *= cm[2];
+        }
+        rgba
     }
 
     pub fn sample_color(&self, u: f32, v: f32) -> [f32; 3] {
         let c = self.sample_rgba(u, v);
         [c[0], c[1], c[2]]
+    }
+
+    pub fn sample_roughness(&self, u: f32, v: f32) -> f32 {
+        let Some(tex) = &self.roughness_map else {
+            return self.roughness.clamp(0.0, 1.0);
+        };
+        let cfg = self.slot_config(TextureSlot::Roughness);
+        let (su, sv) = cfg.apply_uv(u, v);
+        let rgba = sample_procedural_rgba(tex, [1.0, 1.0, 1.0], 1.0, su, sv);
+        let val = cfg.channel.extract(rgba) * cfg.multiplier.unwrap_or(1.0);
+        val.clamp(0.0, 1.0)
+    }
+
+    pub fn sample_metallic(&self, u: f32, v: f32) -> f32 {
+        let Some(tex) = &self.metallic_map else {
+            return self.metallic.clamp(0.0, 1.0);
+        };
+        let cfg = self.slot_config(TextureSlot::Metallic);
+        let (su, sv) = cfg.apply_uv(u, v);
+        let rgba = sample_procedural_rgba(tex, [1.0, 1.0, 1.0], 1.0, su, sv);
+        let val = cfg.channel.extract(rgba) * cfg.multiplier.unwrap_or(1.0);
+        val.clamp(0.0, 1.0)
+    }
+
+    pub fn sample_emissive(&self, u: f32, v: f32) -> [f32; 3] {
+        let Some(tex) = &self.emissive_map else {
+            return [
+                self.emissive[0].max(0.0),
+                self.emissive[1].max(0.0),
+                self.emissive[2].max(0.0),
+            ];
+        };
+        let cfg = self.slot_config(TextureSlot::Emissive);
+        let (su, sv) = cfg.apply_uv(u, v);
+        let rgba = sample_procedural_rgba(tex, [1.0, 1.0, 1.0], 1.0, su, sv);
+        let mult = cfg.multiplier.unwrap_or(1.0);
+        let cm = cfg.color_multiplier.unwrap_or([1.0, 1.0, 1.0]);
+        [
+            (srgb_to_linear(rgba[0]) * cm[0] * mult).max(0.0),
+            (srgb_to_linear(rgba[1]) * cm[1] * mult).max(0.0),
+            (srgb_to_linear(rgba[2]) * cm[2] * mult).max(0.0),
+        ]
+    }
+
+    pub fn sample_ao(&self, u: f32, v: f32) -> f32 {
+        let Some(tex) = &self.ao_map else {
+            return 1.0;
+        };
+        let cfg = self.slot_config(TextureSlot::Ao);
+        let (su, sv) = cfg.apply_uv(u, v);
+        let rgba = sample_procedural_rgba(tex, [1.0, 1.0, 1.0], 1.0, su, sv);
+        let raw = cfg.channel.extract(rgba).clamp(0.0, 1.0);
+        let strength = cfg.multiplier.unwrap_or(1.0).clamp(0.0, 1.0);
+        (1.0 + strength * (raw - 1.0)).clamp(0.0, 1.0)
     }
 
     /// Samples the tangent-space surface normal perturbation from `normal_map` and/or `bump_map`.
@@ -206,9 +514,11 @@ impl Material {
         let mut active = false;
 
         if let Some(nmap) = &self.normal_map {
-            let ns = self.normal_strength.clamp(0.0, 2.0);
+            let cfg = self.slot_config(TextureSlot::Normal);
+            let ns = (self.normal_strength * cfg.multiplier.unwrap_or(1.0)).clamp(0.0, 2.0);
             if ns > 1e-4 {
-                let c = sample_procedural_rgba(nmap, [0.5, 0.5, 1.0], 1.0, u, v);
+                let (su, sv) = cfg.apply_uv(u, v);
+                let c = sample_procedural_rgba(nmap, [0.5, 0.5, 1.0], 1.0, su, sv);
                 let tx = (c[0] * 2.0 - 1.0) * ns;
                 let ty = (c[1] * 2.0 - 1.0) * ns;
                 let tz = (c[2] * 2.0 - 1.0).max(0.05);
@@ -218,25 +528,89 @@ impl Material {
         }
 
         if let Some(bmap) = &self.bump_map {
-            let bs = if self.bump_strength > 1e-4 {
-                self.bump_strength.clamp(0.0, 2.0)
+            let cfg = self.slot_config(TextureSlot::Bump);
+            let base_bs = if self.bump_strength > 1e-4 {
+                self.bump_strength
             } else {
                 0.5
             };
-            let eps = 1.0 / 256.0;
-            let h_c = sample_height(bmap, u, v);
-            let h_u = sample_height(bmap, u + eps, v);
-            let h_v = sample_height(bmap, u, v + eps);
-            let du = (h_u - h_c) / eps * (bs * 0.06);
-            let dv = (h_v - h_c) / eps * (bs * 0.06);
-            n = Vec3::new(n.x - du, n.y - dv, n.z).normalized_or(Vec3::Z);
-            active = true;
+            let bs = (base_bs * cfg.multiplier.unwrap_or(1.0)).clamp(0.0, 2.0);
+            if bs > 1e-4 {
+                let eps = 1.0 / 256.0;
+                let (su, sv) = cfg.apply_uv(u, v);
+                let (su_u, sv_u) = cfg.apply_uv(u + eps, v);
+                let (su_v, sv_v) = cfg.apply_uv(u, v + eps);
+                let h_c = sample_height(bmap, su, sv);
+                let h_u = sample_height(bmap, su_u, sv_u);
+                let h_v = sample_height(bmap, su_v, sv_v);
+                let du = (h_u - h_c) / eps * (bs * 0.06);
+                let dv = (h_v - h_c) / eps * (bs * 0.06);
+                n = Vec3::new(n.x - du, n.y - dv, n.z).normalized_or(Vec3::Z);
+                active = true;
+            }
         }
 
         if active {
             Some(n)
         } else {
             None
+        }
+    }
+
+    pub fn compile_graph(&self) -> Result<Option<crate::shader_graph::CompiledGraph>, String> {
+        self.graph
+            .as_ref()
+            .map(|g| g.validate_and_compile())
+            .transpose()
+    }
+
+    pub fn evaluate_surface(
+        &self,
+        compiled: Option<&crate::shader_graph::CompiledGraph>,
+        input: &crate::shader_graph::GraphEvalInput,
+        scratch: &mut crate::shader_graph::GraphScratch,
+    ) -> SampledSurface {
+        let base = self.sample_surface(input.uv[0], input.uv[1]);
+        match compiled {
+            Some(graph) => graph.evaluate(self, base, input, scratch),
+            None => base,
+        }
+    }
+
+    pub fn sample_surface(&self, u: f32, v: f32) -> SampledSurface {
+        SampledSurface {
+            base_color: self.sample_rgba(u, v),
+            normal_tangent: self.sample_normal_tangent(u, v),
+            roughness: self.sample_roughness(u, v),
+            metallic: self.sample_metallic(u, v),
+            emissive: self.sample_emissive(u, v),
+            ao: self.sample_ao(u, v),
+        }
+    }
+
+    /// Estimates mean linear emissive luminance across UV space for importance sampling weights.
+    pub fn estimated_emissive_luminance(&self) -> f32 {
+        let luma = |rgb: [f32; 3]| (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]).max(0.0);
+        if self.emissive_map.is_none() {
+            return luma(self.emissive);
+        }
+        const GRID: usize = 8;
+        let mut sum = 0.0;
+        let mut max_v = 0.0f32;
+        for y in 0..GRID {
+            let v = (y as f32 + 0.5) / GRID as f32;
+            for x in 0..GRID {
+                let u = (x as f32 + 0.5) / GRID as f32;
+                let l = luma(self.sample_emissive(u, v));
+                sum += l;
+                max_v = max_v.max(l);
+            }
+        }
+        let mean = sum / (GRID * GRID) as f32;
+        if mean > 0.0 {
+            mean
+        } else {
+            max_v
         }
     }
 
@@ -292,6 +666,67 @@ impl Material {
             }
         }
         Some(encode_rgba_png(size, size, &rgba))
+    }
+
+    /// Bakes glTF ORM (R=occlusion, G=roughness, B=metallic) PNG when any of those maps exist.
+    pub fn bake_orm_png(&self, size: u32) -> Option<Vec<u8>> {
+        if self.ao_map.is_none() && self.roughness_map.is_none() && self.metallic_map.is_none() {
+            return None;
+        }
+        let (w, h) = [
+            self.roughness_map.as_ref(),
+            self.metallic_map.as_ref(),
+            self.ao_map.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|tex| match tex {
+            ProceduralTexture::Image { width, height, .. } if *width > 0 && *height > 0 => {
+                Some((*width, *height))
+            }
+            _ => None,
+        })
+        .unwrap_or((size, size));
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            // glTF row 0 is v = 1 in Meteor's bottom-left UV convention (image sampling uses -v).
+            let v = 1.0 - (y as f32 + 0.5) / h as f32;
+            for x in 0..w {
+                let u = (x as f32 + 0.5) / w as f32;
+                let ao = self.sample_ao(u, v);
+                let rough = self.sample_roughness(u, v);
+                let metal = self.sample_metallic(u, v);
+                rgba.push((ao.clamp(0.0, 1.0) * 255.0).round() as u8);
+                rgba.push((rough.clamp(0.0, 1.0) * 255.0).round() as u8);
+                rgba.push((metal.clamp(0.0, 1.0) * 255.0).round() as u8);
+                rgba.push(255);
+            }
+        }
+        Some(encode_rgba_png(w, h, &rgba))
+    }
+
+    /// Bakes sRGB-encoded emissive PNG for glTF export.
+    pub fn bake_emissive_png(&self, size: u32) -> Option<Vec<u8>> {
+        let tex = self.emissive_map.as_ref()?;
+        let (w, h) = match tex {
+            ProceduralTexture::Image { width, height, .. } if *width > 0 && *height > 0 => {
+                (*width, *height)
+            }
+            _ => (size, size),
+        };
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            let v = 1.0 - (y as f32 + 0.5) / h as f32;
+            for x in 0..w {
+                let u = (x as f32 + 0.5) / w as f32;
+                let em = self.sample_emissive(u, v);
+                rgba.push((linear_to_srgb(em[0]) * 255.0).round() as u8);
+                rgba.push((linear_to_srgb(em[1]) * 255.0).round() as u8);
+                rgba.push((linear_to_srgb(em[2]) * 255.0).round() as u8);
+                rgba.push(255);
+            }
+        }
+        Some(encode_rgba_png(w, h, &rgba))
     }
 }
 

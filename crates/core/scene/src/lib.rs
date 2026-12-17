@@ -67,6 +67,8 @@ pub enum ObjectData {
         far: f32,
         #[serde(default)]
         target: Option<[f32; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        optics: Option<assets::hdr::CameraOptics>,
     },
     Armature {
         armature: Armature,
@@ -236,6 +238,8 @@ pub struct ViewportCameraPayload {
     pub near: f32,
     pub far: f32,
     pub target: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optics: Option<assets::hdr::CameraOptics>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

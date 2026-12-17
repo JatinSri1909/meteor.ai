@@ -449,7 +449,30 @@
                 <div class="fx-slider-head"><label for="fx-exposure">HDR exposure</label><span id="fx-exposure-val">1.00</span></div>
                 <input id="fx-exposure" class="fx-slider" type="range" min="0.2" max="3.0" step="0.05" value="1.0" />
               </div>
+              <div class="fx-slider-row">
+                <div class="fx-slider-head"><label for="fx-shutter">Motion blur (frames)</label><span id="fx-shutter-val">0.00</span></div>
+                <input id="fx-shutter" class="fx-slider" type="range" min="0" max="4" step="0.1" value="0" />
+              </div>
+              <label class="fx-row">Motion samples <input id="fx-motion-samples" type="number" min="1" max="64" value="8" /></label>
+              <h3 class="insp-head">Camera optics (DOF)</h3>
+              <label class="fx-row">Focus distance <input id="fx-focus-dist" type="number" min="0.05" step="0.1" value="5.0" /></label>
+              <label class="fx-row">f-stop (blank = pinhole) <input id="fx-fstop" type="number" min="0.5" max="64" step="0.1" placeholder="Pinhole" /></label>
+              <button id="btn-apply-optics" class="tb-btn fx-sync-btn" type="button">Apply camera optics</button>
+              <h3 class="insp-head">Volumetric fog</h3>
+              <label class="fx-row"><input id="fx-fog-enabled" type="checkbox" /> Enable world fog (preview: uniform)</label>
+              <label class="fx-row">Extinction <input id="fx-fog-extinction" type="number" min="0" max="5" step="0.01" value="0.05" /></label>
+              <label class="fx-row">Anisotropy (-0.95..0.95) <input id="fx-fog-anisotropy" type="number" min="-0.95" max="0.95" step="0.05" value="0.0" /></label>
+              <label class="fx-row">Max distance <input id="fx-fog-maxdist" type="number" min="1" max="500" step="1" value="50" /></label>
+              <label class="fx-row"><input id="fx-fog-hetero" type="checkbox" /> Heterogeneous 3D noise (CPU still)</label>
+              <button id="btn-apply-fog" class="tb-btn fx-sync-btn" type="button">Apply fog settings</button>
               <button id="btn-sync-render" class="tb-btn fx-sync-btn" title="Save preview settings to CPU renderer">Apply render settings</button>
+              <h3 class="insp-head">Shader graph</h3>
+              <div id="graph-preview-badge" class="status-note" hidden>Base material preview — use CPU Path Tracer for full shader graph.</div>
+              <textarea id="graph-json-input" rows="5" placeholder='{"nodes":[{"id":"out","kind":"surface_output"}],"links":[]}' style="width:100%;font-family:monospace;font-size:11px;"></textarea>
+              <div class="fx-row">
+                <button id="btn-apply-graph" class="tb-btn" type="button">Apply graph</button>
+                <button id="btn-clear-graph" class="tb-btn" type="button">Clear graph</button>
+              </div>
               <form id="still-render-form" class="fx-panel">
                 <h3 class="insp-head">Still render</h3>
                 <label class="fx-row">Engine

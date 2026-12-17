@@ -273,7 +273,7 @@ export function rebuildThreeScene(payload, { syncModeAndGizmoUI, partial = false
           object.instance_source || !object.materials.length ||
           matrixFromColumns(object.world_matrix).determinant() <= 0) continue;
       const materials = object.materials.map(source => payload.materials[source.name] || source);
-      if (materials.some(material => material.transmission > 0 || material.base_color?.[3] < 0.999 ||
+      if (materials.length > 1 || materials.some(material => material.transmission > 0 || material.base_color?.[3] < 0.999 ||
           ['blend', 'mask'].includes(material.alpha_mode?.mode))) continue;
       const key = JSON.stringify([materials.map(material => material.name), mesh.closed, mesh.uvs.length > 0,
         mesh.material_indices[0]]);

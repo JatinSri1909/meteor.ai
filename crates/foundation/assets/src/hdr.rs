@@ -2,6 +2,145 @@ use math::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CameraOptics {
+    pub focus_distance: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub f_stop: Option<f32>,
+    pub sensor_height_mm: f32,
+}
+
+impl Default for CameraOptics {
+    fn default() -> Self {
+        Self {
+            focus_distance: 5.0,
+            f_stop: None,
+            sensor_height_mm: 24.0,
+        }
+    }
+}
+
+impl CameraOptics {
+    #[inline]
+    pub fn focal_length_mm(&self, fov_deg: f32) -> f32 {
+        let half = (fov_deg.clamp(1.0, 178.9).to_radians() * 0.5)
+            .tan()
+            .max(1e-6);
+        self.sensor_height_mm / (2.0 * half)
+    }
+
+    #[inline]
+    pub fn focal_length_scene_units(&self, fov_deg: f32) -> f32 {
+        self.focal_length_mm(fov_deg) * 0.001
+    }
+
+    #[inline]
+    pub fn lens_radius(&self, fov_deg: f32) -> Option<f32> {
+        let f_stop = self.f_stop?;
+        if !f_stop.is_finite() || f_stop <= 0.0 {
+            return None;
+        }
+        Some(self.focal_length_scene_units(fov_deg) / (2.0 * f_stop))
+    }
+
+    pub fn validate(&self, fov_deg: f32) -> Result<(), String> {
+        if !self.sensor_height_mm.is_finite() || self.sensor_height_mm <= 0.0 {
+            return Err("Camera sensor_height_mm must be finite and positive".into());
+        }
+        if !self.focus_distance.is_finite() || self.focus_distance <= 0.0 {
+            return Err("Camera focus_distance must be finite and positive".into());
+        }
+        if let Some(f_stop) = self.f_stop {
+            if !f_stop.is_finite() || f_stop <= 0.0 {
+                return Err("Camera f_stop must be finite and positive".into());
+            }
+            let focal = self.focal_length_scene_units(fov_deg);
+            if self.focus_distance <= focal {
+                return Err(format!(
+                    "Camera focus_distance ({:.4}) must exceed focal length ({:.4} scene units)",
+                    self.focus_distance, focal
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VolumetricFog {
+    pub enabled: bool,
+    pub extinction: f32,
+    pub albedo: [f32; 3],
+    pub anisotropy: f32,
+    pub max_distance: f32,
+    pub heterogeneous: bool,
+    pub noise_scale: f32,
+    pub noise_octaves: u8,
+    pub noise_contrast: f32,
+    pub noise_seed: u32,
+    pub max_steps: u32,
+    pub step_size: f32,
+}
+
+impl Default for VolumetricFog {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            extinction: 0.05,
+            albedo: [0.9, 0.92, 0.95],
+            anisotropy: 0.0,
+            max_distance: 50.0,
+            heterogeneous: false,
+            noise_scale: 0.5,
+            noise_octaves: 3,
+            noise_contrast: 0.5,
+            noise_seed: 0,
+            max_steps: 64,
+            step_size: 0.5,
+        }
+    }
+}
+
+impl VolumetricFog {
+    pub fn is_active(&self) -> bool {
+        self.enabled && self.extinction > 0.0
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.extinction.is_finite() || self.extinction < 0.0 {
+            return Err("Fog extinction must be finite and nonnegative".into());
+        }
+        if !self
+            .albedo
+            .iter()
+            .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        {
+            return Err("Fog albedo channels must be finite and in 0..=1".into());
+        }
+        if !self.anisotropy.is_finite() || self.anisotropy <= -1.0 || self.anisotropy >= 1.0 {
+            return Err("Fog anisotropy must be strictly between -1 and 1".into());
+        }
+        if !self.max_distance.is_finite() || self.max_distance <= 0.0 {
+            return Err("Fog max_distance must be finite and positive".into());
+        }
+        if !self.noise_scale.is_finite() || self.noise_scale <= 0.0 {
+            return Err("Fog noise_scale must be finite and positive".into());
+        }
+        if !self.noise_contrast.is_finite() || !(0.0..=1.0).contains(&self.noise_contrast) {
+            return Err("Fog noise_contrast must be in 0..=1".into());
+        }
+        if !self.step_size.is_finite() || self.step_size <= 0.0 {
+            return Err("Fog step_size must be finite and positive".into());
+        }
+        if !(1..=512).contains(&self.max_steps) {
+            return Err("Fog max_steps must be between 1 and 512".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Camera {
     pub eye: [f32; 3],
@@ -10,9 +149,14 @@ pub struct Camera {
     pub ortho_height: Option<f32>,
     #[serde(default = "fov")]
     pub fov_deg: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optics: Option<CameraOptics>,
 }
 fn fov() -> f32 {
     45.
+}
+fn default_motion_samples() -> u32 {
+    8
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -289,7 +433,7 @@ pub fn aces_tonemap(hdr: Vec3, exposure: f32) -> Vec3 {
     Vec3::new(map(x.x), map(x.y), map(x.z))
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Studio {
     pub camera: Option<Camera>,
@@ -300,6 +444,30 @@ pub struct Studio {
     pub ao: f32,
     pub bloom: f32,
     pub pixel_size: usize,
+    #[serde(default)]
+    pub shutter_frames: f32,
+    #[serde(default = "default_motion_samples")]
+    pub motion_samples: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fog: Option<VolumetricFog>,
+}
+
+impl Default for Studio {
+    fn default() -> Self {
+        Self {
+            camera: None,
+            background: None,
+            hdr_environment: None,
+            lighting: false,
+            shadows: false,
+            ao: 0.0,
+            bloom: 0.0,
+            pixel_size: 0,
+            shutter_frames: 0.0,
+            motion_samples: default_motion_samples(),
+            fog: None,
+        }
+    }
 }
 
 impl Studio {
@@ -322,6 +490,23 @@ impl Studio {
             {
                 return Err("HDR environment requires intensity >= 0 and exposure > 0".into());
             }
+        }
+        if let Some(c) = &self.camera {
+            if let Some(optics) = &c.optics {
+                optics.validate(c.fov_deg)?;
+            }
+        }
+        if !self.shutter_frames.is_finite()
+            || self.shutter_frames < 0.0
+            || self.shutter_frames > 16.0
+        {
+            return Err("Expected shutter_frames in 0..=16".into());
+        }
+        if !(1..=64).contains(&self.motion_samples) {
+            return Err("Expected motion_samples in 1..=64".into());
+        }
+        if let Some(fog) = &self.fog {
+            fog.validate()?;
         }
         if self.pixel_size > 64
             || !(0.0..=1.).contains(&self.ao)

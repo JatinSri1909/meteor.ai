@@ -278,6 +278,7 @@ impl Scene {
                 near,
                 far,
                 target,
+                optics: None,
             },
             parent: None,
             location,
@@ -306,6 +307,30 @@ impl Scene {
         self.push_undo("set_active_camera");
         self.data.active_camera = name.map(|s| s.to_string());
         Ok(self.data.active_camera.clone())
+    }
+
+    pub fn set_camera_optics(
+        &mut self,
+        camera_name: &str,
+        optics: Option<assets::hdr::CameraOptics>,
+    ) -> Result<(), String> {
+        let fov_deg = match self.find_object(camera_name) {
+            None => return Err(format!("Camera '{}' not found", camera_name)),
+            Some(o) => match &o.data {
+                ObjectData::Camera { fov_deg, .. } => *fov_deg,
+                _ => return Err(format!("Object '{}' is not a camera", camera_name)),
+            },
+        };
+        if let Some(opt) = &optics {
+            opt.validate(fov_deg)?;
+        }
+        self.push_undo(format!("set_camera_optics:{}", camera_name));
+        if let Some(obj) = self.find_object_mut(camera_name) {
+            if let ObjectData::Camera { optics: dst, .. } = &mut obj.data {
+                *dst = optics;
+            }
+        }
+        Ok(())
     }
 
     pub fn set_mode(&mut self, mode: InteractionMode, target: Option<&str>) -> Result<(), String> {

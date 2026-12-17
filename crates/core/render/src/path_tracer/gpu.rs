@@ -22,6 +22,10 @@ struct Config {
     options: [u32; 4],
     offsets: [u32; 4],
     sky: [u32; 4],
+    lens_eye: [f32; 4],
+    lens_right: [f32; 4],
+    lens_up: [f32; 4],
+    lens_forward: [f32; 4],
 }
 
 struct FrameBuffers {
@@ -51,6 +55,7 @@ static CONTEXT: Mutex<Option<Context>> = Mutex::new(None);
 
 pub(super) fn render(
     world: &World<'_>,
+    camera: &super::ResolvedCamera,
     inverse: Mat4,
     w: usize,
     h: usize,
@@ -78,7 +83,7 @@ pub(super) fn render(
     let (pixels, mut timings) = cache
         .as_mut()
         .unwrap()
-        .render(packed, inverse, w, h, options, exposure)?;
+        .render(packed, camera, inverse, w, h, options, exposure)?;
     timings.pack_ms = pack_ms;
     Ok((pixels, timings))
 }
@@ -180,6 +185,7 @@ impl Context {
     fn render(
         &mut self,
         packed: PackedScene,
+        camera: &super::ResolvedCamera,
         inverse: Mat4,
         w: usize,
         h: usize,
@@ -204,6 +210,16 @@ impl Context {
             options: [options.seed, exposure.to_bits(), 0, options.denoise as u32],
             offsets: packed.offsets,
             sky: packed.sky,
+            lens_eye: {
+                let r = camera.thin_lens().map_or(0.0, |(r, _)| r);
+                [camera.eye.x, camera.eye.y, camera.eye.z, r]
+            },
+            lens_right: {
+                let fd = camera.thin_lens().map_or(0.0, |(_, fd)| fd);
+                [camera.right.x, camera.right.y, camera.right.z, fd]
+            },
+            lens_up: [camera.up.x, camera.up.y, camera.up.z, 0.0],
+            lens_forward: [camera.forward.x, camera.forward.y, camera.forward.z, 0.0],
         };
         self.device.push_error_scope(ErrorFilter::Validation);
         self.device.push_error_scope(ErrorFilter::OutOfMemory);

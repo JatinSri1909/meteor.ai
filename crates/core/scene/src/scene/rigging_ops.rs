@@ -516,4 +516,17 @@ impl Scene {
             }
         }
     }
+
+    /// Evaluates the scene at an arbitrary fractional frame on an isolated snapshot
+    /// without mutating the live timeline or writing history.
+    pub fn snapshot_at_frame(&self, frame: f32) -> Scene {
+        let mut snap = Scene::new();
+        snap.data = self.data.clone();
+        snap.disable_history();
+        let lo = snap.data.animation.frame_start;
+        let hi = snap.data.animation.frame_end;
+        let clamped = if hi >= lo { frame.clamp(lo, hi) } else { frame };
+        snap.set_frame(clamped);
+        snap
+    }
 }
