@@ -121,6 +121,9 @@ Implemented as an opt-in CPU still renderer. See [Path-traced stills](native-mod
 - The sub-second 1080p target remains a performance goal. See [Path-traced previews](native-modeling.md#path-traced-previews) for usage, limits, and measurements.
 
 ### C. Full PBR Texture Slots, Shader Nodes & Camera Optics
+
+The [implementation plan](pbr-nodes-and-optics.md) divides this work into five milestones with compatibility rules and rendering tests for each.
+
 - **Complete PBR Texture Mapping:** Extend `load_texture` beyond `color`, `normal`, and `bump` slots to support `roughness`, `metallic`, `emissive`, and `ao` (ambient occlusion) image maps with UV tiling/offset controls.
 - **Lightweight Shader Node & Color-Ramp Graph:** Introduce a composable material node graph (Mix, ColorRamp, Fresnel, Noise/Voronoi coordinate mapping, Math/Vector ops) for procedural wear, edge masks, and layered shaders without hardcoding material variants.
 - **Physical Camera Optics & Volumetrics:** Add thin-lens Depth of Field (aperture/f-stop and focus distance on `ObjectData::Camera`), temporal motion blur across `animation_ops` keyframes, and heterogeneous/homogeneous volumetric fog and god-rays.
