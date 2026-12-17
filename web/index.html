@@ -465,6 +465,7 @@
                   <label class="fx-row">Preset
                     <select id="still-preset" class="cmd-select">
                       <option value="">Custom</option>
+                      <option value="fast">Fast Preview (4 spp)</option>
                       <option value="8">Preview (8 spp)</option>
                       <option value="32" selected>Balanced (32 spp)</option>
                       <option value="128">High (128 spp)</option>
@@ -473,6 +474,12 @@
                   </label>
                   <label class="fx-row">Samples <input id="still-samples" type="number" min="1" max="4096" value="32" required /></label>
                   <label class="fx-row">Max bounces <input id="still-bounces" type="number" min="1" max="64" value="8" required /></label>
+                  <label class="fx-row">Backend
+                    <select id="still-backend" class="cmd-select">
+                      <option value="cpu">CPU</option><option value="auto">Auto</option><option value="gpu">GPU</option>
+                    </select>
+                  </label>
+                  <label class="fx-check"><input id="still-denoise" type="checkbox" /> Denoise</label>
                   <label class="fx-row">Seed <input id="still-seed" type="number" min="0" max="4294967295" value="0" required /></label>
                 </fieldset>
                 <button class="tb-btn" type="submit">Render still</button>

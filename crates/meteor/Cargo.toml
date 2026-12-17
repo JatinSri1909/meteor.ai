@@ -8,6 +8,9 @@ description.workspace = true
 [lints]
 workspace = true
 
+[features]
+gpu = ["render/gpu"]
+
 [dependencies]
 math.workspace = true
 assets.workspace = true

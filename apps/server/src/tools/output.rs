@@ -1,10 +1,22 @@
 use super::*;
-use meteor::renderer::{render_path_traced_png, render_scene_png, CameraView, PathTraceOptions};
+use meteor::renderer::{
+    render_path_traced, render_scene_png, CameraView, GpuTimings, PathTraceBackend,
+    PathTraceOptions,
+};
+
+#[derive(Debug)]
+pub(crate) struct RenderMetadata {
+    pub backend: Option<PathTraceBackend>,
+    pub fallback: Option<String>,
+    pub gpu_timings: Option<GpuTimings>,
+    pub preparation_ms: f64,
+    pub png_ms: f64,
+}
 
 pub(crate) fn render_request(
     scene: &Scene,
     args: &Value,
-) -> Result<(RenderOptions, Vec<u8>), String> {
+) -> Result<(RenderOptions, Vec<u8>, RenderMetadata), String> {
     let mut opts: RenderOptions =
         serde_json::from_value(args.clone()).map_err(|err| err.to_string())?;
     let path = match args.get("engine") {
@@ -38,14 +50,33 @@ pub(crate) fn render_request(
     {
         return Err("Call set_camera or add_camera before using view=camera".into());
     }
-    let png = if path {
+    let (png, metadata) = if path {
         let settings = serde_json::from_value::<PathTraceOptions>(args.clone())
             .map_err(|err| err.to_string())?;
-        render_path_traced_png(scene, &opts, settings)?
+        let result = render_path_traced(scene, &opts, settings)?;
+        (
+            result.png,
+            RenderMetadata {
+                backend: Some(result.backend),
+                fallback: result.fallback,
+                gpu_timings: result.gpu_timings,
+                preparation_ms: result.preparation_ms,
+                png_ms: result.png_ms,
+            },
+        )
     } else {
-        render_scene_png(scene, &opts)
+        (
+            render_scene_png(scene, &opts),
+            RenderMetadata {
+                backend: None,
+                fallback: None,
+                gpu_timings: None,
+                preparation_ms: 0.0,
+                png_ms: 0.0,
+            },
+        )
     };
-    Ok((opts, png))
+    Ok((opts, png, metadata))
 }
 
 fn optional_material_field<T: serde::de::DeserializeOwned>(
@@ -401,7 +432,7 @@ pub(super) fn dispatch(scene: &mut Scene, name: &str, args: Value) -> Result<Too
         }
 
         "render_viewport" => {
-            let (opts, png) = render_request(scene, &args)?;
+            let (opts, png, metadata) = render_request(scene, &args)?;
             if let Some(save_path) = args.get("save_path").and_then(|v| v.as_str()) {
                 write_output_file(save_path, &png)?;
             }
@@ -419,7 +450,12 @@ pub(super) fn dispatch(scene: &mut Scene, name: &str, args: Value) -> Result<Too
                     "view": opts.view,
                     "shading": opts.shading,
                     "png_bytes": png.len(),
-                    "base64_preview_len": encode_base64(&png).len(),
+                    "backend": metadata.backend,
+                    "fallback": metadata.fallback,
+                    "gpu_timings": metadata.gpu_timings,
+                    "preparation_ms": metadata.preparation_ms,
+                    "png_ms": metadata.png_ms,
+                    "base64_preview_len": png.len().div_ceil(3) * 4,
                     "scene": summary
                 }),
                 png,

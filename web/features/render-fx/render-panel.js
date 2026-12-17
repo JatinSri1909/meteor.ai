@@ -179,7 +179,16 @@ function initStillRender() {
     quality.hidden = quality.disabled = engine.value !== 'path_tracer';
   });
   preset.addEventListener('change', () => {
-    if (preset.value) samples.value = preset.value;
+    if (preset.value === 'fast') {
+      samples.value = '4';
+      byId('still-bounces').value = '6';
+      byId('still-backend').value = 'auto';
+      byId('still-denoise').checked = true;
+    } else if (preset.value) {
+      samples.value = preset.value;
+      byId('still-backend').value = 'cpu';
+      byId('still-denoise').checked = false;
+    }
   });
   samples.addEventListener('input', () => {
     preset.value = ['8', '32', '128', '512'].includes(samples.value) ? samples.value : '';
@@ -211,17 +220,19 @@ function initStillRender() {
     }
     if (args.engine === 'path_tracer') {
       args.samples = samples.valueAsNumber;
+      args.backend = byId('still-backend').value;
+      args.denoise = byId('still-denoise').checked;
       args.max_bounces = byId('still-bounces').valueAsNumber;
       args.seed = byId('still-seed').valueAsNumber;
     }
 
     try {
-      const blob = await fetchRenderPng(args);
+      const { blob, backend, fallback } = await fetchRenderPng(args);
       if (imageUrl) URL.revokeObjectURL(imageUrl);
       imageUrl = URL.createObjectURL(blob);
       preview.src = download.href = imageUrl;
       preview.hidden = download.hidden = false;
-      status.textContent = `Rendered in ${((performance.now() - started) / 1000).toFixed(1)} s`;
+      status.textContent = `Rendered in ${((performance.now() - started) / 1000).toFixed(1)} s (${backend})${fallback ? ` · ${fallback}` : ''}`;
     } catch (error) {
       status.textContent = error.message;
     } finally {

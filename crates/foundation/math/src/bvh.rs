@@ -55,7 +55,136 @@ pub struct TriangleBvh {
     start: usize,
     count: usize,
 }
+
+/// A depth-first node. `next` skips the subtree when its bounds miss the ray.
+pub struct LinearBvhNode {
+    pub bounds: Aabb,
+    pub start: usize,
+    pub count: usize,
+    pub next: usize,
+}
 impl TriangleBvh {
+    /// Build an indexed tree with a binned surface-area heuristic.
+    pub fn build_sah(positions: impl Fn(usize) -> [Vec3; 3], order: &mut [usize]) -> Self {
+        let bounds: Vec<_> = (0..order.len())
+            .map(|i| {
+                let mut bounds = Aabb::empty();
+                for p in positions(i) {
+                    bounds.expand_point(p);
+                }
+                bounds
+            })
+            .collect();
+        Self::partition_sah(order, &bounds, 0, 0)
+    }
+
+    fn partition_sah(order: &mut [usize], triangles: &[Aabb], start: usize, depth: usize) -> Self {
+        const BINS: usize = 12;
+        let mut bounds = Aabb::empty();
+        let mut centers = Aabb::empty();
+        for &index in order.iter() {
+            bounds.merge(&triangles[index]);
+            centers.expand_point(triangles[index].center());
+        }
+        let count = order.len();
+        let mut children = None;
+        if count > 4 && depth < 40 {
+            let lo = centers.min.to_array();
+            let size = centers.size().to_array();
+            let bin = |index: usize, axis: usize| {
+                (((triangles[index].center().to_array()[axis] - lo[axis]) / size[axis])
+                    * BINS as f32)
+                    .clamp(0.0, (BINS - 1) as f32) as usize
+            };
+            let area = |bounds: Aabb| {
+                let s = bounds.size();
+                s.x * s.y + s.y * s.z + s.z * s.x
+            };
+            let mut best = (f32::INFINITY, 0, 0);
+            for (axis, span) in size.into_iter().enumerate() {
+                if span <= 1e-8 {
+                    continue;
+                }
+                let mut boxes = [Aabb::empty(); BINS];
+                let mut lengths = [0; BINS];
+                for &index in order.iter() {
+                    let b = bin(index, axis);
+                    boxes[b].merge(&triangles[index]);
+                    lengths[b] += 1;
+                }
+                let mut prefix = [(0, Aabb::empty()); BINS];
+                for i in 0..BINS {
+                    let (n, mut b) = if i == 0 {
+                        (0, Aabb::empty())
+                    } else {
+                        prefix[i - 1]
+                    };
+                    b.merge(&boxes[i]);
+                    prefix[i] = (n + lengths[i], b);
+                }
+                let mut right = Aabb::empty();
+                for i in (1..BINS).rev() {
+                    right.merge(&boxes[i]);
+                    let (n, left) = prefix[i - 1];
+                    if n == 0 || n == count {
+                        continue;
+                    }
+                    let cost = area(left) * n as f32 + area(right) * (count - n) as f32;
+                    if cost < best.0 {
+                        best = (cost, axis, i);
+                    }
+                }
+            }
+            if best.0.is_finite() {
+                let mut middle = 0;
+                for i in 0..count {
+                    if bin(order[i], best.1) < best.2 {
+                        order.swap(middle, i);
+                        middle += 1;
+                    }
+                }
+                let (left, right) = order.split_at_mut(middle);
+                children = Some(Box::new([
+                    Self::partition_sah(left, triangles, start, depth + 1),
+                    Self::partition_sah(right, triangles, start + middle, depth + 1),
+                ]));
+            }
+        }
+        Self {
+            bounds,
+            children,
+            start,
+            count,
+        }
+    }
+
+    pub fn linear_nodes(&self) -> Vec<LinearBvhNode> {
+        fn append(tree: &TriangleBvh, nodes: &mut Vec<LinearBvhNode>) {
+            let index = nodes.len();
+            nodes.push(LinearBvhNode {
+                bounds: tree.bounds,
+                start: tree.start,
+                count: if tree.children.is_some() {
+                    0
+                } else {
+                    tree.count
+                },
+                next: 0,
+            });
+            if let Some(children) = tree.children.as_deref() {
+                for child in children {
+                    append(child, nodes);
+                }
+            }
+            nodes[index].next = nodes.len();
+        }
+        let mut nodes = Vec::new();
+        if self.count > 0 {
+            append(self, &mut nodes);
+        }
+        nodes
+    }
+
     pub fn build(tris: &mut [[Vec3; 3]]) -> Self {
         Self::build_by(tris, |triangle| *triangle)
     }

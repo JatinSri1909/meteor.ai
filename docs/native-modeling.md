@@ -137,3 +137,17 @@ A Windows release smoke test on the bundled studio scene used a 12-logical-proce
 | 1920 × 1080 | 4 | 20.78 s |
 
 The server's peak working set was 50.3 MiB. A material edit returned in 5 ms during the first 1080p render. A short Chrome orbit while rendering at 512 × 512 and 8 samples averaged 18.2 ms per frame on the AMD Radeon Direct3D 11 adapter. A separate five-run synthetic BVH build test had medians of 116 ms for 100,000 triangles and 1.46 s for 1,000,000 triangles.
+
+## Path-traced previews
+
+Build with `cargo build --release -p server --features gpu` to enable headless compute. The renderer requests a hardware adapter without opening a window. Choose **Fast Preview** in the Render panel to request four samples per pixel, six bounces, guided denoising, and automatic backend selection. Adjust the backend, denoising, or sampling controls for individual renders.
+
+Pass `backend` and `denoise` to `render_viewport` with `engine: "path_tracer"`, or put them in the `camera` object for `compare_reference`. These fields also work in recipe steps and on `/api/render.png`. The default is `backend: "cpu"` and `denoise: false`. An `auto` request can fall back to the deterministic CPU renderer if GPU initialization or rendering fails. A `gpu` request requires GPU success. The tool response and PNG headers identify the backend and any fallback. The PNG endpoint exposes adapter and timing information for benchmarking.
+
+GPU requests support up to 512 samples per still. GPU texture lookups use bilinearly filtered 256 × 256 tables across each material's used UV bounds. Fine or densely tiled texture detail can differ from CPU output. Denoising reduces noise and can soften fine reflected or refracted detail at low sample counts.
+
+Run `python tests/path-tracing-benchmark.py --bin target/release/meteor.exe` on Windows to measure the bundled studio scene at 1080p, four samples, and six bounces. The script verifies GPU execution and records cold CLI and warm HTTP timings.
+
+On the local AMD Radeon Vulkan adapter, ten warm requests had a median of **2.17 s** and a p95 of **2.31 s**. The cold CLI run took **9.93 s**. A representative warm request spent approximately 5 ms preparing the scene, 5 ms packing GPU data, 1.03 s in the trace pass, 42 ms filtering, 3 ms converting to RGBA, and 32 ms encoding PNG. The measured interval from GPU submission through readback was about 2.10 s and includes the compute passes. The one-second end-to-end target remains open.
+
+In a separate 128 × 128 studio comparison against a 256-sample CPU render, GPU denoising reduced normalized RGB mean absolute error from 0.0935 to 0.0448 at four samples, from 0.0745 to 0.0417 at eight samples, and from 0.0491 to 0.0366 at 32 samples.

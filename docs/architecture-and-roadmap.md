@@ -116,9 +116,9 @@ Implemented as an opt-in CPU still renderer. See [Path-traced stills](native-mod
 - Next Event Estimation samples HDR environments, rectangular area emitters, emissive meshes, point lights, and directional sun lights. Multiple Importance Sampling combines the area and environment samples with BSDF sampling.
 
 ### B. Denoising & Headless GPU Acceleration
-- **Albedo & Normal-Guided Denoising:** Integrate a feature-guided denoiser (such as OpenImageDenoise or an edge-avoiding À-Trous wavelet filter) driven by auxiliary albedo and shading-normal buffers so low-sample path-traced renders (`4`–`32` spp) become noise-free.
-- **Headless `wgpu` Compute Backend:** Add an optional GPU compute/ray-query backend via `wgpu` (Vulkan, DX12, Metal) for headless CI, MCP tool calls, and `meteor exec --fast` batch runs without requiring an open desktop window.
-- **Fast Agent Iteration Loop:** Cut high-resolution (`1080p`+) render times from seconds to sub-second turnaround while keeping deterministic CPU fallback for environments without GPU drivers.
+- The optional CPU and GPU à-trous denoisers use linear radiance, sample variance, albedo, shading normals, and depth to reduce noise in low-sample previews.
+- The optional headless `wgpu` build enables compute path tracing for editor stills, MCP and HTTP requests, and CLI recipes. The Fast Preview preset uses four samples and six bounces with CPU fallback.
+- The sub-second 1080p target remains a performance goal. See [Path-traced previews](native-modeling.md#path-traced-previews) for usage, limits, and measurements.
 
 ### C. Full PBR Texture Slots, Shader Nodes & Camera Optics
 - **Complete PBR Texture Mapping:** Extend `load_texture` beyond `color`, `normal`, and `bump` slots to support `roughness`, `metallic`, `emissive`, and `ao` (ambient occlusion) image maps with UV tiling/offset controls.

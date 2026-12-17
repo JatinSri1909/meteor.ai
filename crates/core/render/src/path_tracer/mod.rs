@@ -1,4 +1,9 @@
 mod bsdf;
+mod denoise;
+#[cfg(feature = "gpu")]
+mod gpu;
+
+use denoise::{Guide, Pixel};
 mod world;
 
 use super::{viewport::viewport_camera, CameraView, RenderOptions, ShadingMode};
@@ -19,6 +24,8 @@ pub struct PathTraceOptions {
     pub samples: u32,
     pub max_bounces: u32,
     pub seed: u32,
+    pub backend: PathTraceBackend,
+    pub denoise: bool,
 }
 
 impl Default for PathTraceOptions {
@@ -27,8 +34,38 @@ impl Default for PathTraceOptions {
             samples: 32,
             max_bounces: 8,
             seed: 0,
+            backend: PathTraceBackend::Cpu,
+            denoise: false,
         }
     }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PathTraceBackend {
+    #[default]
+    Cpu,
+    Auto,
+    Gpu,
+}
+
+pub struct PathTraceOutput {
+    pub png: Vec<u8>,
+    pub backend: PathTraceBackend,
+    pub fallback: Option<String>,
+    pub gpu_timings: Option<GpuTimings>,
+    pub preparation_ms: f64,
+    pub png_ms: f64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GpuTimings {
+    pub adapter: String,
+    pub pack_ms: f64,
+    pub wait_ms: f64,
+    pub trace_ms: Option<f64>,
+    pub filter_ms: Option<f64>,
+    pub finish_ms: Option<f64>,
 }
 
 pub fn render_path_traced_png(
@@ -36,12 +73,21 @@ pub fn render_path_traced_png(
     view: &RenderOptions,
     options: PathTraceOptions,
 ) -> Result<Vec<u8>, String> {
+    Ok(render_path_traced(scene, view, options)?.png)
+}
+
+pub fn render_path_traced(
+    scene: &Scene,
+    view: &RenderOptions,
+    options: PathTraceOptions,
+) -> Result<PathTraceOutput, String> {
     if view.view == CameraView::Quad || view.shading != ShadingMode::Solid {
         return Err("Path tracing requires a single view and solid shading".into());
     }
     if !(1..=4096).contains(&options.samples) || !(1..=64).contains(&options.max_bounces) {
         return Err("Path tracing requires 1–4096 samples and 1–64 max_bounces".into());
     }
+    let preparation = std::time::Instant::now();
     let mut view = view.clone();
     view.width = view.width.clamp(128, 2048);
     view.height = view.height.clamp(128, 2048);
@@ -52,6 +98,7 @@ pub fn render_path_traced_png(
         .inverse()
         .ok_or("Invalid render camera")?;
     let world = World::new(scene);
+    let preparation_ms = preparation.elapsed().as_secs_f64() * 1000.0;
     let mut studio = scene.data.render.clone();
     let exposure = studio
         .hdr_environment
@@ -59,10 +106,51 @@ pub fn render_path_traced_png(
         .map_or(1.0, |env| env.exposure);
     let workers = std::thread::available_parallelism().map_or(1, usize::from);
     let workers = workers.saturating_sub(1).max(1);
-    let mut pixels = render_pixels(&world, inverse, w, h, options, exposure, workers);
+    let mut backend = PathTraceBackend::Cpu;
+    let mut fallback = None;
+    let mut gpu_pixels = None;
+    let mut gpu_timings = None;
+    if options.backend != PathTraceBackend::Cpu {
+        #[cfg(feature = "gpu")]
+        let result = gpu::render(&world, inverse, w, h, options, exposure);
+        #[cfg(not(feature = "gpu"))]
+        let result: Result<(Vec<u8>, GpuTimings), String> =
+            Err("GPU support requires a build with --features gpu".into());
+        match result {
+            Ok((pixels, timings)) => {
+                gpu_timings = Some(timings);
+                backend = PathTraceBackend::Gpu;
+                gpu_pixels = Some(pixels);
+            }
+            Err(error) if options.backend == PathTraceBackend::Auto => fallback = Some(error),
+            Err(error) => return Err(error),
+        }
+    }
+    let mut pixels = gpu_pixels.unwrap_or_else(|| {
+        if options.denoise {
+            let mut pixels = vec![Pixel::default(); w * h];
+            trace_pixels(&world, inverse, w, options, workers, &mut pixels, |pixel| {
+                pixel
+            });
+            denoise::filter(&pixels, w, h, workers)
+                .into_iter()
+                .flat_map(|color| rgba(color, exposure))
+                .collect()
+        } else {
+            render_pixels(&world, inverse, w, h, options, exposure, workers)
+        }
+    });
     studio.ao = 0.0;
     crate::postfx::finish(&studio, &mut pixels, &[], w, h);
-    Ok(assets::png::encode_rgba_png(w as u32, h as u32, &pixels))
+    let png_start = std::time::Instant::now();
+    Ok(PathTraceOutput {
+        png: assets::png::encode_rgba_png(w as u32, h as u32, &pixels),
+        backend,
+        fallback,
+        gpu_timings,
+        preparation_ms,
+        png_ms: png_start.elapsed().as_secs_f64() * 1000.0,
+    })
 }
 
 fn render_pixels(
@@ -74,16 +162,42 @@ fn render_pixels(
     exposure: f32,
     workers: usize,
 ) -> Vec<u8> {
-    let mut pixels = vec![0; w * h * 4];
+    let mut pixels = vec![[0; 4]; w * h];
+    trace_pixels(world, inverse, w, options, workers, &mut pixels, |pixel| {
+        rgba(pixel.color, exposure)
+    });
+    pixels.into_flattened()
+}
+
+fn rgba(color: Vec3, exposure: f32) -> [u8; 4] {
+    let [r, g, b] = aces_tonemap(color, exposure)
+        .to_array()
+        .map(|v| (v * 255.0 + 0.5) as u8);
+    [r, g, b, 255]
+}
+
+fn trace_pixels<T: Send>(
+    world: &World<'_>,
+    inverse: math::Mat4,
+    w: usize,
+    options: PathTraceOptions,
+    workers: usize,
+    pixels: &mut [T],
+    finish: impl Fn(Pixel) -> T + Sync,
+) {
+    let h = pixels.len() / w;
     std::thread::scope(|scope| {
         let rows = h.div_ceil(workers);
-        for (block, output) in pixels.chunks_mut(rows * w * 4).enumerate() {
+        for (block, output) in pixels.chunks_mut(rows * w).enumerate() {
+            let finish = &finish;
             scope.spawn(move || {
-                for (offset, pixel) in output.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                for (offset, pixel) in output.iter_mut().enumerate() {
                     let index = block * rows * w + offset;
                     let mut rng = Rng(((options.seed as u64) << 32) | index as u64);
                     let mut sum = Vec3::ZERO;
-                    for _ in 0..options.samples {
+                    let mut guide = Guide::default();
+                    let mut luminance_square = 0.0;
+                    for sample in 0..options.samples {
                         let x =
                             2.0 * (index % w) as f32 / w as f32 + 2.0 * rng.next() / w as f32 - 1.0;
                         let y =
@@ -100,21 +214,29 @@ fn render_pixels(
                             (far - near).length(),
                             options.max_bounces,
                             &mut rng,
+                            (options.denoise && sample == 0).then_some(&mut guide),
                         );
                         if value.to_array().iter().all(|v| v.is_finite()) {
                             sum += value;
+                            if options.denoise {
+                                luminance_square += denoise::luminance(value).powi(2);
+                            }
                         }
                     }
-                    let rgb = aces_tonemap(sum / options.samples as f32, exposure);
-                    for (channel, value) in pixel.iter_mut().zip(rgb.to_array()) {
-                        *channel = (value * 255.0 + 0.5) as u8;
-                    }
-                    pixel[3] = 255;
+                    let n = options.samples as f32;
+                    let color = sum / n;
+                    let variance = ((luminance_square / n - denoise::luminance(color).powi(2))
+                        / (n - 1.0).max(1.0))
+                    .max(0.0);
+                    *pixel = finish(Pixel {
+                        color,
+                        guide,
+                        variance,
+                    });
                 }
             });
         }
     });
-    pixels
 }
 
 struct Rng(u64);
@@ -193,7 +315,14 @@ fn covered(hit: &Hit<'_>, rng: &mut Rng) -> bool {
     }
 }
 
-fn trace(world: &World<'_>, mut ray: Ray, mut far: f32, bounces: u32, rng: &mut Rng) -> Vec3 {
+fn trace(
+    world: &World<'_>,
+    mut ray: Ray,
+    mut far: f32,
+    bounces: u32,
+    rng: &mut Rng,
+    mut guide: Option<&mut Guide>,
+) -> Vec3 {
     let mut radiance = Vec3::ZERO;
     let mut throughput = WHITE;
     let mut media = [None::<Medium>; 64];
@@ -238,6 +367,14 @@ fn trace(world: &World<'_>, mut ray: Ray, mut far: f32, bounces: u32, rng: &mut 
         } else {
             -hit.triangle.normal
         };
+        if let Some(guide) = guide.take() {
+            let [r, g, b, _] = hit.color();
+            *guide = Guide {
+                albedo: Vec3::new(r, g, b),
+                normal: hit.shading_normal(geom),
+                depth: hit.distance,
+            };
+        }
         if front || hit.triangle.material.is_some() {
             let weight =
                 previous.map_or(1.0, |(point, pdf)| mis(pdf, world.emitter_pdf(point, &hit)));
@@ -414,6 +551,7 @@ mod tests {
             samples: 3,
             max_bounces: 2,
             seed: 42,
+            ..PathTraceOptions::default()
         };
         let serial = render_pixels(&world, inverse, 17, 13, settings, 1.0, 1);
         assert_eq!(

@@ -1072,7 +1072,7 @@ fn path_tracer_renders_indirect_light_without_changing_the_scene() {
     let undo_depth = scene.summary().undo_depth;
     let mut args = json!({"engine":"path_tracer","view":"camera","width":128,"height":128,
                           "samples":8,"max_bounces":1,"seed":42});
-    let (opts, direct) = output::render_request(&scene, &args).unwrap();
+    let (opts, direct, _) = output::render_request(&scene, &args).unwrap();
     assert_eq!(opts.shading, meteor::renderer::ShadingMode::Solid);
     args["max_bounces"] = json!(6);
     let path = dispatch_tool(&mut scene, "render_viewport", args.clone()).unwrap();
@@ -1186,7 +1186,7 @@ fn path_traced_glass_absorption_depends_on_world_space_thickness() {
     let center = |scene: &Scene| {
         let args = json!({"engine":"path_tracer","view":"camera","width":128,"height":128,
                           "samples":1,"max_bounces":4});
-        let (_, png) = output::render_request(scene, &args).unwrap();
+        let (_, png, _) = output::render_request(scene, &args).unwrap();
         image::load_from_memory(&png)
             .unwrap()
             .into_rgb8()
@@ -1203,4 +1203,42 @@ fn path_traced_glass_absorption_depends_on_world_space_thickness() {
     let thick = center(&scene);
     assert!(thick[0] + 20 < thin[0], "{thin:?} vs {thick:?}");
     assert_eq!(thick[2], thin[2], "blue should pass without absorption");
+}
+
+#[test]
+fn path_preview_settings_are_discoverable_and_preserve_legacy_defaults() {
+    let scene = Scene::new();
+    let mut args =
+        json!({"engine":"path_tracer","width":128,"height":128,"samples":1,"max_bounces":1});
+    let (_, original, info) = output::render_request(&scene, &args).unwrap();
+    assert_eq!(info.backend, Some(meteor::renderer::PathTraceBackend::Cpu));
+    args["backend"] = json!("cpu");
+    args["denoise"] = json!(false);
+    let (_, explicit, _) = output::render_request(&scene, &args).unwrap();
+    assert_eq!(original, explicit);
+    #[cfg(not(feature = "gpu"))]
+    {
+        args["backend"] = json!("auto");
+        args["denoise"] = json!(true);
+        let (_, auto, info) = output::render_request(&scene, &args).unwrap();
+        assert_eq!(info.backend, Some(meteor::renderer::PathTraceBackend::Cpu));
+        assert!(info.fallback.is_some());
+        args["backend"] = json!("cpu");
+        assert_eq!(auto, output::render_request(&scene, &args).unwrap().1);
+        args["backend"] = json!("gpu");
+        assert!(output::render_request(&scene, &args)
+            .unwrap_err()
+            .contains("--features gpu"));
+    }
+    let schemas = mcp_tool_definitions();
+    let mut compare = schemas
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["name"] == "compare_reference");
+    let schema = compare.next().unwrap();
+    assert!(compare.next().is_none());
+    let schema = &schema["inputSchema"]["properties"]["camera"]["properties"];
+    assert_eq!(schema["backend"]["default"], "cpu");
+    assert_eq!(schema["denoise"]["default"], false);
 }

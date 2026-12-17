@@ -10,6 +10,7 @@ Meteor is a Rust modeling engine with a BMesh kernel, an MCP and HTTP server, an
 - Modeling tools and recipes are public interfaces. Keep existing scene files readable and make each user gesture a coherent undo step.
 - Interactive recipe opening is for editing. Run a recipe with the CLI to generate its render and export outputs.
 - CPU path tracing is opt-in for stills through the Render panel, HTTP, MCP, and recipes. It renders a scene snapshot with evaluated meshes and keeps editor updates independent of the render. Closed geometry supports distance-based glass absorption and random-walk subsurface scattering. Open transmissive geometry uses a thin surface.
+- Path-traced stills support opt-in guided denoising and headless GPU compute via the Cargo `gpu` feature. The CPU path remains the deterministic default. Fast Preview requests GPU with CPU fallback and reports which backend ran.
 - Keep asset-specific generators with local projects. The Rust workspace contains reusable modeling and reconstruction tools.
 
 ## Editor workflows
@@ -25,6 +26,8 @@ Meteor is a Rust modeling engine with a BMesh kernel, an MCP and HTTP server, an
 ## Performance reference
 
 Five hardware-accelerated Chrome runs on the AMD Radeon Direct3D 11 adapter gave Solstice a median of 0.37 seconds to first visible geometry, 1.26 seconds to completed mesh preparation, and 60 FPS during orbit and zoom at 1280 ? 800. Median navigation p95 frame time was 16.8 ms with 60 draw calls. The server was ready after 0.51 seconds. One preparation run took 2.01 seconds. Use `tests/viewport-benchmark.py` to repeat the hardware benchmark. Record SwiftShader results separately.
+
+The headless GPU preview benchmark on AMD Radeon Vulkan delivered 1080p at four samples and six bounces in a 2.17 s warm median over ten renders. GPU tracing and submission through readback dominate the remaining time. See [Path-traced previews](docs/native-modeling.md#path-traced-previews).
 
 ## Current priorities
 

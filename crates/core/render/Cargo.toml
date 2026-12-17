@@ -8,7 +8,13 @@ description.workspace = true
 [lints]
 workspace = true
 
+[features]
+gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+
 [dependencies]
+wgpu = { version = "24.0.5", optional = true }
+pollster = { version = "0.4", optional = true }
+bytemuck = { version = "1", features = ["derive"], optional = true }
 image.workspace = true
 math.workspace = true
 assets.workspace = true

@@ -435,6 +435,8 @@ pub fn mcp_tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "engine": { "type": "string", "enum": ["raster", "path_tracer"], "default": "raster" },
+                    "backend": { "type": "string", "enum": ["cpu", "auto", "gpu"], "default": "cpu" },
+                    "denoise": { "type": "boolean", "default": false },
                     "samples": { "type": "integer", "minimum": 1, "maximum": 4096, "default": 32 },
                     "max_bounces": { "type": "integer", "minimum": 1, "maximum": 64, "default": 8 },
                     "seed": { "type": "integer", "minimum": 0, "maximum": 4294967295u32, "default": 0 },

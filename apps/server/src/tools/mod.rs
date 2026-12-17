@@ -7,6 +7,7 @@ mod references;
 mod scene_ops;
 mod schema;
 mod sculpt;
+#[cfg(test)]
 use crate::base64::encode_base64;
 #[cfg(test)]
 use meteor::scene::SceneData;
@@ -205,7 +206,10 @@ impl EngineState {
         } else {
             None
         };
-        let result = if references::TOOLS.contains(&name) {
+        let result = if references::TOOLS.contains(&name)
+            && !(name == "compare_reference"
+                && (args.get("camera").is_some() || args.get("path").is_some()))
+        {
             references::execute(self, name, args)
         } else if matches!(name, "render_viewport" | "compare_reference") {
             let mut snapshot = Scene::new();

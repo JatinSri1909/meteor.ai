@@ -48,7 +48,11 @@ export async function fetchRenderPng(args) {
     const error = await response.json().catch(() => ({}));
     throw new Error(error.error || `Render request failed (${response.status})`);
   }
-  return response.blob();
+  return {
+    blob: await response.blob(),
+    backend: response.headers.get('X-Meteor-Render-Backend') || 'raster',
+    fallback: response.headers.get('X-Meteor-Render-Fallback'),
+  };
 }
 
 export async function fetchToolSchemas() {

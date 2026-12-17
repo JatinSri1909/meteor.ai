@@ -8,6 +8,9 @@ description.workspace = true
 [lints]
 workspace = true
 
+[features]
+gpu = ["meteor/gpu"]
+
 [dependencies]
 meteor.workspace = true
 reconstruction.workspace = true

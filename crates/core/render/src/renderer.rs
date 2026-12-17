@@ -636,4 +636,7 @@ pub use viewport::*;
 
 #[path = "path_tracer/mod.rs"]
 mod path_tracer;
-pub use path_tracer::{render_path_traced_png, PathTraceOptions};
+pub use path_tracer::{
+    render_path_traced, render_path_traced_png, GpuTimings, PathTraceBackend, PathTraceOptions,
+    PathTraceOutput,
+};

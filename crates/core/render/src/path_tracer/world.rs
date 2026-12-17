@@ -530,3 +530,167 @@ mod tests {
         }
     }
 }
+
+#[cfg(feature = "gpu")]
+impl World<'_> {
+    pub(super) fn gpu_scene(&self) -> Result<super::gpu::PackedScene, String> {
+        use super::gpu::PackedScene;
+        let v = |v: Vec3, w| [v.x, v.y, v.z, w];
+        let mut order: Vec<_> = (0..self.triangles.len()).collect();
+        let nodes =
+            TriangleBvh::build_sah(|i| self.triangles[i].positions, &mut order).linear_nodes();
+        let mut remap = vec![0; order.len()];
+        let mut data = Vec::new();
+        let mut lookup = std::collections::HashMap::new();
+        let mut maps: Vec<(&Material, [f32; 4], Vec<usize>)> = Vec::new();
+        for (index, original) in order.into_iter().enumerate() {
+            remap[original] = index;
+            let tri = &self.triangles[original];
+            let mat = tri.material;
+            let start = data.len();
+            if let Some(m) = mat
+                .filter(|m| m.texture.is_some() || m.normal_map.is_some() || m.bump_map.is_some())
+            {
+                let index = *lookup.entry(std::ptr::from_ref(m)).or_insert_with(|| {
+                    maps.push((
+                        m,
+                        [
+                            f32::INFINITY,
+                            f32::INFINITY,
+                            f32::NEG_INFINITY,
+                            f32::NEG_INFINITY,
+                        ],
+                        Vec::new(),
+                    ));
+                    maps.len() - 1
+                });
+                let (_, limits, triangle_offsets) = &mut maps[index];
+                for uv in tri.uvs {
+                    limits[0] = limits[0].min(uv.x);
+                    limits[1] = limits[1].min(uv.y);
+                    limits[2] = limits[2].max(uv.x);
+                    limits[3] = limits[3].max(uv.y);
+                }
+                triangle_offsets.push(start);
+            }
+            data.extend(tri.positions.map(|p| v(p, 0.0)));
+            data.extend(tri.normals.map(|n| v(n, 0.0)));
+            data.push(v(tri.normal, f32::from_bits(tri.object as u32)));
+            data.push(mat.map_or([1.0; 4], |m| m.base_color));
+            data.push(v(tri.emission, tri.area));
+            data.push(mat.map_or([0.0; 4], |m| {
+                [m.roughness, m.metallic, m.transmission, m.ior]
+            }));
+            data.push(mat.map_or([1.0; 4], |m| {
+                v(
+                    Vec3::from_array(m.absorption_color.unwrap_or([1.0; 3])),
+                    m.absorption_distance.unwrap_or(1.0),
+                )
+            }));
+            data.push(mat.map_or([0.0; 4], |m| {
+                v(Vec3::from_array(m.subsurface_color), m.subsurface)
+            }));
+            let cutoff = match mat.map(|m| m.alpha_mode) {
+                Some(assets::material::AlphaMode::Mask { cutoff }) => cutoff,
+                Some(assets::material::AlphaMode::Blend) => -2.0,
+                _ => -1.0,
+            };
+            data.push(mat.map_or([0.0; 4], |m| {
+                v(
+                    Vec3::from_array(m.subsurface_radius.unwrap_or([0.1; 3])),
+                    cutoff,
+                )
+            }));
+            data.push([
+                tri.light_probability,
+                f32::from(tri.closed as u8),
+                f32::from(mat.is_none() as u8),
+                0.0,
+            ]);
+            let [a, b, c] = tri.uvs;
+            data.push([a.x, a.y, b.x, b.y]);
+            data.push([c.x, c.y, 0.0, 0.0]);
+        }
+        let node_start = data.len() as u32;
+        for node in &nodes {
+            data.push(v(node.bounds.min, f32::from_bits(node.next as u32)));
+            data.push(v(node.bounds.max, f32::from_bits(node.start as u32)));
+            data.push([f32::from_bits(node.count as u32), 0.0, 0.0, 0.0]);
+        }
+        let source_start = data.len() as u32;
+        for (index, source) in self.sources.iter().enumerate() {
+            let end = (self.distribution.cdf[index] / self.distribution.total) as f32;
+            let probability = self.distribution.probability(index);
+            match source {
+                Source::Sky => data.extend([[end, probability, 0.0, 0.0], [0.0; 4], [0.0; 4]]),
+                Source::Triangle(i) => data.extend([
+                    [end, probability, 1.0, f32::from_bits(remap[*i] as u32)],
+                    [0.0; 4],
+                    [0.0; 4],
+                ]),
+                Source::Delta(light) => {
+                    let sun = light.kind == LightKind::Sun;
+                    data.extend([
+                        [end, probability, if sun { 2.0 } else { 3.0 }, 0.0],
+                        v(if sun { light.direction } else { light.position }, 0.0),
+                        v(light.color * light.energy, 0.0),
+                    ]);
+                }
+            }
+        }
+        let sky_start = data.len() as u32;
+        if let Some(sky) = &self.sky {
+            for i in 0..ROWS * COLS {
+                let direction = Sky::direction(i, 0.5, 0.5);
+                let cdf = (sky.bins.cdf[i] / sky.bins.total) as f32;
+                data.push(v(sky.hdr.sample(direction), cdf));
+            }
+        }
+        const MAP_SIZE: usize = 256;
+        for (material, [u0, v0, u1, v1], triangles) in maps {
+            if data.len() + 1 + 2 * MAP_SIZE * MAP_SIZE > (128 << 20) / 16 {
+                return Err("GPU scene texture tables exceed 128 MiB. Select CPU or auto".into());
+            }
+            let offset = f32::from_bits(data.len() as u32);
+            for start in triangles {
+                data[start + 15][2] = offset;
+            }
+            let du = (u1 - u0).max(1e-6);
+            let dv = (v1 - v0).max(1e-6);
+            data.push([u0, v0, du, dv]);
+            for y in 0..MAP_SIZE {
+                for x in 0..MAP_SIZE {
+                    let u = u0 + du * x as f32 / (MAP_SIZE - 1) as f32;
+                    let v_coord = v0 + dv * y as f32 / (MAP_SIZE - 1) as f32;
+                    data.push(material.sample_rgba(u, v_coord));
+                    let normal = material
+                        .sample_normal_tangent(u, v_coord)
+                        .unwrap_or(Vec3::Z);
+                    data.push(v(normal, 0.0));
+                }
+            }
+        }
+        if data.is_empty() {
+            data.push([0.0; 4]);
+        }
+        Ok(PackedScene {
+            data,
+            offsets: [
+                node_start,
+                nodes.len() as u32,
+                source_start,
+                self.sources.len() as u32,
+            ],
+            sky: [
+                sky_start,
+                if self.sky.is_some() {
+                    (ROWS * COLS) as u32
+                } else {
+                    0
+                },
+                0,
+                0,
+            ],
+        })
+    }
+}

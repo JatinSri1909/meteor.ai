@@ -79,11 +79,12 @@ fn compare(scene: &Scene, args: &Value) -> Result<ToolOutput, String> {
     let path: String = parse_field(args, "path")?;
     let reference = load_image(&path)?;
     let camera = &args["camera"];
-    let png = if camera.get("engine").is_some() {
-        output::render_request(scene, camera)?.1
+    let (png, backend, fallback) = if camera.get("engine").is_some() {
+        let (_, png, metadata) = output::render_request(scene, camera)?;
+        (png, metadata.backend, metadata.fallback)
     } else {
         let opts: RenderOptions = parse_field(args, "camera")?;
-        meteor::renderer::render_scene_png(scene, &opts)
+        (meteor::renderer::render_scene_png(scene, &opts), None, None)
     };
     let render = image::load_from_memory(&png)
         .map_err(|e| e.to_string())?
@@ -111,7 +112,7 @@ fn compare(scene: &Scene, args: &Value) -> Result<ToolOutput, String> {
     let mae = total as f64 / (255. * render.len() as f64);
     Ok(ToolOutput::ok(
         format!("Normalized RGB mean absolute error {mae:.5}"),
-        json!({"mae":mae}),
+        json!({"mae":mae,"backend":backend,"fallback":fallback}),
         false,
     ))
 }
@@ -580,6 +581,15 @@ pub(super) fn register(definitions: &mut Vec<Value>) {
         .as_object_mut()
         .unwrap()
         .remove("save_path");
+    if let Some(compare) = definitions
+        .iter_mut()
+        .find(|d| d["name"] == "compare_reference")
+    {
+        compare["description"] = json!("Compare a reconstruction diagnostic view, or provide camera and path to compare a scene render against an image.");
+        compare["inputSchema"]["properties"]["camera"] = render_camera;
+        compare["inputSchema"]["properties"]["path"] = string.clone();
+        compare["inputSchema"]["dependentRequired"] = json!({"path":["camera"],"camera":["path"]});
+    }
     let mut tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
         definitions.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required}}));
     };
@@ -659,5 +669,4 @@ pub(super) fn register(definitions: &mut Vec<Value>) {
         &[],
     );
     tool("set_render_settings","Enable scene lights, shadow maps, screen-space ambient occlusion (0..1), bloom (0..4), pixel blocks (0..64), and HDR exposure.",json!({"lighting":boolean,"shadows":boolean,"ao":number,"bloom":number,"pixel_size":integer,"exposure":number}),&[]);
-    tool("compare_reference","Compare render to a resized reference, returning normalized RGB mean absolute error and optional difference image.",json!({"camera":render_camera,"path":string,"save_path":string}),&["camera","path"]);
 }

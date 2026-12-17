@@ -400,7 +400,56 @@ fn write_render(
         crate::tools::output::render_request(&snapshot, &args)
     });
     match result {
-        Ok((_, png)) => write_http_response(stream, "200 OK", "image/png", &png),
+        Ok((_, png, metadata)) => {
+            use meteor::renderer::PathTraceBackend;
+            let backend = match metadata.backend {
+                Some(PathTraceBackend::Gpu) => "gpu",
+                Some(_) => "cpu",
+                None => "raster",
+            };
+            let fallback: String = metadata
+                .fallback
+                .unwrap_or_default()
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_graphic() || c == ' ' {
+                        c
+                    } else {
+                        ' '
+                    }
+                })
+                .take(512)
+                .collect();
+            let mut timings = format!(
+                "scene;dur={:.3}, png;dur={:.3}",
+                metadata.preparation_ms, metadata.png_ms
+            );
+            let mut adapter = String::new();
+            if let Some(gpu) = metadata.gpu_timings {
+                adapter = gpu
+                    .adapter
+                    .chars()
+                    .filter(|c| c.is_ascii_graphic() || *c == ' ')
+                    .take(128)
+                    .collect();
+                timings.push_str(&format!(
+                    ", pack;dur={:.3}, gpu_wait;dur={:.3}",
+                    gpu.pack_ms, gpu.wait_ms
+                ));
+                for (name, value) in [
+                    ("trace", gpu.trace_ms),
+                    ("denoise", gpu.filter_ms),
+                    ("finish", gpu.finish_ms),
+                ] {
+                    if let Some(value) = value {
+                        timings.push_str(&format!(", {name};dur={value:.3}"));
+                    }
+                }
+            }
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Meteor-Render-Backend: {backend}\r\nX-Meteor-Render-Fallback: {fallback}\r\nX-Meteor-Render-Adapter: {adapter}\r\nServer-Timing: {timings}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: X-Meteor-Render-Backend, X-Meteor-Render-Fallback\r\nConnection: close\r\n\r\n", png.len())?;
+            stream.write_all(&png)?;
+            stream.flush()
+        }
         Err(error) => write_result(stream, Err(error)),
     }
 }
@@ -409,7 +458,10 @@ fn render_query(params: &HashMap<String, String>) -> Result<Value, String> {
     let mut args = serde_json::Map::new();
     for (key, value) in params {
         let parsed = match key.as_str() {
-            "engine" | "view" | "shading" => json!(value),
+            "engine" | "view" | "shading" | "backend" => json!(value),
+            "denoise" => json!(value
+                .parse::<bool>()
+                .map_err(|_| "denoise must be true or false")?),
             "width" | "height" | "samples" | "max_bounces" | "seed" => {
                 json!(value
                     .parse::<u32>()
