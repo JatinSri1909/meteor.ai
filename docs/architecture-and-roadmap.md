@@ -136,6 +136,9 @@ The [implementation plan](diagnostic-and-sequence-rendering.md) defines the pass
 - **Batch Sequence & Turntable Rendering:** Add first-class sequence rendering across `animation_ops` frame ranges, automated multi-angle camera turntables, and direct frame-sheet / GIF / MP4 export for visual review without external post-processing scripts.
 
 ### E. Node-Based Procedural Geometry
+
+The [implementation plan](procedural-geometry.md) covers reusable graphs, mesh attributes, curve sweeps, field-driven placement and integration with the modifier stack.
+
 - **Procedural Geometry Graphs:** Introduce a Geometry Nodes-style directed acyclic graph beyond the fixed `Modifier` stack, enabling reusable parametric generators (stairs, foliage, architectural trims, procedural terrain) driven by exposed scalar/vector parameters.
 - **Attribute & Instancing Fields:** Support per-vertex/per-face attribute propagation, curve-to-mesh sweeps, and field-driven `scatter_objects` / `add_instance` distributions (slope, curvature, proximity, and noise masks).
 
