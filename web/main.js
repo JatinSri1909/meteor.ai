@@ -19,6 +19,7 @@ import { rebuildThreeScene } from './features/viewport/scene-sync.js';
 import { initInteractions, syncModeAndGizmoUI } from './features/viewport/interactions.js';
 
 import { initProjects } from './features/projects/projects.js';
+import { initReferences } from './features/references/references.js';
 import { initViewMode } from './features/viewport/view-mode.js';
 
 function syncScene(payload, partial = false) {
@@ -26,6 +27,7 @@ function syncScene(payload, partial = false) {
 }
 
 initShell();
+initReferences();
 initThemeToggle();
 initEngine({ hasHdrEnv });
 initOutliner();

@@ -9,8 +9,12 @@ Meteor is a Rust modeling engine with a BMesh kernel, an MCP and HTTP server, an
 - The Rust scene is authoritative. The editor uses revisioned binary meshes over HTTP with WebSocket scene metadata.
 - Modeling tools and recipes are public interfaces. Keep existing scene files readable and make each user gesture a coherent undo step.
 - Interactive recipe opening is for editing. Run a recipe with the CLI to generate its render and export outputs.
+- Keep asset-specific generators with local projects. The Rust workspace contains reusable modeling and reconstruction tools.
 
 ## Editor workflows
+
+- [Reference modeling](docs/reference-modeling.md) fits labeled orthographic views in the Rust reconstruction crate. The editor, MCP, HTTP and CLI share one working reference session per server. Workers use isolated meshes, and accepting creates a new static mesh in one undo step. Session snapshots under the project directory's `references/` folder are separate from scene files.
+- Matched surface features across calibrated views guide local depth fitting. Camera angle estimation requires known noncoplanar world landmarks. Texture baking blends foreground samples and can estimate color on unseen symmetric surfaces. Silhouette scores still measure outlines. Unordered photo calibration and rig generation remain open.
 
 - Local projects use Meteor scene JSON in `projects/` or the directory set by `METEOR_PROJECT_DIR`. The project browser supports search, sorting, duplication, and recovery. Saves capture a WebP thumbnail from the editor camera.
 - OBJ and GLB uploads create native editable meshes. GLB import preserves inverse binds, vertex influences, morph positions, and named animation clips. The editor and View mode support clip selection, playback speed, looping, and scrubbing. Rotation and cubic spline channels are sampled into native tracks.

@@ -3,6 +3,7 @@ mod edit_ops;
 mod modifiers;
 pub(crate) mod output;
 mod primitives_curves;
+mod references;
 mod scene_ops;
 mod schema;
 mod sculpt;
@@ -90,6 +91,7 @@ pub struct EngineState {
     pub log: Mutex<Vec<ToolLogEntry>>,
     ws_clients: Mutex<Vec<(Sender<String>, bool)>>,
     meshes: Mutex<binary::MeshStore>,
+    references: std::sync::Arc<Mutex<references::Session>>,
 }
 
 impl Default for EngineState {
@@ -106,6 +108,7 @@ impl EngineState {
             revision: Default::default(),
             log: Mutex::new(Vec::new()),
             meshes: Default::default(),
+            references: Default::default(),
             ws_clients: Mutex::new(Vec::new()),
         }
     }
@@ -202,7 +205,9 @@ impl EngineState {
         } else {
             None
         };
-        let result = {
+        let result = if references::TOOLS.contains(&name) {
+            references::execute(self, name, args)
+        } else {
             let mut scene = self.scene.lock().unwrap();
             let outcome = dispatch_tool(&mut scene, name, args);
             if outcome.as_ref().is_ok_and(|out| out.mutated)

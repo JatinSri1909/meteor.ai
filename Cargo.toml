@@ -9,6 +9,7 @@ members = [
     "crates/core/render",
     "crates/foundation/io",
     "crates/modeling/ops",
+    "crates/modeling/reconstruction",
     "crates/meteor",
     "apps/server",
 ]
@@ -38,4 +39,5 @@ scene = { path = "crates/core/scene" }
 render = { path = "crates/core/render" }
 io = { path = "crates/foundation/io" }
 ops = { path = "crates/modeling/ops" }
+reconstruction = { path = "crates/modeling/reconstruction" }
 meteor = { path = "crates/meteor" }

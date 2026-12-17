@@ -304,6 +304,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "reconstruction"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "math",
+ "mesh",
+ "ops",
+ "render",
+ "serde",
+]
+
+[[package]]
 name = "render"
 version = "0.1.0"
 dependencies = [
@@ -376,6 +388,7 @@ version = "0.1.0"
 dependencies = [
  "image",
  "meteor",
+ "reconstruction",
  "serde",
  "serde_json",
 ]

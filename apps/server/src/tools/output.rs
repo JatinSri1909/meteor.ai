@@ -1,6 +1,6 @@
 use super::*;
 
-fn write_output_file(path: &str, bytes: &[u8]) -> Result<(), String> {
+pub(super) fn write_output_file(path: &str, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = std::path::Path::new(path).parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;

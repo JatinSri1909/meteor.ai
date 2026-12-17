@@ -10,9 +10,9 @@ import {
   showToolFeedback,
 } from './feedback.js';
 
-export async function callTool(name, args = {}) {
+export async function callTool(name, args = {}, { quiet = false } = {}) {
   const isPlaybackFrame = name === 'animation_ops' && args.operation === 'set_frame';
-  const sequence = isPlaybackFrame ? null : nextFeedbackSequence();
+  const sequence = isPlaybackFrame || quiet ? null : nextFeedbackSequence();
   if (sequence !== null) {
     showToolFeedback('busy', `Running ${name.replaceAll('_', ' ')}…`);
   }

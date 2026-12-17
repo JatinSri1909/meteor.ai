@@ -648,6 +648,7 @@ pub fn mcp_tool_definitions() -> Value {
             }
         }),
     ];
+    references::register(&mut definitions);
     production::register(&mut definitions);
     rigging::register(&mut definitions);
     Value::Array(definitions)

@@ -1,5 +1,7 @@
 # Native modeling for AI agents
 
+For image-based modeling, see [Reference modeling](reference-modeling.md) for input conventions, a complete CLI recipe, and the comparison and refinement tools.
+
 ## Discover the tools
 
 | Connection | Tool discovery | Execute |

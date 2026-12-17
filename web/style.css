@@ -1,5 +1,6 @@
 @import url('/shared/css/tokens.css');
 @import url('/shared/css/base.css');
+@import url('/features/references/references.css');
 @import url('/shared/css/topbar.css');
 @import url('/shared/css/sidebar.css');
 @import url('/features/viewport/viewport.css');

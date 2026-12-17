@@ -3,6 +3,7 @@ pub mod bmesh;
 pub mod curves;
 pub mod loft;
 pub mod modifiers;
+pub mod nets;
 pub mod primitives;
 pub mod selection;
 pub mod shape_keys;

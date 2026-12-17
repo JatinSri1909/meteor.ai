@@ -6,5 +6,6 @@ mod hierarchy;
 pub use hierarchy::ObjectTransformUpdate;
 mod history;
 mod objects;
+mod reconstruction;
 mod rigging_ops;
 mod viewport;
