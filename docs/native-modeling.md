@@ -114,3 +114,26 @@ Use the native modeling tools for geometry, sculpting, rendering, and export. To
 When testing local source changes, use `cargo run --release -p server -- tools` to build and discover the current tools. For large linear recipes run `cargo run --release -p server -- exec <steps.json> --fast`. In interactive sessions group scene changes with `execute_batch` and render after the transaction.
 
 Use `set_camera` and `view: "camera"` for reproducible framing. Prefer `add_instance` and `scatter_objects` for repeated objects. Use modeling tools to build the source geometry. The [roadmap](docs/architecture-and-roadmap.md) lists supported features and known limits.
+
+## Path-traced stills
+
+Run `cargo run --release -p server -- exec examples/path_tracing.json --fast` to render the enclosed studio to `target/path-tracing.png`. The recipe includes diffuse color bleeding, an area emitter, a mirror, tinted glass, and wax.
+
+Choose **Path Tracer** in the editor's Render panel and submit a still, or pass `engine: "path_tracer"` to `render_viewport` through MCP, HTTP or a CLI recipe. Send the same arguments as JSON to `POST /api/render.png` for a raw PNG. A GET request with an explicit engine accepts `view`, `shading`, `width`, `height`, `samples`, `max_bounces`, and `seed` in the query string. `compare_reference` accepts the engine and quality settings inside its `camera` object.
+
+The tracer defaults to a solid perspective view, 32 samples per pixel, 8 bounces and seed 0. Select a camera for a composed perspective or orthographic view. Valid sample and bounce ranges are 1–4096 and 1–64. Higher sample counts reduce noise and increase render time. Grid, wireframe, selection, SSAO, and raster shadow maps are specific to raster rendering. Scene light objects require the **Scene lights** render setting. An HDR environment lights the whole scene. A procedural sky supplies illumination if the scene has no active emitter or environment.
+
+Set `transmission` and `ior` for glass. For tinted closed volumes, `absorption_color` is the RGB fraction transmitted at `absorption_distance` scene units. The defaults are white and one scene unit. Use `subsurface` to mix in scattering, `subsurface_color` to set scattering albedo, and `subsurface_radius` to set RGB mean free paths in scene units. Each radius defaults to 0.1 scene units. Pass `null` to restore a new field's default. Use closed meshes with consistent outward normals for volume effects. Open geometry uses thin-surface transmission. Direct light connections test visibility along straight segments, so refraction through multiple interfaces is sampled by continuation rays and caustics from delta lights are outside this renderer's scope.
+
+### CPU performance reference
+
+A Windows release smoke test on the bundled studio scene used a 12-logical-processor machine and six bounces. Times include the HTTP request, scene preparation, tracing, and PNG encoding.
+
+| Resolution | Samples per pixel | Wall time |
+| --- | ---: | ---: |
+| 512 × 512 | 2 | 2.34 s |
+| 512 × 512 | 8 | 13.59 s |
+| 1920 × 1080 | 1 | 5.96 s |
+| 1920 × 1080 | 4 | 20.78 s |
+
+The server's peak working set was 50.3 MiB. A material edit returned in 5 ms during the first 1080p render. A short Chrome orbit while rendering at 512 × 512 and 8 samples averaged 18.2 ms per frame on the AMD Radeon Direct3D 11 adapter. A separate five-run synthetic BVH build test had medians of 116 ms for 100,000 triangles and 1.46 s for 1,000,000 triangles.

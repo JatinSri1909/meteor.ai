@@ -1,0 +1,532 @@
+use super::{covered, epsilon, max_channel, mis, spawn, Rng};
+use crate::studio::{HdrEnvironment, Light};
+use assets::material::Material;
+use math::{
+    bvh::{Ray, TriangleBvh},
+    orthonormal_basis, ray_triangle_intersect, Vec2, Vec3,
+};
+use scene::{LightKind, Scene};
+use std::f32::consts::{PI, TAU};
+
+pub(super) struct Triangle<'a> {
+    positions: [Vec3; 3],
+    normals: [Vec3; 3],
+    uvs: [Vec2; 3],
+    pub normal: Vec3,
+    pub material: Option<&'a Material>,
+    pub object: usize,
+    pub closed: bool,
+    pub emission: Vec3,
+    area: f32,
+    light_probability: f32,
+}
+
+pub(super) struct Hit<'a> {
+    pub triangle: &'a Triangle<'a>,
+    pub point: Vec3,
+    pub distance: f32,
+    bary: [f32; 3],
+}
+
+impl Hit<'_> {
+    fn uv(&self) -> Vec2 {
+        let [a, b, c] = self.triangle.uvs;
+        a * self.bary[0] + b * self.bary[1] + c * self.bary[2]
+    }
+
+    pub fn color(&self) -> [f32; 4] {
+        let uv = self.uv();
+        self.triangle
+            .material
+            .map_or([1.0; 4], |material| material.sample_rgba(uv.x, uv.y))
+    }
+
+    pub fn shading_normal(&self, geom: Vec3) -> Vec3 {
+        let [a, b, c] = self.triangle.normals;
+        let mut n = (a * self.bary[0] + b * self.bary[1] + c * self.bary[2]).normalized_or(geom);
+        if n.dot(geom) < 0.0 {
+            n = -n;
+        }
+        let uv = self.uv();
+        let Some(tangent_normal) = self
+            .triangle
+            .material
+            .and_then(|mat| mat.sample_normal_tangent(uv.x, uv.y))
+        else {
+            return n;
+        };
+        let [a, b, c] = self.triangle.positions;
+        let [u, v, w] = self.triangle.uvs;
+        let du = v - u;
+        let dv = w - u;
+        let determinant = du.perp_dot(dv);
+        let (t, bitangent) = if determinant.abs() > 1e-8 {
+            let t = ((b - a) * dv.y - (c - a) * du.y) / determinant;
+            let b = ((c - a) * du.x - (b - a) * dv.x) / determinant;
+            let t = (t - n * n.dot(t)).normalized_or(orthonormal_basis(n).0);
+            let cross = n.cross(t);
+            (t, cross * cross.dot(b).signum())
+        } else {
+            orthonormal_basis(n)
+        };
+        let perturbed =
+            (t * tangent_normal.x + bitangent * tangent_normal.y + n * tangent_normal.z)
+                .normalized_or(n);
+        if perturbed.dot(geom) > 0.0 {
+            perturbed
+        } else {
+            n
+        }
+    }
+}
+
+fn luminance(rgb: Vec3) -> f32 {
+    rgb.dot(Vec3::new(0.2126, 0.7152, 0.0722)).max(0.0)
+}
+
+struct Distribution {
+    cdf: Vec<f64>,
+    total: f64,
+}
+
+impl Distribution {
+    fn new(weights: impl IntoIterator<Item = f32>) -> Self {
+        let mut total = 0.0;
+        let cdf = weights
+            .into_iter()
+            .map(|weight| {
+                total += f64::from(weight.clamp(0.0, f32::MAX).max(0.0));
+                total
+            })
+            .collect();
+        Self { cdf, total }
+    }
+
+    fn probability(&self, index: usize) -> f32 {
+        let start = if index == 0 { 0.0 } else { self.cdf[index - 1] };
+        ((self.cdf[index] - start) / self.total) as f32
+    }
+
+    fn sample(&self, rng: &mut Rng) -> Option<(usize, f32)> {
+        if self.total <= 0.0 {
+            return None;
+        }
+        let value = f64::from(rng.next()) * self.total;
+        let index = self.cdf.partition_point(|threshold| *threshold <= value);
+        Some((index, self.probability(index)))
+    }
+}
+
+const COLS: usize = 256;
+const ROWS: usize = 128;
+const BIN_ANGLE: f32 = 4.0 * PI / (COLS * ROWS) as f32;
+
+struct Sky {
+    hdr: HdrEnvironment,
+    bins: Distribution,
+}
+
+impl Sky {
+    fn new(hdr: HdrEnvironment) -> Self {
+        let bins = Distribution::new(
+            (0..COLS * ROWS).map(|i| luminance(hdr.sample(Self::direction(i, 0.5, 0.5))) + 1e-5),
+        );
+        Self { hdr, bins }
+    }
+
+    // Uniform in azimuth and elevation sine, so every cell has equal solid angle.
+    fn direction(index: usize, u: f32, v: f32) -> Vec3 {
+        let phi = TAU * (index % COLS) as f32 / COLS as f32 + TAU * u / COLS as f32;
+        let z = 2.0 * ((index / COLS) as f32 + v) / ROWS as f32 - 1.0;
+        let r = (1.0 - z * z).max(0.0).sqrt();
+        Vec3::new(r * phi.cos(), r * phi.sin(), z)
+    }
+
+    fn pdf(&self, direction: Vec3) -> f32 {
+        let phi = direction.y.atan2(direction.x).rem_euclid(TAU);
+        let x = ((phi / TAU * COLS as f32) as usize).min(COLS - 1);
+        let y = (((direction.z + 1.0) * 0.5 * ROWS as f32) as usize).min(ROWS - 1);
+        self.bins.probability(y * COLS + x) / BIN_ANGLE
+    }
+}
+
+enum Source {
+    Sky,
+    Delta(Light),
+    Triangle(usize),
+}
+
+struct LightSample {
+    direction: Vec3,
+    distance: f32,
+    radiance: Vec3,
+    pdf: f32,
+    delta: bool,
+}
+
+pub(super) struct World<'a> {
+    triangles: Vec<Triangle<'a>>,
+    tree: TriangleBvh,
+    sky: Option<Sky>,
+    sources: Vec<Source>,
+    distribution: Distribution,
+}
+
+impl<'a> World<'a> {
+    pub fn new(scene: &'a Scene) -> Self {
+        static DEFAULT: std::sync::LazyLock<Material> = std::sync::LazyLock::new(Material::default);
+        let mut triangles = Vec::new();
+        for (object, obj) in scene.data.objects.iter().enumerate() {
+            if !scene.is_object_visible(&obj.name) {
+                continue;
+            }
+            let Some(mesh) = scene.render_mesh(&obj.name) else {
+                continue;
+            };
+            let materials: Vec<_> = obj
+                .materials
+                .iter()
+                .map(|name| scene.data.materials.get(name).unwrap_or(&DEFAULT))
+                .collect();
+            let volume = materials
+                .iter()
+                .any(|m| m.transmission > 0.0 || m.subsurface > 0.0);
+            let closed = volume
+                && scene
+                    .evaluated_mesh(&obj.name)
+                    .is_some_and(|bm| bm.has_closed_edges());
+            let matrix = scene.object_world_matrix(&obj.name);
+            let orientation = matrix
+                .transform_vector(Vec3::X)
+                .cross(matrix.transform_vector(Vec3::Y))
+                .dot(matrix.transform_vector(Vec3::Z))
+                .signum();
+            for (face, indices) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
+                let indices = indices.map(|index| index as usize);
+                let positions =
+                    indices.map(|i| matrix.transform_point(Vec3::from_array(mesh.positions[i])));
+                let [a, b, c] = positions;
+                let normal = (b - a).cross(c - a);
+                let area = 0.5 * normal.length();
+                if !area.is_finite() || area <= 0.0 {
+                    continue;
+                }
+                let material = materials
+                    .get(mesh.material_indices.get(face).copied().unwrap_or(0))
+                    .copied()
+                    .unwrap_or(&DEFAULT);
+                triangles.push(Triangle {
+                    positions,
+                    normals: indices
+                        .map(|i| matrix.transform_normal(Vec3::from_array(mesh.normals[i]))),
+                    uvs: indices.map(|i| Vec2::new(mesh.uvs[i][0], mesh.uvs[i][1])),
+                    normal: normal * (orientation / (2.0 * area)),
+                    material: Some(material),
+                    object,
+                    closed,
+                    emission: Vec3::from_array(material.emissive).max(Vec3::ZERO),
+                    area,
+                    light_probability: 0.0,
+                });
+            }
+        }
+        let lights = Light::collect(scene);
+        let has_lights = lights.iter().any(|light| light.energy > 0.0)
+            || triangles.iter().any(|t| max_channel(t.emission) > 0.0);
+        let sky = scene
+            .data
+            .render
+            .hdr_environment
+            .clone()
+            .or_else(|| (!has_lights).then(HdrEnvironment::default))
+            .map(Sky::new);
+        let mut sources = Vec::new();
+        let mut weights = Vec::new();
+        if let Some(sky) = &sky {
+            sources.push(Source::Sky);
+            weights.push((sky.bins.total * f64::from(BIN_ANGLE)) as f32);
+        }
+        for light in lights {
+            if light.energy <= 0.0 {
+                continue;
+            }
+            if light.kind == LightKind::Area {
+                let u = light.u_axis * (light.size_x * 0.5);
+                let v = light.v_axis * (light.size_y * 0.5);
+                let p = light.position;
+                for positions in [
+                    [p - u - v, p - u + v, p + u + v],
+                    [p - u - v, p + u + v, p + u - v],
+                ] {
+                    triangles.push(Triangle {
+                        positions,
+                        normals: [-light.direction; 3],
+                        uvs: [Vec2::ZERO; 3],
+                        normal: -light.direction,
+                        material: None,
+                        object: usize::MAX,
+                        closed: false,
+                        emission: light.color * light.energy,
+                        area: light.size_x * light.size_y * 0.5,
+                        light_probability: 0.0,
+                    });
+                }
+            } else {
+                weights.push(luminance(light.color) * light.energy);
+                sources.push(Source::Delta(light));
+            }
+        }
+        let tree = TriangleBvh::build_by(&mut triangles, |t| t.positions);
+        for (i, triangle) in triangles.iter().enumerate() {
+            let weight = luminance(triangle.emission) * triangle.area;
+            if weight > 0.0 {
+                weights.push(weight);
+                sources.push(Source::Triangle(i));
+            }
+        }
+        let distribution = Distribution::new(weights);
+        for (index, source) in sources.iter().enumerate() {
+            if let Source::Triangle(i) = source {
+                triangles[*i].light_probability = distribution.probability(index);
+            }
+        }
+        Self {
+            triangles,
+            tree,
+            sky,
+            sources,
+            distribution,
+        }
+    }
+
+    pub fn environment(&self, direction: Vec3) -> Vec3 {
+        self.sky
+            .as_ref()
+            .map_or(Vec3::ZERO, |sky| sky.hdr.sample(direction))
+    }
+
+    pub fn environment_pdf(&self, direction: Vec3) -> f32 {
+        self.sky.as_ref().map_or(0.0, |sky| {
+            self.distribution.probability(0) * sky.pdf(direction)
+        })
+    }
+
+    pub fn emitter_pdf(&self, origin: Vec3, hit: &Hit<'_>) -> f32 {
+        self.area_pdf(hit.triangle, hit.point - origin)
+    }
+
+    fn area_pdf(&self, triangle: &Triangle<'_>, delta: Vec3) -> f32 {
+        if triangle.light_probability <= 0.0 {
+            return 0.0;
+        }
+        let cosine = triangle.normal.dot(-delta.normalized());
+        let cosine = if triangle.material.is_some() {
+            cosine.abs()
+        } else {
+            cosine.max(0.0)
+        };
+        if cosine <= 0.0 {
+            return 0.0;
+        }
+        triangle.light_probability * delta.length_sq() / (triangle.area * cosine)
+    }
+
+    fn candidate(&self, ray: &Ray, i: usize, far: f32) -> Option<Hit<'_>> {
+        let triangle = &self.triangles[i];
+        let [a, b, c] = triangle.positions;
+        let (distance, u, v) = ray_triangle_intersect(ray.origin, ray.direction, a, b, c)?;
+        (distance < far).then_some(Hit {
+            triangle,
+            distance,
+            point: ray.origin + ray.direction * distance,
+            bary: [1.0 - u - v, u, v],
+        })
+    }
+
+    fn closest(&self, ray: &Ray, mut far: f32, object: Option<usize>) -> Option<Hit<'_>> {
+        let mut result = None;
+        self.tree.traverse(ray, &mut far, &mut |range, far| {
+            for i in range {
+                if object.is_none_or(|o| self.triangles[i].object == o) {
+                    if let Some(hit) = self.candidate(ray, i, *far) {
+                        *far = hit.distance;
+                        result = Some(hit);
+                    }
+                }
+            }
+            false
+        });
+        result
+    }
+
+    pub fn intersect(&self, ray: &Ray, far: f32) -> Option<Hit<'_>> {
+        self.closest(ray, far, None)
+    }
+
+    pub fn boundary(&self, ray: &Ray, far: f32, object: usize) -> Option<Hit<'_>> {
+        self.closest(ray, far, Some(object))
+    }
+
+    fn sample(&self, origin: Vec3, rng: &mut Rng) -> Option<LightSample> {
+        let (index, probability) = self.distribution.sample(rng)?;
+        match &self.sources[index] {
+            Source::Sky => {
+                let sky = self.sky.as_ref()?;
+                let (bin, _) = sky.bins.sample(rng)?;
+                let direction = Sky::direction(bin, rng.next(), rng.next());
+                Some(LightSample {
+                    direction,
+                    distance: f32::INFINITY,
+                    radiance: self.environment(direction),
+                    pdf: self.environment_pdf(direction),
+                    delta: false,
+                })
+            }
+            Source::Delta(light) => {
+                let (direction, distance, attenuation) = if light.kind == LightKind::Sun {
+                    (light.direction, f32::INFINITY, 1.0)
+                } else {
+                    let delta = light.position - origin;
+                    let distance = delta.length();
+                    if distance <= epsilon(origin) {
+                        return None;
+                    }
+                    (delta / distance, distance, 1.0 / distance.powi(2))
+                };
+                Some(LightSample {
+                    direction,
+                    distance,
+                    radiance: light.color * (light.energy * attenuation),
+                    pdf: probability,
+                    delta: true,
+                })
+            }
+            Source::Triangle(i) => {
+                let triangle = &self.triangles[*i];
+                let r = rng.next().sqrt();
+                let s = rng.next();
+                let bary = [1.0 - r, r * (1.0 - s), r * s];
+                let [a, b, c] = triangle.positions;
+                let point = a * bary[0] + b * bary[1] + c * bary[2];
+                let delta = point - origin;
+                let distance = delta.length();
+                if distance <= epsilon(origin)
+                    || !covered(
+                        &Hit {
+                            triangle,
+                            point,
+                            distance,
+                            bary,
+                        },
+                        rng,
+                    )
+                {
+                    return None;
+                }
+                Some(LightSample {
+                    direction: delta / distance,
+                    distance,
+                    radiance: triangle.emission,
+                    pdf: self.area_pdf(triangle, delta),
+                    delta: false,
+                })
+            }
+        }
+    }
+
+    pub fn direct(
+        &self,
+        point: Vec3,
+        geom: Vec3,
+        rng: &mut Rng,
+        eval: impl FnOnce(Vec3) -> (Vec3, f32),
+    ) -> Vec3 {
+        let Some(sample) = self.sample(point, rng) else {
+            return Vec3::ZERO;
+        };
+        let (value, bsdf_pdf) = eval(sample.direction);
+        if sample.pdf <= 0.0 || !sample.pdf.is_finite() || max_channel(value) <= 0.0 {
+            return Vec3::ZERO;
+        }
+        let ray = spawn(point, geom, sample.direction);
+        let mut far = sample.distance - 4.0 * epsilon(point);
+        let blocked = self.tree.traverse(&ray, &mut far, &mut |range, far| {
+            range.into_iter().any(|i| {
+                self.candidate(&ray, i, *far)
+                    .is_some_and(|hit| covered(&hit, rng))
+            })
+        });
+        if blocked {
+            return Vec3::ZERO;
+        }
+        let w = if sample.delta {
+            1.0
+        } else {
+            mis(sample.pdf, bsdf_pdf)
+        };
+        sample.radiance.comp_mul(value) * (w / sample.pdf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::renderer::path_tracer::{bsdf::cosine, WHITE};
+
+    #[test]
+    fn mis_reduces_error_for_a_concentrated_light_at_equal_sample_counts() {
+        let mut scene = Scene::new();
+        scene.data.render.hdr_environment = Some(HdrEnvironment {
+            zenith_color: [0.0; 3],
+            horizon_color: [0.0; 3],
+            ground_color: [0.0; 3],
+            sun_direction: [0.0, 0.0, 1.0],
+            sun_color: [1.0; 3],
+            ..HdrEnvironment::default()
+        });
+        let world = World::new(&scene);
+        // Integrate the procedural sun's two power lobes against a white Lambertian surface.
+        let reference = 0.5 / 34.0 + 2.0 / 514.0;
+        let mut bsdf_error = 0.0;
+        let mut mis_error = 0.0;
+        for seed in 0..32 {
+            let mut rng = Rng(seed);
+            let mut bsdf_sum = 0.0;
+            let mut mis_sum = 0.0;
+            for _ in 0..32 {
+                let direction = cosine(Vec3::Z, &mut rng);
+                let radiance = world.environment(direction).x;
+                bsdf_sum += radiance + world.environment(cosine(Vec3::Z, &mut rng)).x;
+                mis_sum += radiance * mis(direction.z / PI, world.environment_pdf(direction));
+                mis_sum += world
+                    .direct(Vec3::ZERO, Vec3::Z, &mut rng, |wi| {
+                        let pdf = wi.z.max(0.0) / PI;
+                        (WHITE * pdf, pdf)
+                    })
+                    .x;
+            }
+            bsdf_error += (bsdf_sum / 64.0 - reference).powi(2);
+            mis_error += (mis_sum / 32.0 - reference).powi(2);
+        }
+        assert!(mis_error < bsdf_error * 0.5, "{mis_error} vs {bsdf_error}");
+    }
+
+    #[test]
+    fn sky_pdf_is_normalized_and_matches_the_sampled_bins() {
+        let sky = Sky::new(HdrEnvironment {
+            rotation_deg: 51.0,
+            ..HdrEnvironment::default()
+        });
+        let integral: f32 = (0..ROWS * COLS)
+            .map(|i| sky.pdf(Sky::direction(i, 0.5, 0.5)) * BIN_ANGLE)
+            .sum();
+        assert!((integral - 1.0).abs() < 1e-4);
+        let mut rng = Rng(27);
+        for _ in 0..1024 {
+            let (i, probability) = sky.bins.sample(&mut rng).unwrap();
+            let direction =
+                Sky::direction(i, 0.001 + 0.998 * rng.next(), 0.001 + 0.998 * rng.next());
+            assert!((sky.pdf(direction) * BIN_ANGLE - probability).abs() < 1e-6);
+        }
+    }
+}

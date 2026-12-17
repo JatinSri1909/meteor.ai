@@ -1,4 +1,70 @@
 use super::*;
+use meteor::renderer::{render_path_traced_png, render_scene_png, CameraView, PathTraceOptions};
+
+pub(crate) fn render_request(
+    scene: &Scene,
+    args: &Value,
+) -> Result<(RenderOptions, Vec<u8>), String> {
+    let mut opts: RenderOptions =
+        serde_json::from_value(args.clone()).map_err(|err| err.to_string())?;
+    let path = match args.get("engine") {
+        None => false,
+        Some(value) => match value.as_str() {
+            Some("raster") => false,
+            Some("path_tracer") => true,
+            _ => return Err("engine must be raster or path_tracer".into()),
+        },
+    };
+    if path {
+        if args.get("view").is_none() {
+            opts.view = CameraView::Perspective;
+        }
+        if args.get("shading").is_none() {
+            opts.shading = meteor::renderer::ShadingMode::Solid;
+        }
+    }
+    if let Some(ref name) = opts.camera_object {
+        if !scene
+            .find_object(name)
+            .is_some_and(|o| matches!(o.data, ObjectData::Camera { .. }))
+        {
+            return Err(format!("Camera object '{name}' not found"));
+        }
+    }
+    if opts.view == CameraView::Camera
+        && opts.camera_object.is_none()
+        && scene.data.active_camera.is_none()
+        && scene.data.render.camera.is_none()
+    {
+        return Err("Call set_camera or add_camera before using view=camera".into());
+    }
+    let png = if path {
+        let settings = serde_json::from_value::<PathTraceOptions>(args.clone())
+            .map_err(|err| err.to_string())?;
+        render_path_traced_png(scene, &opts, settings)?
+    } else {
+        render_scene_png(scene, &opts)
+    };
+    Ok((opts, png))
+}
+
+fn optional_material_field<T: serde::de::DeserializeOwned>(
+    args: &Value,
+    key: &str,
+    valid: impl FnOnce(&T) -> bool,
+) -> Result<Option<Option<T>>, String> {
+    let Some(input) = args.get(key) else {
+        return Ok(None);
+    };
+    let value = serde_json::from_value::<Option<T>>(input.clone())
+        .map_err(|err| format!("Invalid {key}: {err}"))?;
+    if let Some(value) = &value {
+        if !valid(value) {
+            return Err(format!("Invalid {key}: value out of range"));
+        }
+    }
+    Ok(Some(value))
+}
 
 pub(super) fn write_output_file(path: &str, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = std::path::Path::new(path).parent() {
@@ -211,6 +277,17 @@ pub(super) fn dispatch(scene: &mut Scene, name: &str, args: Value) -> Result<Too
                 None
             };
 
+            let absorption_color =
+                optional_material_field(&args, "absorption_color", |v: &[f32; 3]| {
+                    v.iter().all(|c| (0.0..=1.0).contains(c))
+                })?;
+            let positive = |x: &f32| x.is_finite() && *x > 0.0;
+            let absorption_distance =
+                optional_material_field(&args, "absorption_distance", positive)?;
+            let subsurface_radius =
+                optional_material_field(&args, "subsurface_radius", |v: &[f32; 3]| {
+                    v.iter().all(positive)
+                })?;
             scene.set_material_with_texture(
                 mat_name, base_color, metallic, roughness, emissive, texture,
             );
@@ -241,6 +318,15 @@ pub(super) fn dispatch(scene: &mut Scene, name: &str, args: Value) -> Result<Too
                 }
                 if let Some(sc) = subsurface_color {
                     m.subsurface_color = sc;
+                }
+                if let Some(value) = absorption_color {
+                    m.absorption_color = value;
+                }
+                if let Some(value) = absorption_distance {
+                    m.absorption_distance = value;
+                }
+                if let Some(value) = subsurface_radius {
+                    m.subsurface_radius = value;
                 }
             }
 
@@ -315,24 +401,7 @@ pub(super) fn dispatch(scene: &mut Scene, name: &str, args: Value) -> Result<Too
         }
 
         "render_viewport" => {
-            let opts: RenderOptions =
-                serde_json::from_value(args.clone()).map_err(|err| err.to_string())?;
-            if let Some(ref cam_name) = opts.camera_object {
-                let is_cam = scene
-                    .find_object(cam_name)
-                    .is_some_and(|o| matches!(o.data, ObjectData::Camera { .. }));
-                if !is_cam {
-                    return Err(format!("Camera object '{}' not found", cam_name));
-                }
-            }
-            if opts.view == meteor::renderer::CameraView::Camera
-                && opts.camera_object.is_none()
-                && scene.data.active_camera.is_none()
-                && scene.data.render.camera.is_none()
-            {
-                return Err("Call set_camera or add_camera before using view=camera".into());
-            }
-            let png = render_scene_png(scene, &opts);
+            let (opts, png) = render_request(scene, &args)?;
             if let Some(save_path) = args.get("save_path").and_then(|v| v.as_str()) {
                 write_output_file(save_path, &png)?;
             }

@@ -109,9 +109,11 @@ All core architecture and workflow items (`Editing and geometry`, `Sculpting & R
 ## 4. Next-Tier Roadmap & Future Capabilities
 
 ### A. Global Illumination & Path Tracing
-- **BVH-Accelerated Multi-Bounce Path Tracing:** Upgrade the CPU software rasterizer into a hybrid or full path-traced backend with a Bounding Volume Hierarchy (BVH) acceleration structure, supporting multi-bounce diffuse and glossy indirect illumination (color bleeding, soft bounce fill, and true object-to-object reflections).
-- **Physically Based Transmission & Subsurface Scattering:** Replace screen-space/single-hit approximations with ray-traced Fresnel refraction, Beer–Lambert volumetric absorption for tinted glass/liquids, and random-walk subsurface scattering for skin, wax, and foliage.
-- **MIS & Importance Sampling:** Combine Next Event Estimation (NEE) and Multiple Importance Sampling (MIS) across `HdrEnvironment` domes, rectangular area emitters, point lights, and directional sun lights to converge complex studio and outdoor scenes cleanly.
+
+Implemented as an opt-in CPU still renderer. See [Path-traced stills](native-modeling.md#path-traced-stills) for controls and limitations.
+- A BVH accelerates multi-bounce diffuse and glossy transport, including color bleeding and reflections between objects.
+- Dielectric surfaces use Fresnel refraction and Beer–Lambert absorption. Closed meshes also support random-walk subsurface scattering.
+- Next Event Estimation samples HDR environments, rectangular area emitters, emissive meshes, point lights, and directional sun lights. Multiple Importance Sampling combines the area and environment samples with BSDF sampling.
 
 ### B. Denoising & Headless GPU Acceleration
 - **Albedo & Normal-Guided Denoising:** Integrate a feature-guided denoiser (such as OpenImageDenoise or an edge-avoiding À-Trous wavelet filter) driven by auxiliary albedo and shading-normal buffers so low-sample path-traced renders (`4`–`32` spp) become noise-free.

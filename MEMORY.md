@@ -9,6 +9,7 @@ Meteor is a Rust modeling engine with a BMesh kernel, an MCP and HTTP server, an
 - The Rust scene is authoritative. The editor uses revisioned binary meshes over HTTP with WebSocket scene metadata.
 - Modeling tools and recipes are public interfaces. Keep existing scene files readable and make each user gesture a coherent undo step.
 - Interactive recipe opening is for editing. Run a recipe with the CLI to generate its render and export outputs.
+- CPU path tracing is opt-in for stills through the Render panel, HTTP, MCP, and recipes. It renders a scene snapshot with evaluated meshes and keeps editor updates independent of the render. Closed geometry supports distance-based glass absorption and random-walk subsurface scattering. Open transmissive geometry uses a thin surface.
 - Keep asset-specific generators with local projects. The Rust workspace contains reusable modeling and reconstruction tools.
 
 ## Editor workflows

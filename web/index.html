@@ -450,6 +450,45 @@
                 <input id="fx-exposure" class="fx-slider" type="range" min="0.2" max="3.0" step="0.05" value="1.0" />
               </div>
               <button id="btn-sync-render" class="tb-btn fx-sync-btn" title="Save preview settings to CPU renderer">Apply render settings</button>
+              <form id="still-render-form" class="fx-panel">
+                <h3 class="insp-head">Still render</h3>
+                <label class="fx-row">Engine
+                  <select id="still-engine" class="cmd-select">
+                    <option value="raster">Raster</option>
+                    <option value="path_tracer">Path Tracer</option>
+                  </select>
+                </label>
+                <label class="fx-row">Width <input id="still-width" type="number" min="128" max="2048" value="768" required /></label>
+                <label class="fx-row">Height <input id="still-height" type="number" min="128" max="2048" value="768" required /></label>
+                <fieldset id="still-quality" hidden disabled>
+                  <legend>Path tracing</legend>
+                  <label class="fx-row">Preset
+                    <select id="still-preset" class="cmd-select">
+                      <option value="">Custom</option>
+                      <option value="8">Preview (8 spp)</option>
+                      <option value="32" selected>Balanced (32 spp)</option>
+                      <option value="128">High (128 spp)</option>
+                      <option value="512">Final (512 spp)</option>
+                    </select>
+                  </label>
+                  <label class="fx-row">Samples <input id="still-samples" type="number" min="1" max="4096" value="32" required /></label>
+                  <label class="fx-row">Max bounces <input id="still-bounces" type="number" min="1" max="64" value="8" required /></label>
+                  <label class="fx-row">Seed <input id="still-seed" type="number" min="0" max="4294967295" value="0" required /></label>
+                </fieldset>
+                <button class="tb-btn" type="submit">Render still</button>
+                <output id="still-status" aria-live="polite"></output>
+                <img id="still-preview" class="still-preview" alt="Rendered scene" hidden />
+                <a id="still-download" download="meteor-render.png" hidden>Download PNG</a>
+              </form>
+              <form id="render-material-form" class="fx-panel" hidden>
+                <h3 class="insp-head">Path tracing material</h3>
+                <label class="fx-row">Material <select id="render-material-select" class="cmd-select"></select></label>
+                <label class="fx-row">Absorption RGB <input id="render-absorption-color" type="text" placeholder="1, 1, 1" /></label>
+                <label class="fx-row">Absorption distance <input id="render-absorption-distance" type="number" min="0" step="any" placeholder="1" /></label>
+                <label class="fx-row">Scattering radii RGB <input id="render-subsurface-radius" type="text" placeholder="0.1, 0.1, 0.1" /></label>
+                <button class="tb-btn" type="submit">Apply material settings</button>
+                <output id="render-material-status" aria-live="polite"></output>
+              </form>
             </div>
           </section>
 

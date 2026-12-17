@@ -137,6 +137,12 @@ pub struct Material {
     pub subsurface: f32,
     #[serde(default = "default_sss_color")]
     pub subsurface_color: [f32; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absorption_color: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absorption_distance: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subsurface_radius: Option<[f32; 3]>,
 }
 
 fn default_base_color() -> [f32; 4] {
@@ -165,6 +171,9 @@ impl Default for Material {
             ior: default_ior(),
             subsurface: 0.0,
             subsurface_color: default_sss_color(),
+            absorption_color: None,
+            absorption_distance: None,
+            subsurface_radius: None,
         }
     }
 }

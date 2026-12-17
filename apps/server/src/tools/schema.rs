@@ -370,6 +370,9 @@ pub fn mcp_tool_definitions() -> Value {
                     "ior": { "type": "number" },
                     "subsurface": { "type": "number" },
                     "subsurface_color": { "type": "array", "items": { "type": "number" } },
+                    "absorption_color": { "type": ["array", "null"], "minItems": 3, "maxItems": 3, "items": { "type": "number", "minimum": 0, "maximum": 1 } },
+                    "absorption_distance": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+                    "subsurface_radius": { "type": ["array", "null"], "minItems": 3, "maxItems": 3, "items": { "type": "number", "exclusiveMinimum": 0 } },
                     "assign_to_object": { "type": "string" },
                     "assign_to_selection": { "type": "boolean" }
                 },
@@ -427,10 +430,14 @@ pub fn mcp_tool_definitions() -> Value {
         }),
         json!({
             "name": "render_viewport",
-            "description": "Render a visual snapshot of the current 3D model as a PNG image so you can inspect silhouette, proportions, topology, and selection.",
+            "description": "Render a PNG snapshot. Raster supports modeling overlays. Path tracing renders a solid single view with global illumination.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "engine": { "type": "string", "enum": ["raster", "path_tracer"], "default": "raster" },
+                    "samples": { "type": "integer", "minimum": 1, "maximum": 4096, "default": 32 },
+                    "max_bounces": { "type": "integer", "minimum": 1, "maximum": 64, "default": 8 },
+                    "seed": { "type": "integer", "minimum": 0, "maximum": 4294967295u32, "default": 0 },
                     "view": { "type": "string", "enum": ["camera", "quad", "perspective", "front", "back", "right", "left", "top", "bottom", "iso"] },
                     "shading": { "type": "string", "enum": ["solid", "solid_wireframe", "wireframe"] },
                     "width": { "type": "integer" },

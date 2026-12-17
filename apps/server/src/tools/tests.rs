@@ -1054,3 +1054,153 @@ fn figma_groups_atomic_undo_and_animation_policy() {
     assert!(scene.find_object("Pair").is_none());
     assert!(scene.find_object("Left").unwrap().parent.is_none());
 }
+
+#[test]
+fn path_tracer_renders_indirect_light_without_changing_the_scene() {
+    let mut scene = Scene::new();
+    let fixture: Vec<Value> =
+        serde_json::from_str(include_str!("../../../../examples/path_tracing.json")).unwrap();
+    for step in fixture.iter().take(fixture.len() - 1) {
+        dispatch_tool(
+            &mut scene,
+            step["name"].as_str().unwrap(),
+            step["arguments"].clone(),
+        )
+        .unwrap();
+    }
+    let before = serde_json::to_value(&scene.data).unwrap();
+    let undo_depth = scene.summary().undo_depth;
+    let mut args = json!({"engine":"path_tracer","view":"camera","width":128,"height":128,
+                          "samples":8,"max_bounces":1,"seed":42});
+    let (opts, direct) = output::render_request(&scene, &args).unwrap();
+    assert_eq!(opts.shading, meteor::renderer::ShadingMode::Solid);
+    args["max_bounces"] = json!(6);
+    let path = dispatch_tool(&mut scene, "render_viewport", args.clone()).unwrap();
+    let indirect = path.image_png.unwrap();
+    let luminance = |bytes: &[u8]| {
+        image::load_from_memory(bytes)
+            .unwrap()
+            .into_rgb8()
+            .as_raw()
+            .iter()
+            .map(|&v| u64::from(v))
+            .sum::<u64>()
+    };
+    let direct_energy = luminance(&direct);
+    assert!(
+        direct_energy > 100_000,
+        "area light should illuminate the box"
+    );
+    assert!(
+        luminance(&indirect) > direct_energy * 11 / 10,
+        "bounce light should brighten the scene"
+    );
+    assert_eq!(before, serde_json::to_value(&scene.data).unwrap());
+    assert_eq!(undo_depth, scene.summary().undo_depth);
+
+    args["view"] = json!("quad");
+    assert!(output::render_request(&scene, &args)
+        .unwrap_err()
+        .contains("single view"));
+    args["view"] = json!("camera");
+    args["samples"] = json!(0);
+    assert!(output::render_request(&scene, &args)
+        .unwrap_err()
+        .contains("samples"));
+    let legacy = output::render_request(&scene, &json!({"width":128,"height":128})).unwrap();
+    assert_eq!(legacy.0.view, meteor::renderer::CameraView::Quad);
+    assert_eq!(
+        legacy.0.shading,
+        meteor::renderer::ShadingMode::SolidWireframe
+    );
+}
+
+#[test]
+fn path_tracing_material_properties_round_trip_and_undo() {
+    let mut scene = Scene::new();
+    let legacy: meteor::material::Material =
+        serde_json::from_value(json!({"name":"Glass"})).unwrap();
+    assert_eq!(legacy.absorption_color, None);
+    dispatch_tool(
+        &mut scene,
+        "set_shader",
+        json!({
+            "material_name":"Glass","transmission":1.0,"absorption_color":[0.25,0.6,1],
+            "absorption_distance":2,"subsurface_radius":[0.3,0.2,0.1]
+        }),
+    )
+    .unwrap();
+    let snapshot = serde_json::to_value(&scene.data).unwrap();
+    let restored: SceneData = serde_json::from_value(snapshot.clone()).unwrap();
+    assert_eq!(restored.materials["Glass"].absorption_distance, Some(2.0));
+    assert_eq!(
+        restored.materials["Glass"].subsurface_radius,
+        Some([0.3, 0.2, 0.1])
+    );
+    assert!(dispatch_tool(
+        &mut scene,
+        "set_shader",
+        json!({
+            "material_name":"Glass","absorption_color":[2,0,0]
+        })
+    )
+    .is_err());
+    assert_eq!(serde_json::to_value(&scene.data).unwrap(), snapshot);
+    dispatch_tool(
+        &mut scene,
+        "set_material",
+        json!({"material_name":"Glass","absorption_distance":null}),
+    )
+    .unwrap();
+    assert_eq!(scene.data.materials["Glass"].absorption_distance, None);
+    scene.undo().unwrap();
+    assert_eq!(scene.data.materials["Glass"].absorption_distance, Some(2.0));
+}
+
+#[test]
+fn path_traced_glass_absorption_depends_on_world_space_thickness() {
+    let mut scene = Scene::new();
+    for (name, args) in [
+        (
+            "add_primitive",
+            json!({"type":"cube","name":"Glass","size":1}),
+        ),
+        (
+            "set_material",
+            json!({"material_name":"Glass","assign_to_object":"Glass",
+            "transmission":1,"ior":1,"roughness":0,"absorption_color":[0.4,0.8,1],
+            "absorption_distance":1}),
+        ),
+        (
+            "set_camera",
+            json!({"eye":[0,-4,0],"target":[0,0,0],"ortho_height":2}),
+        ),
+        (
+            "set_environment",
+            json!({"zenith_color":[0.5,0.5,0.5],"horizon_color":[0.5,0.5,0.5],
+            "ground_color":[0.5,0.5,0.5],"sun_color":[0,0,0]}),
+        ),
+    ] {
+        dispatch_tool(&mut scene, name, args).unwrap();
+    }
+    let center = |scene: &Scene| {
+        let args = json!({"engine":"path_tracer","view":"camera","width":128,"height":128,
+                          "samples":1,"max_bounces":4});
+        let (_, png) = output::render_request(scene, &args).unwrap();
+        image::load_from_memory(&png)
+            .unwrap()
+            .into_rgb8()
+            .get_pixel(64, 64)
+            .0
+    };
+    let thin = center(&scene);
+    dispatch_tool(
+        &mut scene,
+        "object_transform",
+        json!({"object":"Glass","scale":[1,2,1]}),
+    )
+    .unwrap();
+    let thick = center(&scene);
+    assert!(thick[0] + 20 < thin[0], "{thin:?} vs {thick:?}");
+    assert_eq!(thick[2], thin[2], "blue should pass without absorption");
+}

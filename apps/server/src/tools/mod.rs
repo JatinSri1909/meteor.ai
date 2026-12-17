@@ -31,7 +31,7 @@ use meteor::modifiers::{
     multires_apply_base, Modifier,
 };
 use meteor::primitives::PrimitiveSpec;
-use meteor::renderer::{pick_viewport_surface, render_scene_png, RenderOptions};
+use meteor::renderer::{pick_viewport_surface, RenderOptions};
 use meteor::scene::{InteractionMode, LightKind, ObjectData, Scene};
 use meteor::sculpt::{
     apply_mask_operation, apply_sculpt_stroke, shrinkwrap_to_mesh, symmetrize_x,
@@ -207,6 +207,10 @@ impl EngineState {
         };
         let result = if references::TOOLS.contains(&name) {
             references::execute(self, name, args)
+        } else if matches!(name, "render_viewport" | "compare_reference") {
+            let mut snapshot = Scene::new();
+            snapshot.data = self.scene.lock().unwrap().data.clone();
+            dispatch_tool(&mut snapshot, name, args)
         } else {
             let mut scene = self.scene.lock().unwrap();
             let outcome = dispatch_tool(&mut scene, name, args);

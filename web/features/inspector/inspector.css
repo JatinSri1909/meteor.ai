@@ -124,3 +124,8 @@
 .fx-slider { width: 100%; }
 .fx-sync-btn { width: 100%; }
 .sk-val { color: var(--muted); }
+
+.still-preview { width: 100%; height: auto; border-radius: 4px; }
+#still-quality { min-width: 0; display: grid; gap: 6px; border: 1px solid currentColor; border-radius: 4px; }
+#still-render-form input, #render-material-form input { min-width: 0; width: 100%; }
+#still-quality[hidden], #render-material-form[hidden] { display: none; }

@@ -2,7 +2,7 @@
  * Render settings & Post-FX preview feature.
  */
 
-import { callTool } from '../../shared/api.js';
+import { callTool, fetchRenderPng } from '../../shared/api.js';
 import { on } from '../../shared/events.js';
 import { appState } from '../../shared/state.js';
 import {
@@ -74,6 +74,8 @@ function syncRenderPanel(payload) {
 
 export function initRenderPanel() {
   on('scene:updated', syncRenderPanel);
+  initStillRender();
+  initRenderMaterials();
 
   const fx = appState.fx;
   const fxLightingEl = document.getElementById('fx-lighting');
@@ -157,5 +159,137 @@ export function initRenderPanel() {
       pixel_size: fx.pixel_size,
       exposure: fx.exposure,
     });
+  });
+}
+
+function initStillRender() {
+  const byId = (id) => document.getElementById(id);
+  const form = byId('still-render-form');
+  const engine = byId('still-engine');
+  const quality = byId('still-quality');
+  const preset = byId('still-preset');
+  const samples = byId('still-samples');
+  const status = byId('still-status');
+  const preview = byId('still-preview');
+  const download = byId('still-download');
+  const submit = form.querySelector('button[type="submit"]');
+  let imageUrl;
+
+  engine.addEventListener('change', () => {
+    quality.hidden = quality.disabled = engine.value !== 'path_tracer';
+  });
+  preset.addEventListener('change', () => {
+    if (preset.value) samples.value = preset.value;
+  });
+  samples.addEventListener('input', () => {
+    preset.value = ['8', '32', '128', '512'].includes(samples.value) ? samples.value : '';
+  });
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    const started = performance.now();
+    submit.disabled = true;
+    status.textContent = 'Rendering…';
+    const camera = byId('render-camera-select').value;
+    const args = {
+      engine: engine.value,
+      width: byId('still-width').valueAsNumber,
+      height: byId('still-height').valueAsNumber,
+      view: camera ? 'camera' : 'perspective',
+      shading: 'solid',
+      show_grid: false,
+      show_axes: false,
+      show_selection: false,
+      cavity: false,
+      rim_shading: false,
+    };
+    if (camera) {
+      args.camera_object = camera;
+    } else {
+      args.eye = getActiveCamera().position.toArray();
+      args.target = controls.target.toArray();
+    }
+    if (args.engine === 'path_tracer') {
+      args.samples = samples.valueAsNumber;
+      args.max_bounces = byId('still-bounces').valueAsNumber;
+      args.seed = byId('still-seed').valueAsNumber;
+    }
+
+    try {
+      const blob = await fetchRenderPng(args);
+      if (imageUrl) URL.revokeObjectURL(imageUrl);
+      imageUrl = URL.createObjectURL(blob);
+      preview.src = download.href = imageUrl;
+      preview.hidden = download.hidden = false;
+      status.textContent = `Rendered in ${((performance.now() - started) / 1000).toFixed(1)} s`;
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      submit.disabled = false;
+    }
+  });
+}
+
+function initRenderMaterials() {
+  const form = document.getElementById('render-material-form');
+  const select = document.getElementById('render-material-select');
+  const status = document.getElementById('render-material-status');
+  const submit = form.querySelector('button[type="submit"]');
+  const fields = {
+    absorption_color: document.getElementById('render-absorption-color'),
+    absorption_distance: document.getElementById('render-absorption-distance'),
+    subsurface_radius: document.getElementById('render-subsurface-radius'),
+  };
+  let materials = {};
+  let selected;
+  let displayed;
+
+  function syncFields() {
+    const material = materials[select.value];
+    if (!material) return;
+    const next = JSON.stringify(Object.keys(fields).map((key) => material[key]));
+    if (selected === select.value && displayed === next) return;
+    selected = select.value;
+    displayed = next;
+    for (const [key, input] of Object.entries(fields)) {
+      input.value = Array.isArray(material[key]) ? material[key].join(', ') : material[key] ?? '';
+    }
+  }
+  on('scene:updated', (payload) => {
+    materials = payload.materials || {};
+    const names = Object.keys(materials).sort();
+    form.hidden = !names.length;
+    if (JSON.stringify(names) !== JSON.stringify(Array.from(select.options, (option) => option.value))) {
+      const previous = select.value;
+      select.replaceChildren(...names.map((name) => new Option(name, name)));
+      if (names.includes(previous)) select.value = previous;
+    }
+    syncFields();
+  });
+  select.addEventListener('change', () => {
+    status.textContent = '';
+    syncFields();
+  });
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    const args = { material_name: select.value };
+    for (const [key, input] of Object.entries(fields)) {
+      const text = input.value.trim();
+      const value = !text ? null : input.type === 'number' ? Number(text) : text.split(',').map((part) => part.trim() ? Number(part) : NaN);
+      const valid = value === null || (Array.isArray(value)
+        ? value.length === 3 && value.every((v) => Number.isFinite(v) && (key === 'absorption_color' ? v >= 0 && v <= 1 : v > 0))
+        : Number.isFinite(value) && value > 0);
+      if (!valid) {
+        status.textContent = 'Enter RGB absorption values from 0 to 1 and positive distances and radii.';
+        input.focus();
+        return;
+      }
+      args[key] = value;
+    }
+    submit.disabled = true;
+    const result = await callTool('set_material', args, { quiet: true });
+    submit.disabled = false;
+    status.textContent = result.ok ? 'Material settings applied' : result.error || 'Could not update material.';
   });
 }

@@ -38,6 +38,19 @@ export async function callTool(name, args = {}, { quiet = false } = {}) {
   return result;
 }
 
+export async function fetchRenderPng(args) {
+  const response = await fetch('/api/render.png', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(args),
+  });
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({}));
+    throw new Error(error.error || `Render request failed (${response.status})`);
+  }
+  return response.blob();
+}
+
 export async function fetchToolSchemas() {
   try {
     const res = await fetch('/api/tools');

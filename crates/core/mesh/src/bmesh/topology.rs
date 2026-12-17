@@ -192,6 +192,19 @@ impl BMesh {
             .collect()
     }
 
+    /// Every edge bounds two faces. Winding and self-intersections are separate checks.
+    pub fn has_closed_edges(&self) -> bool {
+        let mut edges = self.edges.iter().flatten().peekable();
+        edges.peek().is_some()
+            && edges.all(|edge| match edge.loops.as_slice() {
+                [a, b] => self
+                    .loop_data(*a)
+                    .zip(self.loop_data(*b))
+                    .is_some_and(|(a, b)| a.face != b.face),
+                _ => false,
+            })
+    }
+
     pub fn vert_faces(&self, vid: VertId) -> Vec<FaceId> {
         let Some(v) = self.vert(vid) else {
             return Vec::new();

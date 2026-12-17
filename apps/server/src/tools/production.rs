@@ -78,8 +78,14 @@ fn load_image(path: &str) -> Result<image::DynamicImage, String> {
 fn compare(scene: &Scene, args: &Value) -> Result<ToolOutput, String> {
     let path: String = parse_field(args, "path")?;
     let reference = load_image(&path)?;
-    let opts: RenderOptions = parse_field(args, "camera")?;
-    let render = image::load_from_memory(&render_scene_png(scene, &opts))
+    let camera = &args["camera"];
+    let png = if camera.get("engine").is_some() {
+        output::render_request(scene, camera)?.1
+    } else {
+        let opts: RenderOptions = parse_field(args, "camera")?;
+        meteor::renderer::render_scene_png(scene, &opts)
+    };
+    let render = image::load_from_memory(&png)
         .map_err(|e| e.to_string())?
         .into_rgb8();
     let reference = reference
@@ -565,6 +571,15 @@ pub(super) fn register(definitions: &mut Vec<Value>) {
     let integer = json!({"type":"integer","minimum":0});
     let triple = json!({"type":"array","items":number,"minItems":3,"maxItems":3});
     let pair = json!({"type":"array","items":number,"minItems":2,"maxItems":2});
+    let mut render_camera = definitions
+        .iter()
+        .find(|d| d["name"] == "render_viewport")
+        .unwrap()["inputSchema"]
+        .clone();
+    render_camera["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("save_path");
     let mut tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
         definitions.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required}}));
     };
@@ -644,5 +659,5 @@ pub(super) fn register(definitions: &mut Vec<Value>) {
         &[],
     );
     tool("set_render_settings","Enable scene lights, shadow maps, screen-space ambient occlusion (0..1), bloom (0..4), pixel blocks (0..64), and HDR exposure.",json!({"lighting":boolean,"shadows":boolean,"ao":number,"bloom":number,"pixel_size":integer,"exposure":number}),&[]);
-    tool("compare_reference","Compare render to a resized reference, returning normalized RGB mean absolute error and optional difference image.",json!({"camera":{"type":"object"},"path":string,"save_path":string}),&["camera","path"]);
+    tool("compare_reference","Compare render to a resized reference, returning normalized RGB mean absolute error and optional difference image.",json!({"camera":render_camera,"path":string,"save_path":string}),&["camera","path"]);
 }

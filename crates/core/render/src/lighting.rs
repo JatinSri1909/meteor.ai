@@ -3,15 +3,15 @@ use math::{Aabb, Mat4, Vec2, Vec3, Vec4};
 use scene::{LightKind, ObjectData, Scene};
 
 pub struct Light {
-    position: Vec3,
-    direction: Vec3,
-    u_axis: Vec3,
-    v_axis: Vec3,
-    size_x: f32,
-    size_y: f32,
-    kind: LightKind,
-    color: Vec3,
-    energy: f32,
+    pub(crate) position: Vec3,
+    pub(crate) direction: Vec3,
+    pub(crate) u_axis: Vec3,
+    pub(crate) v_axis: Vec3,
+    pub(crate) size_x: f32,
+    pub(crate) size_y: f32,
+    pub(crate) kind: LightKind,
+    pub(crate) color: Vec3,
+    pub(crate) energy: f32,
     shadow: Option<LightShadow>,
 }
 

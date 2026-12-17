@@ -300,8 +300,16 @@ fn handle_connection(
                 }
             }
         }
+        ("POST", "/api/render.png") => {
+            let args = serde_json::from_slice(&body).map_err(|err| err.to_string());
+            write_render(&mut stream, &state, args)
+        }
         ("GET", "/api/render.png") => {
             let params = parse_query(query_str);
+            if params.contains_key("engine") {
+                let args = render_query(&params);
+                return write_render(&mut stream, &state, args);
+            }
             let mut opts = RenderOptions::default();
             if let Some(v) = params.get("view") {
                 opts.view = match v.as_str() {
@@ -379,6 +387,39 @@ fn handle_connection(
         }
         _ => write_http_response(&mut stream, "404 Not Found", "text/plain", b"Not Found"),
     }
+}
+
+fn write_render(
+    stream: &mut TcpStream,
+    state: &EngineState,
+    args: Result<Value, String>,
+) -> std::io::Result<()> {
+    let result = args.and_then(|args| {
+        let mut snapshot = meteor::scene::Scene::new();
+        snapshot.data = state.scene.lock().unwrap().data.clone();
+        crate::tools::output::render_request(&snapshot, &args)
+    });
+    match result {
+        Ok((_, png)) => write_http_response(stream, "200 OK", "image/png", &png),
+        Err(error) => write_result(stream, Err(error)),
+    }
+}
+
+fn render_query(params: &HashMap<String, String>) -> Result<Value, String> {
+    let mut args = serde_json::Map::new();
+    for (key, value) in params {
+        let parsed = match key.as_str() {
+            "engine" | "view" | "shading" => json!(value),
+            "width" | "height" | "samples" | "max_bounces" | "seed" => {
+                json!(value
+                    .parse::<u32>()
+                    .map_err(|_| format!("{key} must be an unsigned integer"))?)
+            }
+            _ => continue,
+        };
+        args.insert(key.clone(), parsed);
+    }
+    Ok(Value::Object(args))
 }
 
 fn parse_query(q: &str) -> HashMap<String, String> {
