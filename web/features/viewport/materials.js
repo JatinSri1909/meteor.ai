@@ -75,13 +75,20 @@ export function releaseUnusedTextures(group) {
 
 export function getProceduralTexture(matDef, size = 256) {
   if (!matDef || !matDef.texture) return null;
-  const key = JSON.stringify({ c: matDef.base_color, t: matDef.texture, size });
+  // Embedded images are shared across meshes in the scene material table.
+  // Their pixel data and dimensions are independent of preview resolution.
+  const key = matDef.texture.kind === 'image'
+    ? matDef.texture
+    : JSON.stringify({ c: matDef.base_color, t: matDef.texture, size });
   if (texCache.has(key)) return texCache.get(key);
 
   if (matDef.texture.kind === 'image') {
     const { width, height, rgba } = matDef.texture;
     const map = new THREE.DataTexture(new Uint8Array(rgba), width, height, THREE.RGBAFormat);
     map.flipY = true;
+    map.magFilter = THREE.LinearFilter;
+    map.minFilter = THREE.LinearMipmapLinearFilter;
+    map.generateMipmaps = true;
     map.wrapS = map.wrapT = THREE.RepeatWrapping;
     map.needsUpdate = true;
     texCache.set(key, map);

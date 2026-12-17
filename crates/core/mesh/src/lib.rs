@@ -1,6 +1,7 @@
 pub mod bevel;
 pub mod bmesh;
 pub mod curves;
+pub mod loft;
 pub mod modifiers;
 pub mod primitives;
 pub mod selection;

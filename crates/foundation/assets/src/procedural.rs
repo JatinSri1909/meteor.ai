@@ -87,15 +87,24 @@ pub(super) fn sample_procedural_rgba(
             {
                 return [base_rgb[0], base_rgb[1], base_rgb[2], base_a];
             }
-            let x = ((u.rem_euclid(1.0) * *width as f32) as u32).min(width - 1);
-            let y = height - 1 - ((v.rem_euclid(1.0) * *height as f32) as u32).min(height - 1);
-            let i = 4 * (y as usize * *width as usize + x as usize);
-            [
-                rgba[i] as f32 / 255.0,
-                rgba[i + 1] as f32 / 255.0,
-                rgba[i + 2] as f32 / 255.0,
-                (rgba[i + 3] as f32 / 255.0) * base_a,
-            ]
+            // UVs address texel centres. Wrap neighbours as well as the
+            // central sample, including across the seam of a tiled image.
+            let axis = |t: f32, size: u32| {
+                let p = t.rem_euclid(1.0) * size as f32 - 0.5;
+                let lo = (p.floor() as i64).rem_euclid(size as i64) as usize;
+                (lo, (lo + 1) % size as usize, p - p.floor())
+            };
+            let (x0, x1, fx) = axis(u, *width);
+            let (y0, y1, fy) = axis(-v, *height);
+            let mut result = std::array::from_fn(|ch| {
+                let row = |y: usize| {
+                    let at = |x: usize| rgba[4 * (y * *width as usize + x) + ch] as f32;
+                    at(x0) * (1.0 - fx) + at(x1) * fx
+                };
+                (row(y0) * (1.0 - fy) + row(y1) * fy) / 255.0
+            });
+            result[3] *= base_a;
+            result
         }
         ProceduralTexture::Wood {
             secondary_color,
@@ -178,5 +187,26 @@ pub(super) fn sample_height(tex: &ProceduralTexture, u: f32, v: f32) -> f32 {
             let c = sample_procedural_rgba(tex, [1.0, 1.0, 1.0], 1.0, u, v);
             0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
         }
+    }
+}
+
+#[cfg(test)]
+mod image_sampling {
+    use super::*;
+    #[test]
+    fn filters_centred_texels_with_repeat_and_alpha() {
+        let tex = ProceduralTexture::Image {
+            width: 2,
+            height: 2,
+            rgba: vec![
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 0, 255, 255, 255, 0,
+            ]
+            .into(),
+        };
+        let sample = |u, v| sample_procedural_rgba(&tex, [1.; 3], 0.5, u, v);
+        assert_eq!(sample(0.25, 0.75), [1., 0., 0., 0.5]);
+        assert_eq!(sample(-0.25, 0.75), [0., 1., 0., 0.5]);
+        assert_eq!(sample(0.5, 0.5), [0.5, 0.5, 0.5, 0.25]);
+        assert_eq!(sample(0., 1.), sample(0.5, 0.5));
     }
 }
