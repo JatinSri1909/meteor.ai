@@ -248,6 +248,7 @@ pub fn render_diagnostic_passes_cancellable(
     if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
         return Err("Render cancelled".into());
     }
+    scene.check_procedural_errors()?;
     if view.view == CameraView::Quad {
         return Err(
             "Diagnostic passes are not supported for quad views; request a single view".into(),
@@ -297,68 +298,82 @@ pub fn render_diagnostic_passes_cancellable(
         let Some(&object_id) = name_to_id.get(obj.name.as_str()) else {
             continue;
         };
-        let Some(mesh) = scene.render_mesh(&obj.name) else {
-            continue;
-        };
-
-        let mats: Vec<&Material> = obj
-            .materials
-            .iter()
-            .map(|mn| scene.data.materials.get(mn).unwrap_or(&DEFAULT_MAT))
-            .collect();
-        let matrix = scene.object_world_matrix(&obj.name);
-        let orientation = matrix
-            .transform_vector(Vec3::X)
-            .cross(matrix.transform_vector(Vec3::Y))
-            .dot(matrix.transform_vector(Vec3::Z))
-            .signum();
-
-        for (face, indices) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
-            let indices = indices.map(|i| i as usize);
-            let local_positions = indices.map(|i| Vec3::from_array(mesh.positions[i]));
-            let positions = local_positions.map(|p| matrix.transform_point(p));
-            let [a, b, c] = positions;
-            let raw_n = (b - a).cross(c - a);
-            let area2 = raw_n.length();
-            if !area2.is_finite() || area2 <= 1e-12 {
-                continue;
+        let host_world = scene.object_world_matrix(&obj.name);
+        let mut draw_items: Vec<(std::sync::Arc<mesh::bmesh::RenderMesh>, Mat4, Vec<String>)> =
+            Vec::new();
+        let host_mats = scene.evaluated_materials(&obj.name);
+        if let Some(mesh) = scene.render_mesh(&obj.name) {
+            if !mesh.indices.is_empty() {
+                draw_items.push((mesh, host_world, host_mats.clone()));
             }
-            let material = mats
-                .get(mesh.material_indices.get(face).copied().unwrap_or(0))
-                .copied()
-                .unwrap_or(&DEFAULT_MAT);
-            let graph_index = *graph_cache
-                .entry(std::ptr::from_ref(material))
-                .or_insert_with(|| {
-                    material.compile_graph().ok().flatten().map(|g| {
-                        let idx = compiled_graphs.len();
-                        compiled_graphs.push(g);
-                        idx
-                    })
-                });
-            triangles.push(DiagTriangle {
-                positions,
-                local_positions,
-                normals: indices
-                    .map(|i| matrix.transform_normal(Vec3::from_array(mesh.normals[i]))),
-                uvs: indices.map(|i| {
-                    mesh.uvs
-                        .get(i)
-                        .map_or(Vec2::ZERO, |uv| Vec2::new(uv[0], uv[1]))
-                }),
-                curvatures: indices.map(|i| mesh.curvatures.get(i).copied().unwrap_or(0.0)),
-                geom_normal: raw_n * (orientation / area2),
-                material,
-                graph_index,
-                object_id,
-                has_uvs: mesh.face_has_uv.get(face).copied().unwrap_or_else(|| {
-                    indices.iter().any(|&i| {
+        }
+        for inst in scene.generated_instances(&obj.name) {
+            if let Some(inst_mesh) = scene.render_mesh(&inst.source) {
+                let mut inst_mats = scene.evaluated_materials(&inst.source);
+                if inst_mats.is_empty() {
+                    inst_mats = host_mats.clone();
+                }
+                draw_items.push((inst_mesh, host_world * inst.matrix(), inst_mats));
+            }
+        }
+        for (mesh, matrix, mat_names) in draw_items {
+            let mats: Vec<&Material> = mat_names
+                .iter()
+                .map(|mn| scene.data.materials.get(mn).unwrap_or(&DEFAULT_MAT))
+                .collect();
+            let orientation = matrix
+                .transform_vector(Vec3::X)
+                .cross(matrix.transform_vector(Vec3::Y))
+                .dot(matrix.transform_vector(Vec3::Z))
+                .signum();
+
+            for (face, indices) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
+                let indices = indices.map(|i| i as usize);
+                let local_positions = indices.map(|i| Vec3::from_array(mesh.positions[i]));
+                let positions = local_positions.map(|p| matrix.transform_point(p));
+                let [a, b, c] = positions;
+                let raw_n = (b - a).cross(c - a);
+                let area2 = raw_n.length();
+                if !area2.is_finite() || area2 <= 1e-12 {
+                    continue;
+                }
+                let material = mats
+                    .get(mesh.material_indices.get(face).copied().unwrap_or(0))
+                    .copied()
+                    .unwrap_or(&DEFAULT_MAT);
+                let graph_index = *graph_cache
+                    .entry(std::ptr::from_ref(material))
+                    .or_insert_with(|| {
+                        material.compile_graph().ok().flatten().map(|g| {
+                            let idx = compiled_graphs.len();
+                            compiled_graphs.push(g);
+                            idx
+                        })
+                    });
+                triangles.push(DiagTriangle {
+                    positions,
+                    local_positions,
+                    normals: indices
+                        .map(|i| matrix.transform_normal(Vec3::from_array(mesh.normals[i]))),
+                    uvs: indices.map(|i| {
                         mesh.uvs
                             .get(i)
-                            .is_some_and(|uv| uv[0].abs() > 1e-7 || uv[1].abs() > 1e-7)
-                    })
-                }),
-            });
+                            .map_or(Vec2::ZERO, |uv| Vec2::new(uv[0], uv[1]))
+                    }),
+                    curvatures: indices.map(|i| mesh.curvatures.get(i).copied().unwrap_or(0.0)),
+                    geom_normal: raw_n * (orientation / area2),
+                    material,
+                    graph_index,
+                    object_id,
+                    has_uvs: mesh.face_has_uv.get(face).copied().unwrap_or_else(|| {
+                        indices.iter().any(|&i| {
+                            mesh.uvs
+                                .get(i)
+                                .is_some_and(|uv| uv[0].abs() > 1e-7 || uv[1].abs() > 1e-7)
+                        })
+                    }),
+                });
+            }
         }
     }
 

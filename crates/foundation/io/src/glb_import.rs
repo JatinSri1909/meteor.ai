@@ -314,6 +314,7 @@ impl Importer<'_> {
                 visible: true,
                 modifiers: Vec::new(),
                 materials: slots,
+                geometry_graph: None,
             });
             let mesh_inv = std_zup_world.inverse().unwrap_or(Mat4::IDENTITY);
             for (suffix, extra_data) in [("Camera", cam_data), ("Light", light_data)] {
@@ -330,6 +331,7 @@ impl Importer<'_> {
                         visible: true,
                         modifiers: Vec::new(),
                         materials: Vec::new(),
+                        geometry_graph: None,
                     });
                 }
             }
@@ -345,6 +347,7 @@ impl Importer<'_> {
                 visible: true,
                 modifiers: Vec::new(),
                 materials: Vec::new(),
+                geometry_graph: None,
             });
             if let Some(ldata) = light_data {
                 let extra_name = self.scene.unique_name(&format!("{name}_Light"));
@@ -358,6 +361,7 @@ impl Importer<'_> {
                     visible: true,
                     modifiers: Vec::new(),
                     materials: Vec::new(),
+                    geometry_graph: None,
                 });
             }
         } else if let Some(ldata) = light_data {
@@ -372,6 +376,7 @@ impl Importer<'_> {
                 visible: true,
                 modifiers: Vec::new(),
                 materials: Vec::new(),
+                geometry_graph: None,
             });
         } else {
             let (eloc, erot, escl) = decompose_local(std_zup_world, parent_zup_inv);
@@ -385,6 +390,7 @@ impl Importer<'_> {
                 visible: true,
                 modifiers: Vec::new(),
                 materials: Vec::new(),
+                geometry_graph: None,
             });
         }
 

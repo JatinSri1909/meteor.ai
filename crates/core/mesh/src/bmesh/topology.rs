@@ -13,14 +13,16 @@ impl BMesh {
             weights: BTreeMap::new(),
             edges: Vec::new(),
         };
-        if let Some(idx) = self.free_verts.pop() {
+        let vid = if let Some(idx) = self.free_verts.pop() {
             self.verts[idx as usize] = Some(v);
             VertId(idx)
         } else {
             let idx = self.verts.len() as u32;
             self.verts.push(Some(v));
             VertId(idx)
-        }
+        };
+        self.attributes.on_vert_allocated(vid.0 as usize);
+        vid
     }
 
     pub fn ensure_edge(&mut self, v1: VertId, v2: VertId) -> Result<EdgeId, String> {
@@ -168,6 +170,7 @@ impl BMesh {
         let face = self.face_mut(fid).unwrap();
         face.loops = face_loops;
         face.normal = normal;
+        self.attributes.on_face_allocated(fid.0 as usize);
         Ok(fid)
     }
 
@@ -351,6 +354,12 @@ impl BMesh {
         let p2 = self.vert(edge.v2).ok_or("Missing v2")?.pos;
         let mid_pos = p1.lerp(p2, t);
         let mid_v = self.add_vert(mid_pos);
+        self.attributes.on_vert_split_lerp(
+            mid_v.0 as usize,
+            edge.v1.0 as usize,
+            edge.v2.0 as usize,
+            t,
+        );
 
         // Create two sub-edges
         let e_a = self.ensure_edge(edge.v1, mid_v)?;

@@ -1,0 +1,77 @@
+[
+  {
+    "name": "add_curve",
+    "arguments": {
+      "name": "TrimPath",
+      "points": [
+        [0.0, 0.0, 0.0],
+        [3.0, 0.0, 0.0],
+        [3.0, 3.0, 0.0],
+        [0.0, 3.0, 0.0]
+      ],
+      "cyclic": true,
+      "resolution": 8,
+      "bevel_depth": 0.05
+    }
+  },
+  {
+    "name": "set_geometry_graph",
+    "arguments": {
+      "name": "ArchitecturalTrim",
+      "graph": {
+        "version": 1,
+        "parameters": [
+          { "id": "width", "label": "Width", "default": 0.14, "min": 0.02, "max": 1.0, "units": "m" },
+          { "id": "height", "label": "Height", "default": 0.18, "min": 0.02, "max": 1.0, "units": "m" },
+          { "id": "resolution", "label": "Path Resolution", "default": 12, "min": 2, "max": 64 }
+        ],
+        "nodes": [
+          { "id": "in", "kind": "group_input" },
+          { "id": "path", "kind": "curve_input", "object": "TrimPath" },
+          { "id": "resample", "kind": "resample_curve" },
+          {
+            "id": "profile",
+            "kind": "profile",
+            "shape": "custom",
+            "points": [
+              [-1.0, -1.0],
+              [1.0, -1.0],
+              [1.0, -0.3],
+              [0.4, 0.2],
+              [0.6, 0.7],
+              [-1.0, 1.0]
+            ]
+          },
+          { "id": "sweep", "kind": "curve_to_mesh", "radius": 1.0, "cap_ends": true, "smooth": false },
+          { "id": "out", "kind": "group_output" }
+        ],
+        "links": [
+          { "from_node": "path", "from_socket": "curve", "to_node": "resample", "to_socket": "curve" },
+          { "from_node": "in", "from_socket": "resolution", "to_node": "resample", "to_socket": "resolution" },
+          { "from_node": "in", "from_socket": "width", "to_node": "profile", "to_socket": "width" },
+          { "from_node": "in", "from_socket": "height", "to_node": "profile", "to_socket": "height" },
+          { "from_node": "resample", "from_socket": "curve", "to_node": "sweep", "to_socket": "curve" },
+          { "from_node": "profile", "from_socket": "profile", "to_node": "sweep", "to_socket": "profile" },
+          { "from_node": "in", "from_socket": "resolution", "to_node": "sweep", "to_socket": "resolution" },
+          { "from_node": "sweep", "from_socket": "geometry", "to_node": "out", "to_socket": "geometry" }
+        ]
+      }
+    }
+  },
+  {
+    "name": "add_primitive",
+    "arguments": { "type": "plane", "name": "CrownMolding", "size": 0.05 }
+  },
+  {
+    "name": "bind_geometry_graph",
+    "arguments": {
+      "object": "CrownMolding",
+      "graph": "ArchitecturalTrim",
+      "parameters": { "width": 0.16, "height": 0.22, "resolution": 12 }
+    }
+  },
+  {
+    "name": "inspect_geometry_graph",
+    "arguments": { "object": "CrownMolding" }
+  }
+]

@@ -261,77 +261,106 @@ impl<'a> World<'a> {
             if !scene.is_object_visible(&obj.name) {
                 continue;
             }
-            let Some(mesh) = scene.render_mesh(&obj.name) else {
-                continue;
-            };
-            let materials: Vec<_> = obj
-                .materials
-                .iter()
-                .map(|name| scene.data.materials.get(name).unwrap_or(&DEFAULT))
-                .collect();
-            let volume = materials
-                .iter()
-                .any(|m| m.transmission > 0.0 || m.subsurface > 0.0);
-            let closed = volume
-                && scene
-                    .evaluated_mesh(&obj.name)
-                    .is_some_and(|bm| bm.has_closed_edges());
-            let matrix = scene.object_world_matrix(&obj.name);
-            let orientation = matrix
-                .transform_vector(Vec3::X)
-                .cross(matrix.transform_vector(Vec3::Y))
-                .dot(matrix.transform_vector(Vec3::Z))
-                .signum();
-            for (face, indices) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
-                let indices = indices.map(|index| index as usize);
-                let positions =
-                    indices.map(|i| matrix.transform_point(Vec3::from_array(mesh.positions[i])));
-                let [a, b, c] = positions;
-                let normal = (b - a).cross(c - a);
-                let area = 0.5 * normal.length();
-                if !area.is_finite() || area <= 0.0 {
-                    continue;
+            let host_world = scene.object_world_matrix(&obj.name);
+            let mut draw_items: Vec<(
+                std::sync::Arc<mesh::bmesh::RenderMesh>,
+                math::Mat4,
+                Vec<String>,
+                String,
+            )> = Vec::new();
+            if let Some(mesh) = scene.render_mesh(&obj.name) {
+                if !mesh.indices.is_empty() {
+                    draw_items.push((
+                        mesh,
+                        host_world,
+                        scene.evaluated_materials(&obj.name),
+                        obj.name.clone(),
+                    ));
                 }
-                let material = materials
-                    .get(mesh.material_indices.get(face).copied().unwrap_or(0))
-                    .copied()
-                    .unwrap_or(&DEFAULT);
-                let graph_index = *graph_cache
-                    .entry(std::ptr::from_ref(material))
-                    .or_insert_with(|| {
-                        material.compile_graph().ok().flatten().map(|g| {
-                            let idx = compiled_graphs.len();
-                            compiled_graphs.push(g);
-                            idx
-                        })
-                    });
-                let object_positions = indices.map(|i| Vec3::from_array(mesh.positions[i]));
-                let curvatures = indices.map(|i| mesh.curvatures.get(i).copied().unwrap_or(0.0));
-                let mut emissive_weight = *emissive_cache
-                    .entry(std::ptr::from_ref(material))
-                    .or_insert_with(|| material.estimated_emissive_luminance());
-                if let Some(g_idx) = graph_index {
-                    if compiled_graphs[g_idx].emissive_connected {
-                        emissive_weight = emissive_weight.max(1.0);
+            }
+            for inst in scene.generated_instances(&obj.name) {
+                if let Some(inst_mesh) = scene.render_mesh(&inst.source) {
+                    let mut inst_mats = scene.evaluated_materials(&inst.source);
+                    if inst_mats.is_empty() {
+                        inst_mats = scene.evaluated_materials(&obj.name);
                     }
+                    draw_items.push((
+                        inst_mesh,
+                        host_world * inst.matrix(),
+                        inst_mats,
+                        inst.source,
+                    ));
                 }
-                triangles.push(Triangle {
-                    positions,
-                    object_positions,
-                    normals: indices
-                        .map(|i| matrix.transform_normal(Vec3::from_array(mesh.normals[i]))),
-                    uvs: indices.map(|i| Vec2::new(mesh.uvs[i][0], mesh.uvs[i][1])),
-                    curvatures,
-                    normal: normal * (orientation / (2.0 * area)),
-                    material: Some(material),
-                    graph_index,
-                    object,
-                    closed,
-                    emission: Vec3::from_array(material.emissive).max(Vec3::ZERO),
-                    emissive_weight,
-                    area,
-                    light_probability: 0.0,
-                });
+            }
+            for (mesh, matrix, mat_names, mat_owner) in draw_items {
+                let materials: Vec<_> = mat_names
+                    .iter()
+                    .map(|name| scene.data.materials.get(name).unwrap_or(&DEFAULT))
+                    .collect();
+                let volume = materials
+                    .iter()
+                    .any(|m| m.transmission > 0.0 || m.subsurface > 0.0);
+                let closed = volume
+                    && scene
+                        .evaluated_mesh(&mat_owner)
+                        .is_some_and(|bm| bm.has_closed_edges());
+                let orientation = matrix
+                    .transform_vector(Vec3::X)
+                    .cross(matrix.transform_vector(Vec3::Y))
+                    .dot(matrix.transform_vector(Vec3::Z))
+                    .signum();
+                for (face, indices) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
+                    let indices = indices.map(|index| index as usize);
+                    let positions = indices
+                        .map(|i| matrix.transform_point(Vec3::from_array(mesh.positions[i])));
+                    let [a, b, c] = positions;
+                    let normal = (b - a).cross(c - a);
+                    let area = 0.5 * normal.length();
+                    if !area.is_finite() || area <= 0.0 {
+                        continue;
+                    }
+                    let material = materials
+                        .get(mesh.material_indices.get(face).copied().unwrap_or(0))
+                        .copied()
+                        .unwrap_or(&DEFAULT);
+                    let graph_index = *graph_cache
+                        .entry(std::ptr::from_ref(material))
+                        .or_insert_with(|| {
+                            material.compile_graph().ok().flatten().map(|g| {
+                                let idx = compiled_graphs.len();
+                                compiled_graphs.push(g);
+                                idx
+                            })
+                        });
+                    let object_positions = indices.map(|i| Vec3::from_array(mesh.positions[i]));
+                    let curvatures =
+                        indices.map(|i| mesh.curvatures.get(i).copied().unwrap_or(0.0));
+                    let mut emissive_weight = *emissive_cache
+                        .entry(std::ptr::from_ref(material))
+                        .or_insert_with(|| material.estimated_emissive_luminance());
+                    if let Some(g_idx) = graph_index {
+                        if compiled_graphs[g_idx].emissive_connected {
+                            emissive_weight = emissive_weight.max(1.0);
+                        }
+                    }
+                    triangles.push(Triangle {
+                        positions,
+                        object_positions,
+                        normals: indices
+                            .map(|i| matrix.transform_normal(Vec3::from_array(mesh.normals[i]))),
+                        uvs: indices.map(|i| Vec2::new(mesh.uvs[i][0], mesh.uvs[i][1])),
+                        curvatures,
+                        normal: normal * (orientation / (2.0 * area)),
+                        material: Some(material),
+                        graph_index,
+                        object,
+                        closed,
+                        emission: Vec3::from_array(material.emissive).max(Vec3::ZERO),
+                        emissive_weight,
+                        area,
+                        light_probability: 0.0,
+                    });
+                }
             }
         }
         let lights = Light::collect(scene);

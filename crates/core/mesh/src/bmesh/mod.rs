@@ -120,7 +120,9 @@ pub struct RenderMesh {
     pub material_indices: Vec<usize>, // per-triangle material index
     pub face_selected: Vec<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub face_has_uv: Vec<bool>, // per-triangle face selection flag
+    pub face_has_uv: Vec<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub triangle_source_faces: Vec<u32>, // per-triangle face selection flag
     pub wire_edges: Vec<[u32; 2]>, // pairs of indices into `wire_positions`
     pub wire_positions: Vec<[f32; 3]>,
     pub wire_selected: Vec<bool>, // per wire_edge selection flag
@@ -172,6 +174,8 @@ pub struct MeshData {
     pub source_primitive: Option<crate::primitives::PrimitiveKind>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shape_keys: Vec<crate::shape_keys::ShapeKey>,
+    #[serde(default, skip_serializing_if = "AttributeStore::is_empty")]
+    pub attributes: AttributeStore,
     #[serde(skip)]
     edge_map: HashMap<(u32, u32), EdgeId>,
     #[serde(skip)]
@@ -203,6 +207,7 @@ impl BMesh {
             active_vert: None,
             source_primitive: None,
             shape_keys: Vec::new(),
+            attributes: AttributeStore::default(),
             edge_map: HashMap::new(),
             free_verts: Vec::new(),
             free_edges: Vec::new(),
@@ -439,6 +444,11 @@ impl BMesh {
 
 mod topology;
 
+pub mod attributes;
 mod normals;
+pub use attributes::{
+    is_reserved_attribute, AttributeData, AttributeDomain, AttributeLayer, AttributeStore,
+    AttributeType, AttributeValue,
+};
 
 mod render_mesh;

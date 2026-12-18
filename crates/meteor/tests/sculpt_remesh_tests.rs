@@ -205,6 +205,7 @@ fn test_voxel_remesh_dyntopo_ray_snap_mask_and_cavity_render() {
         visible: true,
         modifiers: Vec::new(),
         materials: vec!["DefaultMat".into()],
+        geometry_graph: None,
     });
     let png = render_scene_png(
         &scene,

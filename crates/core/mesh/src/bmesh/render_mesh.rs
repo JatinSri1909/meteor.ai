@@ -11,6 +11,7 @@ impl BMesh {
         let mut material_indices = Vec::new();
         let mut face_selected = Vec::new();
         let mut face_has_uv = Vec::new();
+        let mut triangle_source_faces = Vec::new();
 
         // Precompute per-BMVert discrete signed curvature (positive = cavity, negative = ridge)
         let mut vert_curvature = vec![0.0f32; self.verts.len()];
@@ -48,15 +49,7 @@ impl BMesh {
                 continue;
             }
             let f_uvs = self.face_uvs(fid);
-            let explicit_uv = !face.loops.is_empty()
-                && face
-                    .loops
-                    .iter()
-                    .all(|&lid| self.loop_data(lid).is_some_and(|l| l.has_uv));
-            let nonzero_uv = f_uvs
-                .iter()
-                .any(|uv| uv.x.abs() > 1e-7 || uv.y.abs() > 1e-7);
-            let this_face_has_uv = explicit_uv || nonzero_uv;
+            let this_face_has_uv = self.face_has_valid_uvs(fid);
             let pts: Vec<Vec3> = f_verts.iter().map(|&v| self.vert(v).unwrap().pos).collect();
             let v_norms: Vec<Vec3> = f_verts
                 .iter()
@@ -84,6 +77,7 @@ impl BMesh {
                 material_indices.push(face.material_index);
                 face_selected.push(face.select);
                 face_has_uv.push(this_face_has_uv);
+                triangle_source_faces.push(fid.0);
             }
         }
 
@@ -128,6 +122,7 @@ impl BMesh {
             material_indices,
             face_selected,
             face_has_uv,
+            triangle_source_faces,
             wire_edges,
             wire_positions,
             wire_selected,

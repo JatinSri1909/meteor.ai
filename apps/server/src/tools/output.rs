@@ -1,6 +1,6 @@
 use super::*;
 use meteor::renderer::{
-    render_path_traced, render_scene_png, CameraView, GpuTimings, PathTraceBackend,
+    render_path_traced, render_scene_png_checked, CameraView, GpuTimings, PathTraceBackend,
     PathTraceOptions,
 };
 
@@ -72,7 +72,7 @@ pub(crate) fn render_request(
         )
     } else {
         (
-            render_scene_png(scene, &opts),
+            render_scene_png_checked(scene, &opts)?,
             RenderMetadata {
                 backend: None,
                 fallback: None,
@@ -526,7 +526,7 @@ pub(super) fn dispatch(scene: &mut Scene, name: &str, args: Value) -> Result<Too
                     ))
                 }
                 "obj" => {
-                    let txt = export_obj_string(scene);
+                    let txt = export_obj_string_checked(scene)?;
                     write_output_file(path, txt.as_bytes())?;
                     Ok(ToolOutput::ok(
                         format!("Exported OBJ ({} bytes) to {}", txt.len(), path),

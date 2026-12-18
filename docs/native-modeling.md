@@ -178,3 +178,24 @@ Use `render_sequence` (with `mode: "animation"` or `mode: "turntable"`), `get_re
 - **Review outputs**: `frames` (numbered PNGs + optional diagnostic sidecars), `sheet` (paginated labeled contact sheets up to 4096×4096), `gif` (streaming looping animated GIF with cumulative centisecond timing), and `mp4` (H.264 YUV420p piped to `ffmpeg`, with odd-dimension padding and `mp4_display_crop` metadata; `get_media_capabilities` / `GET /api/media-capabilities` probes `ffmpeg` + `libx264` upfront).
 
 `render_sequence` runs as a cancellable background job over HTTP/MCP (up to 2 concurrent jobs, writing partial `manifest.json` on cancellation), executes synchronously through final encoding in `meteor exec` (see `examples/sequence_animation.json` and `examples/sequence_turntable.json`), and is excluded from `execute_batch`.
+
+## Node-based procedural geometry
+
+### Reusable geometry graphs and exposed parameters
+
+Store reusable procedural `GeometryGraph` definitions in `SceneData.geometry_graphs` and bind them to mesh hosts via `SceneObject.geometry_graph` with typed parameter overrides (`Float`, `Int`, `Vector`, `Bool`, `String`). Graphs are topologically validated and compiled before committing (rejecting cycles across links, subgraphs, or object references, invalid sockets, nonfinite values, and over-budget expansions).
+
+Evaluation order for a bound mesh host:
+
+1. Read the base `BMesh` and apply shape keys.
+2. Evaluate the bound `GeometryGraph` in host-local space (`GroupInput`, `BaseMesh`, `ObjectInput`, `Box`, `Grid`, `Math`, `VectorMath`, `Transform`, `Repeat`, `JoinGeometry`, `GroupReference`, `GroupOutput`).
+3. Run enabled downstream `Modifier` stack entries on the graph's mesh output, passing live `GeneratedInstance` placements alongside (insert `RealizeInstances` before deforming copies with mesh modifiers).
+4. Publish the evaluated result to the Three.js viewport (`THREE.InstancedMesh` batching), CPU rasterizer, CPU/GPU path tracer, diagnostic passes (under the host's object ID), picking, bounds, and OBJ/GLB exports.
+
+### Named attributes, fields, curve sweeps, and field-driven instancing
+
+- **Named attributes & fields**: `BMesh` stores copy-on-write vertex and face attribute layers (`Float`, `Vector`, `Int`, `Bool`) via `set_mesh_attribute` or `StoreAttribute`, propagated across `split_edge` and `JoinGeometry`/`Repeat`. Fields (`Position`, `Normal`, `Curvature`, `Slope`, `Proximity`, `Noise`, `NamedAttribute`, `Compare`, `MapRange`, `RandomValue`, `ConvertDomain`, `SetPosition`) evaluate lazily on the consuming domain.
+- **Curve-to-mesh sweeps**: `CurveInput`, `ResampleCurve`, `Profile`, and `CurveToMesh` sweep custom or preset 2D profiles along editable `CurveObject` paths with UVs and cap materials.
+- **Field-driven scattering**: `DistributePointsOnFaces`, `AlignToNormal`, `InstanceOnPoints`, and `RealizeInstances` sample triangles by world area with hard exclusions, clamped density acceptance, and independent per-channel RNG streams (changing scale preserves positions). `scatter_objects` accepts an optional `field_graph`, and `add_instance` accepts single-triangle surface sampling (`target`, `triangle_index`, `barycentric`).
+
+Authoring tools: `set_geometry_graph`, `duplicate_geometry_graph`, `bind_geometry_graph`, `set_geometry_parameters`, `inspect_geometry_graph`, `bake_geometry_graph`, and `set_mesh_attribute`. See `examples/procedural_stairs.json`, `examples/procedural_terrain.json`, `examples/procedural_trim.json`, and `examples/procedural_foliage.json`.

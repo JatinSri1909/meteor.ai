@@ -99,6 +99,7 @@ pub fn render_path_traced_cancellable(
     if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
         return Err("Render cancelled".into());
     }
+    scene.check_procedural_errors()?;
     if view.view == CameraView::Quad || view.shading != ShadingMode::Solid {
         return Err("Path tracing requires a single view and solid shading".into());
     }

@@ -103,3 +103,47 @@ test('progressive loading batches visible meshes and reuses unchanged revisions'
     globalThis.requestAnimationFrame = oldRAF;
   }
 });
+
+test('hidden_procedural_prototype_is_loaded_by_viewport', async () => {
+  const oldFetch = globalThis.fetch;
+  const oldRAF = globalThis.requestAnimationFrame;
+  const requested = [];
+  globalThis.requestAnimationFrame = (callback) => setTimeout(callback, 0);
+  globalThis.fetch = async (url, options) => {
+    assert.equal(url, '/api/meshes');
+    const paths = JSON.parse(options.body);
+    requested.push(...paths);
+    const model = new Uint8Array(fixture());
+    const output = new Uint8Array(paths.length * (model.length + 4));
+    const view = new DataView(output.buffer);
+    paths.forEach((_, i) => {
+      const offset = i * (model.length + 4);
+      view.setUint32(offset, model.length, true);
+      output.set(model, offset + 4);
+    });
+    return new Response(output);
+  };
+  try {
+    const load = createProgressiveMeshLoader();
+    const scene = {
+      objects: [
+        { name: 'HiddenTreeProto', visible: false, mesh_rev: '11' },
+        { name: 'UnusedHidden', visible: false, mesh_rev: '12' },
+        {
+          name: 'ProceduralForest',
+          visible: true,
+          generated_instances: [
+            { source: 'HiddenTreeProto', transform: [[1,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,1]] },
+          ],
+        },
+      ],
+    };
+    await load(scene, () => {});
+    assert.deepEqual(requested, ['HiddenTreeProto/11.bin']);
+    assert.ok(scene.objects[0].render_mesh, 'Hidden procedural prototype must receive decoded render_mesh');
+    assert.equal(scene.objects[1].render_mesh, undefined, 'Unreferenced hidden mesh must remain unloaded');
+  } finally {
+    globalThis.fetch = oldFetch;
+    globalThis.requestAnimationFrame = oldRAF;
+  }
+});

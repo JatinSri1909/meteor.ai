@@ -410,6 +410,35 @@
               </section>
 
               <section class="insp-block">
+                <h2 class="insp-head">Procedural geometry</h2>
+                <div class="fx-panel">
+                  <label class="fx-row">Graph
+                    <select id="geo-graph-select" class="cmd-select">
+                      <option value="">(None)</option>
+                    </select>
+                  </label>
+                  <div class="fx-btn-row">
+                    <button id="btn-geo-bind" class="tb-btn fx-mini-btn" type="button">Bind</button>
+                    <button id="btn-geo-unbind" class="tb-btn fx-mini-btn" type="button" disabled>Unbind</button>
+                    <button id="btn-geo-inspect" class="tb-btn fx-mini-btn" type="button">Inspect</button>
+                  </div>
+                  <div id="geo-inspect-info" class="status-note"></div>
+                  <div id="geo-params-list" class="fx-panel"></div>
+                  <div class="fx-btn-row">
+                    <button id="btn-geo-bake-mesh" class="tb-btn fx-mini-btn" type="button" disabled>Bake to mesh</button>
+                    <button id="btn-geo-bake-instances" class="tb-btn fx-mini-btn" type="button" disabled>Materialize instances</button>
+                  </div>
+                  <details>
+                    <summary style="font-size:11px;cursor:pointer;">Edit graph JSON</summary>
+                    <input id="geo-graph-name" type="text" placeholder="Graph name" style="width:100%;margin:4px 0;font-size:11px;" />
+                    <textarea id="geo-graph-json" rows="4" placeholder='{"nodes":[{"id":"in","kind":"group_input"},{"id":"out","kind":"group_output"}],"links":[]}' style="width:100%;font-family:monospace;font-size:11px;"></textarea>
+                    <button id="btn-geo-apply-json" class="tb-btn fx-mini-btn" type="button">Apply graph</button>
+                  </details>
+                  <output id="geo-status" class="status-note" aria-live="polite"></output>
+                </div>
+              </section>
+
+              <section class="insp-block">
                 <h2 class="insp-head">Shape keys</h2>
                 <div id="shape-keys-body" class="insp-body muted-text">No shape keys</div>
               </section>

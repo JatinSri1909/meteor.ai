@@ -2,6 +2,7 @@ use super::*;
 mod collections;
 pub(crate) mod eval_cache;
 mod evaluation;
+pub(crate) mod geometry_ops;
 mod hierarchy;
 pub use hierarchy::ObjectTransformUpdate;
 mod history;

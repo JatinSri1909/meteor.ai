@@ -92,7 +92,14 @@ export function createProgressiveMeshLoader() {
     const { signal } = controller;
     const live = new Set();
     const work = [];
-    const needed = new Set(scene.objects.filter(o => o.visible && o.instance_source).map(o => o.instance_source));
+    const needed = new Set();
+    for (const obj of scene.objects) {
+      if (!obj.visible) continue;
+      if (obj.instance_source) needed.add(obj.instance_source);
+      for (const inst of obj.generated_instances || []) {
+        if (inst && inst.source) needed.add(inst.source);
+      }
+    }
     for (const object of scene.objects) {
       if (!object.mesh_rev || !(object.visible || needed.has(object.name))) continue;
       const path = encodeURIComponent(object.name) + '/' + object.mesh_rev + '.bin';

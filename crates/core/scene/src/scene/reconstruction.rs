@@ -63,6 +63,7 @@ impl Scene {
             visible: true,
             modifiers: vec![],
             materials: slots,
+            geometry_graph: None,
         });
         self.data.active_object = Some(name.clone());
         self.data.selected_objects = vec![name.clone()];

@@ -443,8 +443,8 @@ impl Writer {
                     "type": "SCALAR"
                 }));
 
-                let mat_name = obj
-                    .materials
+                let obj_mats = scene.evaluated_materials(&obj.name);
+                let mat_name = obj_mats
                     .get(slot_idx)
                     .map(|s| s.as_str())
                     .unwrap_or("DefaultMat");
@@ -572,6 +572,56 @@ impl Writer {
             self.node_glb_world.insert(obj.name.clone(), transform);
         }
 
+        // Export live procedural generated_instances using shared glTF source meshes and per-instance transforms.
+        let mut proc_shared: HashMap<String, usize> = HashMap::new();
+        for obj in &scene.data.objects {
+            if !scene.is_object_visible(&obj.name) {
+                continue;
+            }
+            let insts = scene.generated_instances(&obj.name);
+            if insts.is_empty() {
+                continue;
+            }
+            let host_world = scene.object_world_matrix(&obj.name);
+            for (idx, inst) in insts.iter().enumerate() {
+                let Some(src_obj) = scene.find_object(&inst.source) else {
+                    continue;
+                };
+                let src_mats = scene.evaluated_materials(&inst.source);
+                let mesh_idx = if src_mats == src_obj.materials
+                    && shared.contains_key(&(&src_obj.name, &src_obj.materials))
+                {
+                    shared[&(&src_obj.name, &src_obj.materials)]
+                } else if let Some(&m) = proc_shared.get(&inst.source) {
+                    m
+                } else {
+                    let Some(rm) = scene.render_mesh(&inst.source) else {
+                        continue;
+                    };
+                    if rm.indices.is_empty() {
+                        continue;
+                    }
+                    let Some(m) =
+                        self.export_static_mesh_for_instances(scene, &rm, &src_mats, &src_obj.name)
+                    else {
+                        continue;
+                    };
+                    proc_shared.insert(inst.source.clone(), m);
+                    m
+                };
+                let world_m = host_world * inst.matrix();
+                let glb_m = basis * world_m * basis_inv;
+                let matrix: Vec<f32> = glb_m.cols.into_iter().flatten().collect();
+                let node_idx = self.nodes.len();
+                self.scene_nodes.push(node_idx);
+                self.nodes.push(json!({
+                    "name": format!("{}_inst_{:04}", obj.name, idx + 1),
+                    "mesh": mesh_idx,
+                    "matrix": matrix
+                }));
+            }
+        }
+
         for object in &scene.data.objects {
             let Some(parent_name) = object.parent.as_deref() else {
                 continue;
@@ -646,5 +696,127 @@ impl Writer {
                 }
             }
         }
+    }
+
+    fn export_static_mesh_for_instances(
+        &mut self,
+        scene: &Scene,
+        rm: &mesh::bmesh::RenderMesh,
+        materials: &[String],
+        name: &str,
+    ) -> Option<usize> {
+        let mut by_mat: HashMap<usize, Vec<u32>> = HashMap::new();
+        let tri_count = rm.indices.len() / 3;
+        for t in 0..tri_count {
+            let mi = rm.material_indices.get(t).copied().unwrap_or(0);
+            let list = by_mat.entry(mi).or_default();
+            list.push(rm.indices[t * 3]);
+            list.push(rm.indices[t * 3 + 1]);
+            list.push(rm.indices[t * 3 + 2]);
+        }
+        if by_mat.is_empty() {
+            return None;
+        }
+        let mut pos_min = [f32::INFINITY; 3];
+        let mut pos_max = [f32::NEG_INFINITY; 3];
+        let pos_offset = self.bin.len();
+        for &p in &rm.positions {
+            let gp = zup_to_yup(p);
+            for k in 0..3 {
+                pos_min[k] = pos_min[k].min(gp[k]);
+                pos_max[k] = pos_max[k].max(gp[k]);
+                self.bin.extend_from_slice(&gp[k].to_le_bytes());
+            }
+        }
+        let pos_len = self.bin.len() - pos_offset;
+        let pos_bv = self.buffer_views.len();
+        self.buffer_views.push(json!({
+            "buffer": 0, "byteOffset": pos_offset, "byteLength": pos_len, "target": 34962
+        }));
+        let pos_acc = self.accessors.len();
+        self.accessors.push(json!({
+            "bufferView": pos_bv, "componentType": 5126, "count": rm.positions.len(),
+            "type": "VEC3", "min": pos_min, "max": pos_max
+        }));
+
+        let norm_offset = self.bin.len();
+        for &n in &rm.normals {
+            let gn = zup_to_yup(n);
+            let len = (gn[0] * gn[0] + gn[1] * gn[1] + gn[2] * gn[2])
+                .sqrt()
+                .max(1e-8);
+            for c in gn {
+                self.bin.extend_from_slice(&(c / len).to_le_bytes());
+            }
+        }
+        let norm_len = self.bin.len() - norm_offset;
+        let norm_bv = self.buffer_views.len();
+        self.buffer_views.push(json!({
+            "buffer": 0, "byteOffset": norm_offset, "byteLength": norm_len, "target": 34962
+        }));
+        let norm_acc = self.accessors.len();
+        self.accessors.push(json!({
+            "bufferView": norm_bv, "componentType": 5126, "count": rm.normals.len(), "type": "VEC3"
+        }));
+
+        let has_uvs = !rm.uvs.is_empty() && rm.uvs.len() == rm.positions.len();
+        let uv_acc = if has_uvs {
+            let uv_offset = self.bin.len();
+            for &[u, v] in &rm.uvs {
+                self.bin.extend_from_slice(&u.to_le_bytes());
+                self.bin.extend_from_slice(&(1.0 - v).to_le_bytes());
+            }
+            let uv_len = self.bin.len() - uv_offset;
+            let uv_bv = self.buffer_views.len();
+            self.buffer_views.push(json!({
+                "buffer": 0, "byteOffset": uv_offset, "byteLength": uv_len, "target": 34962
+            }));
+            let acc = self.accessors.len();
+            self.accessors.push(json!({
+                "bufferView": uv_bv, "componentType": 5126, "count": rm.uvs.len(), "type": "VEC2"
+            }));
+            Some(acc)
+        } else {
+            None
+        };
+
+        let mut primitives = Vec::new();
+        let mut mat_keys: Vec<usize> = by_mat.keys().copied().collect();
+        mat_keys.sort_unstable();
+        for mi in mat_keys {
+            let indices = &by_mat[&mi];
+            let idx_offset = self.bin.len();
+            for &i in indices {
+                self.bin.extend_from_slice(&i.to_le_bytes());
+            }
+            let idx_len = self.bin.len() - idx_offset;
+            let idx_bv = self.buffer_views.len();
+            self.buffer_views.push(json!({
+                "buffer": 0, "byteOffset": idx_offset, "byteLength": idx_len, "target": 34963
+            }));
+            let idx_acc = self.accessors.len();
+            self.accessors.push(json!({
+                "bufferView": idx_bv, "componentType": 5125, "count": indices.len(), "type": "SCALAR"
+            }));
+            let mat_name = materials
+                .get(mi)
+                .map(String::as_str)
+                .unwrap_or("DefaultMat");
+            let gltf_mat = self.mat_index_map.get(mat_name).copied().unwrap_or(0);
+            let _ = scene;
+            let mut attrs = json!({ "POSITION": pos_acc, "NORMAL": norm_acc });
+            if let Some(u) = uv_acc {
+                attrs["TEXCOORD_0"] = json!(u);
+            }
+            primitives.push(json!({
+                "attributes": attrs,
+                "indices": idx_acc,
+                "material": gltf_mat
+            }));
+        }
+        let mesh_idx = self.meshes.len();
+        self.meshes
+            .push(json!({ "name": name, "primitives": primitives }));
+        Some(mesh_idx)
     }
 }

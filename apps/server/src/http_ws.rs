@@ -1,7 +1,7 @@
 use crate::base64::{encode_base64, sha1};
 use crate::tools::{mcp_tool_definitions, EngineState};
-use meteor::export::{export_glb_bytes, export_obj_string};
-use meteor::renderer::{render_scene_png, CameraView, RenderOptions, ShadingMode};
+use meteor::export::{export_glb_bytes, export_obj_string_checked};
+use meteor::renderer::{render_scene_png_checked, CameraView, RenderOptions, ShadingMode};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -361,9 +361,17 @@ fn handle_connection(
             }
             let png = {
                 let scene = state.scene.lock().unwrap();
-                render_scene_png(&scene, &opts)
+                render_scene_png_checked(&scene, &opts)
             };
-            write_http_response(&mut stream, "200 OK", "image/png", &png)
+            match png {
+                Ok(bytes) => write_http_response(&mut stream, "200 OK", "image/png", &bytes),
+                Err(e) => write_http_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    "text/plain",
+                    e.as_bytes(),
+                ),
+            }
         }
         ("GET", "/api/export.glb") => {
             let bytes = {
@@ -396,15 +404,23 @@ fn handle_connection(
         ("GET", "/api/export.obj") => {
             let txt = {
                 let scene = state.scene.lock().unwrap();
-                export_obj_string(&scene)
+                export_obj_string_checked(&scene)
             };
-            write_http_response_with_disposition(
-                &mut stream,
-                "200 OK",
-                "text/plain; charset=utf-8",
-                "attachment; filename=\"model.obj\"",
-                txt.as_bytes(),
-            )
+            match txt {
+                Ok(t) => write_http_response_with_disposition(
+                    &mut stream,
+                    "200 OK",
+                    "text/plain; charset=utf-8",
+                    "attachment; filename=\"model.obj\"",
+                    t.as_bytes(),
+                ),
+                Err(e) => write_http_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    "text/plain",
+                    e.as_bytes(),
+                ),
+            }
         }
         _ => write_http_response(&mut stream, "404 Not Found", "text/plain", b"Not Found"),
     }

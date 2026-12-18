@@ -178,6 +178,11 @@ impl Framebuffer {
     }
 }
 
+pub fn render_scene_png_checked(scene: &Scene, opts: &RenderOptions) -> Result<Vec<u8>, String> {
+    scene.check_procedural_errors()?;
+    Ok(render_scene_png(scene, opts))
+}
+
 pub fn render_scene_png(scene: &Scene, opts: &RenderOptions) -> Vec<u8> {
     let w = opts.width.clamp(128, 2048);
     let h = opts.height.clamp(128, 2048);
@@ -355,128 +360,149 @@ fn render_single_view(scene: &Scene, opts: &RenderOptions) -> Framebuffer {
         .iter()
         .filter(|o| scene.is_object_visible(&o.name))
     {
-        let Some(rm) = scene.render_mesh(&obj.name) else {
-            continue;
-        };
-        let wm = scene.object_world_matrix(&obj.name);
-        let is_edit_obj = scene.data.mode == InteractionMode::Edit
-            && scene.data.active_object.as_deref() == Some(obj.name.as_str());
-        let is_active_obj = scene.data.active_object.as_deref() == Some(obj.name.as_str());
+        let host_wm = scene.object_world_matrix(&obj.name);
+        let mut draw_items: Vec<(
+            std::sync::Arc<mesh::bmesh::RenderMesh>,
+            Mat4,
+            Vec<String>,
+            bool,
+        )> = Vec::new();
+        if let Some(rm) = scene.render_mesh(&obj.name) {
+            if !rm.indices.is_empty() {
+                draw_items.push((rm, host_wm, scene.evaluated_materials(&obj.name), true));
+            }
+        }
+        for inst in scene.generated_instances(&obj.name) {
+            if let Some(inst_rm) = scene.render_mesh(&inst.source) {
+                let mut inst_mats = scene.evaluated_materials(&inst.source);
+                if inst_mats.is_empty() {
+                    inst_mats = scene.evaluated_materials(&obj.name);
+                }
+                draw_items.push((inst_rm, host_wm * inst.matrix(), inst_mats, false));
+            }
+        }
+        for (rm, wm, mat_names, is_primary) in draw_items {
+            let is_edit_obj = is_primary
+                && scene.data.mode == InteractionMode::Edit
+                && scene.data.active_object.as_deref() == Some(obj.name.as_str());
+            let is_active_obj = scene.data.active_object.as_deref() == Some(obj.name.as_str());
 
-        let mats: Vec<&Material> = obj
-            .materials
-            .iter()
-            .map(|mn| scene.data.materials.get(mn).unwrap_or(&default_mat))
-            .collect();
+            let mats: Vec<&Material> = mat_names
+                .iter()
+                .map(|mn| scene.data.materials.get(mn).unwrap_or(&default_mat))
+                .collect();
 
-        if opts.shading != ShadingMode::Wireframe {
-            let tri_count = rm.indices.len() / 3;
-            for t in 0..tri_count {
-                let i0 = rm.indices[t * 3] as usize;
-                let i1 = rm.indices[t * 3 + 1] as usize;
-                let i2 = rm.indices[t * 3 + 2] as usize;
+            if opts.shading != ShadingMode::Wireframe {
+                let tri_count = rm.indices.len() / 3;
+                for t in 0..tri_count {
+                    let i0 = rm.indices[t * 3] as usize;
+                    let i1 = rm.indices[t * 3 + 1] as usize;
+                    let i2 = rm.indices[t * 3 + 2] as usize;
 
-                let lp0 = Vec3::from_array(rm.positions[i0]);
-                let lp1 = Vec3::from_array(rm.positions[i1]);
-                let lp2 = Vec3::from_array(rm.positions[i2]);
-                let p0 = wm.transform_point(lp0);
-                let p1 = wm.transform_point(lp1);
-                let p2 = wm.transform_point(lp2);
+                    let lp0 = Vec3::from_array(rm.positions[i0]);
+                    let lp1 = Vec3::from_array(rm.positions[i1]);
+                    let lp2 = Vec3::from_array(rm.positions[i2]);
+                    let p0 = wm.transform_point(lp0);
+                    let p1 = wm.transform_point(lp1);
+                    let p2 = wm.transform_point(lp2);
 
-                let n0 = wm.transform_normal(Vec3::from_array(rm.normals[i0]));
-                let n1 = wm.transform_normal(Vec3::from_array(rm.normals[i1]));
-                let n2 = wm.transform_normal(Vec3::from_array(rm.normals[i2]));
-                let uv0 = Vec2::new(rm.uvs[i0][0], rm.uvs[i0][1]);
-                let uv1 = Vec2::new(rm.uvs[i1][0], rm.uvs[i1][1]);
-                let uv2 = Vec2::new(rm.uvs[i2][0], rm.uvs[i2][1]);
-                let m0 = rm.masks.get(i0).copied().unwrap_or(0.0);
-                let m1 = rm.masks.get(i1).copied().unwrap_or(0.0);
-                let m2 = rm.masks.get(i2).copied().unwrap_or(0.0);
-                let c0 = rm.curvatures.get(i0).copied().unwrap_or(0.0);
-                let c1 = rm.curvatures.get(i1).copied().unwrap_or(0.0);
-                let c2 = rm.curvatures.get(i2).copied().unwrap_or(0.0);
+                    let n0 = wm.transform_normal(Vec3::from_array(rm.normals[i0]));
+                    let n1 = wm.transform_normal(Vec3::from_array(rm.normals[i1]));
+                    let n2 = wm.transform_normal(Vec3::from_array(rm.normals[i2]));
+                    let uv0 = Vec2::new(rm.uvs[i0][0], rm.uvs[i0][1]);
+                    let uv1 = Vec2::new(rm.uvs[i1][0], rm.uvs[i1][1]);
+                    let uv2 = Vec2::new(rm.uvs[i2][0], rm.uvs[i2][1]);
+                    let m0 = rm.masks.get(i0).copied().unwrap_or(0.0);
+                    let m1 = rm.masks.get(i1).copied().unwrap_or(0.0);
+                    let m2 = rm.masks.get(i2).copied().unwrap_or(0.0);
+                    let c0 = rm.curvatures.get(i0).copied().unwrap_or(0.0);
+                    let c1 = rm.curvatures.get(i1).copied().unwrap_or(0.0);
+                    let c2 = rm.curvatures.get(i2).copied().unwrap_or(0.0);
 
-                let mat_idx = rm.material_indices.get(t).copied().unwrap_or(0);
-                let mat = mats.get(mat_idx).copied().unwrap_or(&default_mat);
-                let sel = opts.show_selection
-                    && is_edit_obj
-                    && rm.face_selected.get(t).copied().unwrap_or(false);
+                    let mat_idx = rm.material_indices.get(t).copied().unwrap_or(0);
+                    let mat = mats.get(mat_idx).copied().unwrap_or(&default_mat);
+                    let sel = opts.show_selection
+                        && is_edit_obj
+                        && rm.face_selected.get(t).copied().unwrap_or(false);
 
-                if mat.is_transparent() {
-                    let centroid = (p0 + p1 + p2) * (1.0 / 3.0);
-                    let clip = vp * math::Vec4::new(centroid.x, centroid.y, centroid.z, 1.0);
-                    let depth = if clip.w > 1e-4 { clip.z / clip.w } else { 1.0 };
-                    transparent_tris.push(TransparentTri {
-                        depth,
-                        pts: [p0, p1, p2],
-                        local_pts: [lp0, lp1, lp2],
-                        norms: [n0, n1, n2],
-                        uvs: [uv0, uv1, uv2],
-                        masks: [m0, m1, m2],
-                        curvs: [c0, c1, c2],
-                        mat,
-                        sel,
-                    });
-                } else {
-                    let compiled = compiled_graphs
-                        .get(&std::ptr::from_ref(mat))
-                        .and_then(|g| g.as_ref());
-                    rasterize_triangle(
-                        &mut fb,
-                        &vp,
-                        [p0, p1, p2],
-                        [lp0, lp1, lp2],
-                        [n0, n1, n2],
-                        [uv0, uv1, uv2],
-                        [m0, m1, m2],
-                        [c0, c1, c2],
-                        mat,
-                        compiled,
-                        sel,
-                        opts.cavity,
-                        opts.rim_shading,
-                        key_light,
-                        fill_light,
-                        rim_light,
-                        cam_dir,
-                        &lights,
-                        studio.lighting,
-                        hdr_env,
-                        false,
-                    );
+                    if mat.is_transparent() {
+                        let centroid = (p0 + p1 + p2) * (1.0 / 3.0);
+                        let clip = vp * math::Vec4::new(centroid.x, centroid.y, centroid.z, 1.0);
+                        let depth = if clip.w > 1e-4 { clip.z / clip.w } else { 1.0 };
+                        transparent_tris.push(TransparentTri {
+                            depth,
+                            pts: [p0, p1, p2],
+                            local_pts: [lp0, lp1, lp2],
+                            norms: [n0, n1, n2],
+                            uvs: [uv0, uv1, uv2],
+                            masks: [m0, m1, m2],
+                            curvs: [c0, c1, c2],
+                            mat,
+                            sel,
+                        });
+                    } else {
+                        let compiled = compiled_graphs
+                            .get(&std::ptr::from_ref(mat))
+                            .and_then(|g| g.as_ref());
+                        rasterize_triangle(
+                            &mut fb,
+                            &vp,
+                            [p0, p1, p2],
+                            [lp0, lp1, lp2],
+                            [n0, n1, n2],
+                            [uv0, uv1, uv2],
+                            [m0, m1, m2],
+                            [c0, c1, c2],
+                            mat,
+                            compiled,
+                            sel,
+                            opts.cavity,
+                            opts.rim_shading,
+                            key_light,
+                            fill_light,
+                            rim_light,
+                            cam_dir,
+                            &lights,
+                            studio.lighting,
+                            hdr_env,
+                            false,
+                        );
+                    }
                 }
             }
-        }
 
-        if opts.shading != ShadingMode::Solid {
-            for (ei, edge) in rm.wire_edges.iter().enumerate() {
-                let a = wm.transform_point(Vec3::from_array(rm.wire_positions[edge[0] as usize]));
-                let b = wm.transform_point(Vec3::from_array(rm.wire_positions[edge[1] as usize]));
-                let edge_sel = opts.show_selection
-                    && is_edit_obj
-                    && rm.wire_selected.get(ei).copied().unwrap_or(false);
-                let col = if edge_sel {
-                    [255, 165, 40, 255]
-                } else if is_active_obj && opts.shading == ShadingMode::Wireframe {
-                    [235, 165, 85, 255]
-                } else if opts.shading == ShadingMode::Wireframe {
-                    [175, 182, 195, 255]
-                } else {
-                    [28, 30, 34, 255]
-                };
-                draw_line_3d(&mut fb, &vp, a, b, col, -0.0005);
+            if opts.shading != ShadingMode::Solid {
+                for (ei, edge) in rm.wire_edges.iter().enumerate() {
+                    let a =
+                        wm.transform_point(Vec3::from_array(rm.wire_positions[edge[0] as usize]));
+                    let b =
+                        wm.transform_point(Vec3::from_array(rm.wire_positions[edge[1] as usize]));
+                    let edge_sel = opts.show_selection
+                        && is_edit_obj
+                        && rm.wire_selected.get(ei).copied().unwrap_or(false);
+                    let col = if edge_sel {
+                        [255, 165, 40, 255]
+                    } else if is_active_obj && opts.shading == ShadingMode::Wireframe {
+                        [235, 165, 85, 255]
+                    } else if opts.shading == ShadingMode::Wireframe {
+                        [175, 182, 195, 255]
+                    } else {
+                        [28, 30, 34, 255]
+                    };
+                    draw_line_3d(&mut fb, &vp, a, b, col, -0.0005);
+                }
             }
-        }
 
-        // Highlight selected vertices in Edit mode
-        if opts.show_selection && is_edit_obj {
-            for (vi, &vpos) in rm.vert_positions.iter().enumerate() {
-                if rm.vert_selected.get(vi).copied().unwrap_or(false) {
-                    let wp = wm.transform_point(Vec3::from_array(vpos));
-                    if let Some((sx, sy, sz)) = project_point(&vp, wp, w, h) {
-                        for dy in -2..=2 {
-                            for dx in -2..=2 {
-                                fb.set_pixel(sx + dx, sy + dy, sz - 0.001, [255, 195, 50, 255]);
+            // Highlight selected vertices in Edit mode
+            if opts.show_selection && is_edit_obj {
+                for (vi, &vpos) in rm.vert_positions.iter().enumerate() {
+                    if rm.vert_selected.get(vi).copied().unwrap_or(false) {
+                        let wp = wm.transform_point(Vec3::from_array(vpos));
+                        if let Some((sx, sy, sz)) = project_point(&vp, wp, w, h) {
+                            for dy in -2..=2 {
+                                for dx in -2..=2 {
+                                    fb.set_pixel(sx + dx, sy + dy, sz - 0.001, [255, 195, 50, 255]);
+                                }
                             }
                         }
                     }
@@ -486,6 +512,7 @@ fn render_single_view(scene: &Scene, opts: &RenderOptions) -> Framebuffer {
     }
 
     // Pass 2: Transparent / transmissive triangles sorted back-to-front
+
     if !transparent_tris.is_empty() {
         transparent_tris.sort_by(|a, b| b.depth.total_cmp(&a.depth));
         for tri in transparent_tris {

@@ -1,0 +1,77 @@
+[
+  {
+    "name": "set_geometry_graph",
+    "arguments": {
+      "name": "StraightStair",
+      "graph": {
+        "version": 1,
+        "parameters": [
+          { "id": "steps", "label": "Steps", "default": 12, "min": 1, "max": 128 },
+          { "id": "rise", "label": "Rise", "default": 0.18, "min": 0.05, "max": 1.0, "units": "m" },
+          { "id": "run", "label": "Run", "default": 0.28, "min": 0.05, "max": 2.0, "units": "m" },
+          { "id": "width", "label": "Width", "default": 1.2, "min": 0.2, "max": 10.0, "units": "m" }
+        ],
+        "nodes": [
+          { "id": "in", "kind": "group_input" },
+          { "id": "half_rise", "kind": "math", "op": "mul", "b": 0.5 },
+          { "id": "half_run", "kind": "math", "op": "mul", "b": 0.5 },
+          { "id": "tread_size", "kind": "vector_math", "op": "combine" },
+          { "id": "tread_center", "kind": "vector_math", "op": "combine" },
+          { "id": "tread", "kind": "box" },
+          { "id": "step_offset", "kind": "vector_math", "op": "combine" },
+          { "id": "repeat", "kind": "repeat" },
+          { "id": "out", "kind": "group_output" }
+        ],
+        "links": [
+          { "from_node": "in", "from_socket": "rise", "to_node": "half_rise", "to_socket": "a" },
+          { "from_node": "in", "from_socket": "run", "to_node": "half_run", "to_socket": "a" },
+          { "from_node": "in", "from_socket": "width", "to_node": "tread_size", "to_socket": "x" },
+          { "from_node": "in", "from_socket": "run", "to_node": "tread_size", "to_socket": "y" },
+          { "from_node": "in", "from_socket": "rise", "to_node": "tread_size", "to_socket": "z" },
+          { "from_node": "half_run", "from_socket": "value", "to_node": "tread_center", "to_socket": "y" },
+          { "from_node": "half_rise", "from_socket": "value", "to_node": "tread_center", "to_socket": "z" },
+          { "from_node": "tread_size", "from_socket": "vector", "to_node": "tread", "to_socket": "size" },
+          { "from_node": "tread_center", "from_socket": "vector", "to_node": "tread", "to_socket": "center" },
+          { "from_node": "in", "from_socket": "run", "to_node": "step_offset", "to_socket": "y" },
+          { "from_node": "in", "from_socket": "rise", "to_node": "step_offset", "to_socket": "z" },
+          { "from_node": "tread", "from_socket": "geometry", "to_node": "repeat", "to_socket": "geometry" },
+          { "from_node": "in", "from_socket": "steps", "to_node": "repeat", "to_socket": "count" },
+          { "from_node": "step_offset", "from_socket": "vector", "to_node": "repeat", "to_socket": "translation_step" },
+          { "from_node": "repeat", "from_socket": "geometry", "to_node": "out", "to_socket": "geometry" }
+        ]
+      }
+    }
+  },
+  {
+    "name": "add_primitive",
+    "arguments": { "type": "plane", "name": "EastStair", "size": 0.1, "location": [0.0, 0.0, 0.0] }
+  },
+  {
+    "name": "add_primitive",
+    "arguments": { "type": "plane", "name": "WestStair", "size": 0.1, "location": [2.2, 0.0, 0.0] }
+  },
+  {
+    "name": "bind_geometry_graph",
+    "arguments": {
+      "object": "EastStair",
+      "graph": "StraightStair",
+      "parameters": { "steps": 12, "rise": 0.18, "run": 0.28, "width": 1.2 }
+    }
+  },
+  {
+    "name": "bind_geometry_graph",
+    "arguments": {
+      "object": "WestStair",
+      "graph": "StraightStair",
+      "parameters": { "steps": 8, "rise": 0.18, "run": 0.28, "width": 1.0 }
+    }
+  },
+  {
+    "name": "add_modifier",
+    "arguments": { "object": "EastStair", "modifier": { "type": "bevel", "width": 0.015, "segments": 1 } }
+  },
+  {
+    "name": "inspect_geometry_graph",
+    "arguments": { "object": "EastStair" }
+  }
+]

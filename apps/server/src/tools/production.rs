@@ -87,7 +87,11 @@ fn compare(scene: &Scene, args: &Value) -> Result<ToolOutput, String> {
         (png, metadata.backend, metadata.fallback)
     } else {
         let opts: RenderOptions = parse_field(args, "camera")?;
-        (meteor::renderer::render_scene_png(scene, &opts), None, None)
+        (
+            meteor::renderer::render_scene_png_checked(scene, &opts)?,
+            None,
+            None,
+        )
     };
     let render = image::load_from_memory(&png)
         .map_err(|e| e.to_string())?
@@ -650,13 +654,38 @@ pub(super) fn dispatch(scene: &mut Scene, name: &str, args: Value) -> Result<Too
         }
         "add_instance" => {
             let source: String = parse_field(&args, "source")?;
-            let mut copy = placement::instance(scene, &source)?;
-            copy.location = parse_vec3_opt(&args, "location", copy.location)?;
-            copy.rotation_deg = parse_vec3_opt(&args, "rotation_deg", copy.rotation_deg)?;
-            copy.scale = parse_vec3_opt(&args, "scale", copy.scale)?;
+            let mut copy = if let Some(target) = args.get("target").and_then(|v| v.as_str()) {
+                if args.get("location").is_some() || args.get("rotation_deg").is_some() {
+                    return Err(
+                        "Do not pass explicit location/rotation_deg when sampling a target surface"
+                            .into(),
+                    );
+                }
+                let tri_idx: usize = parse_field_or(&args, "triangle_index", 0)?;
+                let bary: [f32; 2] = parse_field_or(&args, "barycentric", [0.3333, 0.3333])?;
+                let offset: f32 = parse_field_or(&args, "offset", 0.0)?;
+                let scale = parse_vec3_opt(&args, "scale", [1.0, 1.0, 1.0])?;
+                let align_normal: bool = parse_field_or(&args, "align_normal", true)?;
+                placement::sample_surface_instance(
+                    scene,
+                    &source,
+                    target,
+                    tri_idx,
+                    bary,
+                    offset,
+                    scale,
+                    align_normal,
+                )?
+            } else {
+                let mut c = placement::instance(scene, &source)?;
+                c.location = parse_vec3_opt(&args, "location", c.location)?;
+                c.rotation_deg = parse_vec3_opt(&args, "rotation_deg", c.rotation_deg)?;
+                c.scale = parse_vec3_opt(&args, "scale", c.scale)?;
+                c
+            };
             copy.name = scene.unique_name(label);
             scene.push_undo(name);
-            let response = json!({"name":copy.name,"source":source});
+            let response = json!({"name":copy.name,"source":source,"location":copy.location,"rotation_deg":copy.rotation_deg,"scale":copy.scale});
             scene.data.active_object = Some(copy.name.clone());
             scene.data.objects.push(copy);
             response
@@ -781,6 +810,131 @@ pub(super) fn dispatch(scene: &mut Scene, name: &str, args: Value) -> Result<Too
             let target = resolve_object_name(scene, &args)?;
             let stats = scene.convert_text_to_mesh(&target)?;
             json!({"name": target, "stats": stats})
+        }
+        "set_geometry_graph" => {
+            let graph_name: String = parse_field(&args, "name")?;
+            let graph: meteor::scene::GeometryGraph = parse_field(&args, "graph")?;
+            let param_count = graph.parameters.len();
+            let node_count = graph.nodes.len();
+            let link_count = graph.links.len();
+            let revision = scene.set_geometry_graph(&graph_name, graph)?;
+            json!({
+                "name": graph_name,
+                "revision": revision,
+                "parameter_count": param_count,
+                "node_count": node_count,
+                "link_count": link_count
+            })
+        }
+        "duplicate_geometry_graph" => {
+            let source: String = parse_field(&args, "source")?;
+            let new_name: String = parse_field(&args, "name")?;
+            let revision = scene.duplicate_geometry_graph(&source, &new_name)?;
+            json!({ "source": source, "name": new_name, "revision": revision })
+        }
+        "bind_geometry_graph" => {
+            let target = resolve_object_name(scene, &args)?;
+            let graph_opt: Option<String> = match args.get("graph") {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(parse_field(&args, "graph")?),
+            };
+            let params: Option<std::collections::BTreeMap<String, meteor::scene::ParamValue>> =
+                parse_field_or(&args, "parameters", None)?;
+            let enabled: Option<bool> = parse_field_or(&args, "enabled", None)?;
+            let binding =
+                scene.bind_geometry_graph(&target, graph_opt.as_deref(), params, enabled)?;
+            json!({ "object": target, "binding": binding })
+        }
+        "set_geometry_parameters" => {
+            let target = resolve_object_name(scene, &args)?;
+            let params: std::collections::BTreeMap<String, meteor::scene::ParamValue> =
+                parse_field(&args, "parameters")?;
+            let binding = scene.set_geometry_parameters(&target, params)?;
+            json!({ "object": target, "binding": binding })
+        }
+        "inspect_geometry_graph" => {
+            let obj_opt = args.get("object").and_then(|v| v.as_str());
+            let graph_opt = args.get("graph").and_then(|v| v.as_str());
+            let info = scene.inspect_geometry_graph(obj_opt, graph_opt)?;
+            return Ok(ToolOutput::ok(
+                format!(
+                    "Inspected geometry graph '{}' ({} verts, {} faces, {} instances)",
+                    info.graph, info.vert_count, info.face_count, info.instance_count
+                ),
+                json!(info),
+                false,
+            ));
+        }
+        "bake_geometry_graph" => {
+            let target = resolve_object_name(scene, &args)?;
+            let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("mesh");
+            let new_name = args.get("new_name").and_then(|v| v.as_str());
+            let created = scene.bake_geometry_graph(&target, mode, new_name)?;
+            json!({ "object": target, "mode": mode, "created": created })
+        }
+        "set_mesh_attribute" => {
+            let target = resolve_object_name(scene, &args)?;
+            let attr_name: String = parse_field(&args, "name")?;
+            let domain: meteor::bmesh::AttributeDomain = parse_field(&args, "domain")?;
+            let Some(ObjectData::Mesh { mesh }) = scene.find_object(&target).map(|o| &o.data)
+            else {
+                return Err(format!(
+                    "Object '{target}' must be a Mesh to store attributes"
+                ));
+            };
+            let mut updated = mesh.clone();
+            if let Some(val_obj) = args.get("value") {
+                let val: meteor::bmesh::AttributeValue =
+                    serde_json::from_value(val_obj.clone()).map_err(|e| e.to_string())?;
+                let only_selected: bool = parse_field_or(&args, "only_selected", false)?;
+                match domain {
+                    meteor::bmesh::AttributeDomain::Vertex => {
+                        for vid in updated.vert_ids() {
+                            if !only_selected || updated.vert(vid).is_some_and(|v| v.select) {
+                                updated.set_vertex_attribute(&attr_name, vid, val)?;
+                            }
+                        }
+                    }
+                    meteor::bmesh::AttributeDomain::Face => {
+                        for fid in updated.face_ids() {
+                            if !only_selected || updated.face(fid).is_some_and(|f| f.select) {
+                                updated.set_face_attribute(&attr_name, fid, val)?;
+                            }
+                        }
+                    }
+                }
+            } else if let Some(entries) = args.get("entries").and_then(|v| v.as_array()) {
+                for entry in entries {
+                    let idx = entry["index"]
+                        .as_u64()
+                        .ok_or("Each entry needs integer 'index'")?
+                        as u32;
+                    let val: meteor::bmesh::AttributeValue =
+                        serde_json::from_value(entry["value"].clone())
+                            .map_err(|e| e.to_string())?;
+                    match domain {
+                        meteor::bmesh::AttributeDomain::Vertex => {
+                            updated.set_vertex_attribute(
+                                &attr_name,
+                                meteor::bmesh::VertId(idx),
+                                val,
+                            )?;
+                        }
+                        meteor::bmesh::AttributeDomain::Face => {
+                            updated.set_face_attribute(
+                                &attr_name,
+                                meteor::bmesh::FaceId(idx),
+                                val,
+                            )?;
+                        }
+                    }
+                }
+            } else {
+                return Err("Provide either 'value' or 'entries' for set_mesh_attribute".into());
+            }
+            scene.push_undo(format!("set_mesh_attribute:{target}:{attr_name}"));
+            scene.find_object_mut(&target).unwrap().data = ObjectData::Mesh { mesh: updated };
+            json!({ "object": target, "name": attr_name, "domain": domain })
         }
         _ => return Err(format!("Unknown tool '{name}'")),
     };
@@ -974,4 +1128,74 @@ pub(super) fn register(definitions: &mut Vec<Value>) {
         &[],
     );
     tool("set_render_settings","Enable scene lights, shadow maps, screen-space ambient occlusion (0..1), bloom (0..4), pixel blocks (0..64), HDR exposure, motion blur (shutter_frames, motion_samples), and default diagnostic render passes.",json!({"lighting":boolean,"shadows":boolean,"ao":number,"bloom":number,"pixel_size":integer,"exposure":number,"shutter_frames":number,"motion_samples":integer,"passes":{"type":"array","items":{"type":"string","enum":["beauty","object_id","depth","normal","albedo","roughness","uv"]}}}),&[]);
+    tool(
+        "set_geometry_graph",
+        "Validate and atomically create or replace a reusable procedural GeometryGraph definition (parameters, nodes, links).",
+        json!({
+            "name": string,
+            "graph": {
+                "type": "object",
+                "properties": {
+                    "version": integer,
+                    "parameters": {"type": "array", "items": {"type": "object"}},
+                    "nodes": {"type": "array", "items": {"type": "object"}},
+                    "links": {"type": "array", "items": {"type": "object"}}
+                },
+                "required": ["nodes"]
+            }
+        }),
+        &["name", "graph"],
+    );
+    tool(
+        "duplicate_geometry_graph",
+        "Duplicate an existing GeometryGraph under a new independent name.",
+        json!({"source": string, "name": string}),
+        &["source", "name"],
+    );
+    tool(
+        "bind_geometry_graph",
+        "Attach, replace, or detach (graph: null) a GeometryGraph binding on a mesh host with typed parameter overrides.",
+        json!({
+            "object": string,
+            "graph": {"type": ["string", "null"]},
+            "parameters": {"type": "object"},
+            "enabled": boolean
+        }),
+        &[],
+    );
+    tool(
+        "set_geometry_parameters",
+        "Update one or more exposed procedural geometry parameters on a bound host in one undo step.",
+        json!({"object": string, "parameters": {"type": "object"}}),
+        &["parameters"],
+    );
+    tool(
+        "inspect_geometry_graph",
+        "Inspect a geometry graph or bound host (parameters, dependencies, warnings, bounds, attribute layers, and estimated realized counts) without mutation.",
+        json!({"object": string, "graph": string}),
+        &[],
+    );
+    tool(
+        "bake_geometry_graph",
+        "Bake a procedural host into a new editable Mesh ('mesh') or a collection of linked objects ('instances') in one undo step, preserving the original host.",
+        json!({
+            "object": string,
+            "mode": {"enum": ["mesh", "instances"]},
+            "new_name": string
+        }),
+        &[],
+    );
+    tool(
+        "set_mesh_attribute",
+        "Store named vertex or face attributes (float, vector, int, bool) on a native mesh.",
+        json!({
+            "object": string,
+            "name": string,
+            "domain": {"enum": ["vertex", "face"]},
+            "value": {"type": "object"},
+            "only_selected": boolean,
+            "entries": {"type": "array", "items": {"type": "object"}}
+        }),
+        &["name", "domain"],
+    );
 }

@@ -1,6 +1,6 @@
 use crate::base64::encode_base64;
 use crate::tools::{mcp_tool_definitions, EngineState};
-use meteor::renderer::{render_scene_png, RenderOptions};
+use meteor::renderer::{render_scene_png_checked, RenderOptions};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::sync::Arc;
@@ -194,18 +194,24 @@ fn handle_rpc(
                 }
                 "scene://viewport.png" => {
                     let scene = state.scene.lock().unwrap();
-                    let png = render_scene_png(&scene, &RenderOptions::default());
-                    Some(json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "contents": [{
-                                "uri": uri,
-                                "mimeType": "image/png",
-                                "blob": encode_base64(&png)
-                            }]
-                        }
-                    }))
+                    match render_scene_png_checked(&scene, &RenderOptions::default()) {
+                        Ok(png) => Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "contents": [{
+                                    "uri": uri,
+                                    "mimeType": "image/png",
+                                    "blob": encode_base64(&png)
+                                }]
+                            }
+                        })),
+                        Err(e) => Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32000, "message": e }
+                        })),
+                    }
                 }
                 _ => Some(json!({
                     "jsonrpc": "2.0",

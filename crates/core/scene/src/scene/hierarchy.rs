@@ -479,6 +479,7 @@ impl Scene {
                 visible: true,
                 modifiers: Vec::new(),
                 materials: Vec::new(),
+                geometry_graph: None,
             },
         );
         for plan in plans {

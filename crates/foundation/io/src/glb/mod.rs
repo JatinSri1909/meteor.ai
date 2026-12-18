@@ -57,6 +57,7 @@ struct Writer {
     bone_local_rest_zup: HashMap<(String, String), Mat4>,
 }
 pub fn export_glb_bytes(scene: &Scene) -> Result<Vec<u8>, String> {
+    scene.check_procedural_errors()?;
     let mut out = Writer::default();
     out.materials(scene);
     out.rigging(scene);

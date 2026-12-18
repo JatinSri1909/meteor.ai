@@ -413,6 +413,31 @@ export function rebuildThreeScene(payload, { syncModeAndGizmoUI, partial = false
     }
   }
 
+  // Batch live procedural generated_instances into InstancedMesh per (host, source)
+  for (const obj of payload.objects || []) {
+    if (!obj.visible || !Array.isArray(obj.generated_instances) || !obj.generated_instances.length) continue;
+    const hostMat = matrixFromColumns(obj.world_matrix);
+    const bySource = new Map();
+    for (const inst of obj.generated_instances) {
+      if (!bySource.has(inst.source)) bySource.set(inst.source, []);
+      const worldInst = hostMat.clone().multiply(matrixFromColumns(inst.transform));
+      bySource.get(inst.source).push(worldInst);
+    }
+    for (const [srcName, instMats] of bySource) {
+      const srcObj = sources.get(srcName);
+      if (!srcObj?.render_mesh) continue;
+      const batchId = `proc_inst:${obj.name}:${srcName}`;
+      batches.set(batchId, {
+        obj: { ...srcObj, instance_source: srcName },
+        rm: srcObj.render_mesh,
+        names: instMats.map(() => obj.name),
+        matrices: instMats,
+      });
+      totalVerts += (srcObj.render_mesh.positions?.length || 0) * instMats.length;
+      totalTris += ((srcObj.render_mesh.indices?.length || 0) / 3) * instMats.length;
+    }
+  }
+
   for (const [id, { obj, rm, names, matrices }] of batches) {
     const mesh = retain(id, rm, JSON.stringify([names.length, obj.materials.map(m => materialKeys.get(m.name) || m.name)]), () => {
       const { geo, mat } = buildSurfaceGeoAndMat(obj, rm);

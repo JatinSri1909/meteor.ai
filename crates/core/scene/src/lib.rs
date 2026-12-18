@@ -1,3 +1,4 @@
+pub mod geometry_graph;
 mod scene;
 use animation::rigging::{
     apply_armature_skinning, apply_shape_keys, auto_weight_mesh, Armature, Bone, BoneConstraint,
@@ -5,6 +6,10 @@ use animation::rigging::{
 };
 use animation::{AnimationData, AnimationTarget, InterpolationMode};
 use assets::material::{Material, ProceduralTexture};
+pub use geometry_graph::{
+    EvaluatedGeometry, GeneratedInstance, GeometryGraph, GeometryGraphBinding, GraphParameter,
+    ParamType, ParamValue,
+};
 use math::{Aabb, Mat4, Vec3};
 use mesh::bmesh::{BMesh, MeshStats, RenderMesh, VertId};
 use mesh::curves::{build_curve_mesh, CurveObject, CurveSweepSpec};
@@ -12,9 +17,10 @@ use mesh::modifiers::{evaluate_modifiers, Modifier};
 use mesh::primitives::{create_primitive, PrimitiveKind, PrimitiveSpec};
 use mesh::text::TextObject;
 use scene::eval_cache::EvalCache;
+pub use scene::geometry_ops::GeometryInspection;
 pub use scene::ObjectTransformUpdate;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +103,8 @@ pub struct SceneObject {
     pub visible: bool,
     pub modifiers: Vec<Modifier>,
     pub materials: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geometry_graph: Option<GeometryGraphBinding>,
 }
 
 impl SceneObject {
@@ -127,6 +135,8 @@ pub struct SceneData {
     pub cursor_location: [f32; 3],
     #[serde(default)]
     pub animation: AnimationData,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub geometry_graphs: BTreeMap<String, GeometryGraph>,
 }
 
 impl Default for SceneData {
@@ -145,6 +155,7 @@ impl Default for SceneData {
             selected_objects: Vec::new(),
             cursor_location: [0.0, 0.0, 0.0],
             animation: AnimationData::default(),
+            geometry_graphs: BTreeMap::new(),
         }
     }
 }
@@ -212,6 +223,12 @@ pub struct ViewportObjectPayload {
     pub armature: Option<Vec<EvaluatedBone>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shape_keys: Vec<ViewportShapeKeyPayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geometry_graph: Option<GeometryGraphBinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generated_instances: Vec<GeneratedInstance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geometry_graph_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -260,6 +277,8 @@ pub struct ViewportScenePayload {
     pub undo_depth: usize,
     pub redo_depth: usize,
     pub history_labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub geometry_graphs: BTreeMap<String, GeometryGraph>,
 }
 
 #[derive(Debug, Clone)]

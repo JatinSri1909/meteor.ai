@@ -5,11 +5,9 @@ pub(crate) fn scene_world_aabb(scene: &Scene) -> Aabb {
         if !scene.is_object_visible(&obj.name) {
             continue;
         }
-        if let Some(bm) = scene.evaluated_mesh(&obj.name) {
-            let wm = scene.object_world_matrix(&obj.name);
-            for v in bm.verts.iter().flatten() {
-                b.expand_point(wm.transform_point(v.pos));
-            }
+        if let Some(obj_b) = scene.object_world_aabb(&obj.name) {
+            b.expand_point(obj_b.min);
+            b.expand_point(obj_b.max);
         }
     }
     if !b.is_valid() {

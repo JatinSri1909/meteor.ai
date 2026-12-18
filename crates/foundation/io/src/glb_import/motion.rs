@@ -230,6 +230,7 @@ impl Importer<'_> {
                 materials: vec![],
                 modifiers: vec![],
                 data: ObjectData::Armature { armature },
+                geometry_graph: None,
             });
             self.skin_names.insert(skin.index(), name);
         }

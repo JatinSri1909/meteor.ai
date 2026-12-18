@@ -7,7 +7,8 @@ use meteor::passes::{
     resolve_camera_manifest, write_atomic, write_diagnostic_bundle, PassFileDescriptor,
 };
 use meteor::renderer::{
-    render_path_traced_cancellable, render_scene_png, CameraView, PathTraceBackend, ShadingMode,
+    render_path_traced_cancellable, render_scene_png_checked, CameraView, PathTraceBackend,
+    ShadingMode,
 };
 use meteor::sequence::{
     frame_render_options, plan_sequence, SequenceFrameRecord, SequenceManifest, SequenceMode,
@@ -743,7 +744,14 @@ fn run_sequence_worker(
                         }
                     }
                 } else {
-                    Some(render_scene_png(&scene, &frame_opts))
+                    match render_scene_png_checked(&scene, &frame_opts) {
+                        Ok(png) => Some(png),
+                        Err(e) => {
+                            final_status = "failed".into();
+                            final_error = Some(format!("Frame {frame_num}: {e}"));
+                            break;
+                        }
+                    }
                 }
             } else {
                 None

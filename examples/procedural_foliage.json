@@ -1,0 +1,77 @@
+[
+  {
+    "name": "add_primitive",
+    "arguments": { "type": "grid", "name": "Ground", "size": 10.0, "x_subdivisions": 16, "y_subdivisions": 16 }
+  },
+  {
+    "name": "add_primitive",
+    "arguments": { "type": "cube", "name": "WalkPath", "size": 1.2, "location": [0.0, 0.0, 0.0], "scale": [1.0, 8.0, 0.1] }
+  },
+  {
+    "name": "add_primitive",
+    "arguments": { "type": "cone", "name": "PineTree", "radius1": 0.35, "depth": 1.4, "location": [8.0, 0.0, 0.7] }
+  },
+  {
+    "name": "set_geometry_graph",
+    "arguments": {
+      "name": "FoliageScatter",
+      "graph": {
+        "version": 1,
+        "parameters": [
+          { "id": "count", "label": "Tree Count", "default": 40, "min": 0, "max": 500 },
+          { "id": "max_slope", "label": "Max Slope", "default": 30.0, "min": 0.0, "max": 90.0, "units": "deg" },
+          { "id": "path_clearance", "label": "Path Clearance", "default": 1.2, "min": 0.0, "max": 5.0, "units": "m" },
+          { "id": "scale_min", "label": "Min Scale", "default": 0.7, "min": 0.1, "max": 3.0 },
+          { "id": "scale_max", "label": "Max Scale", "default": 1.3, "min": 0.1, "max": 4.0 }
+        ],
+        "nodes": [
+          { "id": "in", "kind": "group_input" },
+          { "id": "ground", "kind": "object_input", "object": "Ground" },
+          { "id": "slope", "kind": "slope" },
+          { "id": "slope_ok", "kind": "compare", "op": "lte" },
+          { "id": "prox", "kind": "proximity", "target": "WalkPath" },
+          { "id": "path_ok", "kind": "compare", "op": "gt" },
+          { "id": "mask", "kind": "compare", "op": "and" },
+          { "id": "noise", "kind": "noise", "scale": 0.5, "octaves": 2, "seed": 9, "world_space": true },
+          { "id": "dist", "kind": "distribute_points_on_faces", "seed": 42, "allow_partial": true },
+          { "id": "align", "kind": "align_to_normal", "factor": 0.3 },
+          { "id": "inst", "kind": "instance_on_points", "source": "PineTree", "random_yaw": true, "seed": 42 },
+          { "id": "out", "kind": "group_output" }
+        ],
+        "links": [
+          { "from_node": "slope", "from_socket": "value", "to_node": "slope_ok", "to_socket": "a" },
+          { "from_node": "in", "from_socket": "max_slope", "to_node": "slope_ok", "to_socket": "b" },
+          { "from_node": "prox", "from_socket": "value", "to_node": "path_ok", "to_socket": "a" },
+          { "from_node": "in", "from_socket": "path_clearance", "to_node": "path_ok", "to_socket": "b" },
+          { "from_node": "slope_ok", "from_socket": "selection", "to_node": "mask", "to_socket": "a" },
+          { "from_node": "path_ok", "from_socket": "selection", "to_node": "mask", "to_socket": "b" },
+          { "from_node": "ground", "from_socket": "geometry", "to_node": "dist", "to_socket": "geometry" },
+          { "from_node": "mask", "from_socket": "selection", "to_node": "dist", "to_socket": "selection" },
+          { "from_node": "noise", "from_socket": "value", "to_node": "dist", "to_socket": "density" },
+          { "from_node": "in", "from_socket": "count", "to_node": "dist", "to_socket": "count" },
+          { "from_node": "dist", "from_socket": "points", "to_node": "align", "to_socket": "points" },
+          { "from_node": "align", "from_socket": "points", "to_node": "inst", "to_socket": "points" },
+          { "from_node": "in", "from_socket": "scale_min", "to_node": "inst", "to_socket": "scale_min" },
+          { "from_node": "in", "from_socket": "scale_max", "to_node": "inst", "to_socket": "scale_max" },
+          { "from_node": "inst", "from_socket": "geometry", "to_node": "out", "to_socket": "geometry" }
+        ]
+      }
+    }
+  },
+  {
+    "name": "add_primitive",
+    "arguments": { "type": "plane", "name": "Forest", "size": 0.1 }
+  },
+  {
+    "name": "bind_geometry_graph",
+    "arguments": {
+      "object": "Forest",
+      "graph": "FoliageScatter",
+      "parameters": { "count": 40, "max_slope": 30.0, "path_clearance": 1.2 }
+    }
+  },
+  {
+    "name": "inspect_geometry_graph",
+    "arguments": { "object": "Forest" }
+  }
+]

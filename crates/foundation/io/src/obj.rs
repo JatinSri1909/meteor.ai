@@ -3,6 +3,11 @@ use mesh::bmesh::{BMesh, VertId};
 use scene::{ObjectData, Scene, SceneObject};
 use std::collections::HashMap;
 pub fn export_obj_string(scene: &Scene) -> String {
+    export_obj_string_checked(scene).unwrap_or_else(|_| String::from("# Exported by Meteor\n"))
+}
+
+pub fn export_obj_string_checked(scene: &Scene) -> Result<String, String> {
+    scene.check_procedural_errors()?;
     let mut out = String::from("# Exported by Meteor\n");
     let mut v_offset = 1usize;
     let mut vt_offset = 1usize;
@@ -12,9 +17,41 @@ pub fn export_obj_string(scene: &Scene) -> String {
         if !scene.is_object_visible(&obj.name) {
             continue;
         }
-        let Some(eval_bm) = scene.evaluated_mesh(&obj.name) else {
+        let Some(eval_geo) = scene.evaluated_geometry(&obj.name) else {
             continue;
         };
+        if let Some(err) = eval_geo.error {
+            return Err(err);
+        }
+        let base_mats = if !eval_geo.materials.is_empty() {
+            eval_geo.materials.clone()
+        } else {
+            obj.materials.clone()
+        };
+        let (eval_bm, _mats) = if eval_geo.instances.is_empty() {
+            (eval_geo.mesh, base_mats)
+        } else {
+            scene::geometry_graph::realize_instances_into_mesh(
+                &eval_geo.mesh,
+                &base_mats,
+                &eval_geo.instances,
+                |source| {
+                    let src_eval = scene.evaluated_geometry_checked(source)?;
+                    let src_mats = if !src_eval.materials.is_empty() {
+                        src_eval.materials
+                    } else {
+                        scene
+                            .find_object(source)
+                            .map(|o| o.materials.clone())
+                            .unwrap_or_default()
+                    };
+                    Ok((src_eval.mesh, src_mats))
+                },
+            )?
+        };
+        if eval_bm.faces.is_empty() {
+            continue;
+        }
         let world_mat = scene.object_world_matrix(&obj.name);
         out.push_str(&format!("o {}\n", obj.name));
 
@@ -56,7 +93,7 @@ pub fn export_obj_string(scene: &Scene) -> String {
             vn_offset += if f.smooth { fv.len() } else { 1 };
         }
     }
-    out
+    Ok(out)
 }
 
 pub fn import_obj_into_scene(
@@ -92,6 +129,7 @@ pub fn import_obj_into_scene(
                 visible: true,
                 modifiers: Vec::new(),
                 materials: vec!["DefaultMat".to_string()],
+                geometry_graph: None,
             });
             remap.clear();
             created.push(uname);

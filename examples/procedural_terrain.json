@@ -1,0 +1,58 @@
+[
+  {
+    "name": "set_geometry_graph",
+    "arguments": {
+      "name": "ProceduralTerrain",
+      "graph": {
+        "version": 1,
+        "parameters": [
+          { "id": "size", "label": "Size", "default": 10.0, "min": 1.0, "max": 100.0, "units": "m" },
+          { "id": "subdivs", "label": "Subdivisions", "default": 24, "min": 2, "max": 128 },
+          { "id": "amplitude", "label": "Height", "default": 1.8, "min": 0.0, "max": 20.0, "units": "m" },
+          { "id": "noise_scale", "label": "Frequency", "default": 0.35, "min": 0.05, "max": 5.0 }
+        ],
+        "nodes": [
+          { "id": "in", "kind": "group_input" },
+          { "id": "grid", "kind": "grid" },
+          { "id": "noise", "kind": "noise", "octaves": 4, "seed": 17, "world_space": false },
+          { "id": "height", "kind": "math", "op": "mul" },
+          { "id": "offset", "kind": "vector_math", "op": "combine" },
+          { "id": "displace", "kind": "set_position" },
+          { "id": "store_h", "kind": "store_attribute", "name": "elevation", "domain": "vertex" },
+          { "id": "out", "kind": "group_output" }
+        ],
+        "links": [
+          { "from_node": "in", "from_socket": "size", "to_node": "grid", "to_socket": "size_x" },
+          { "from_node": "in", "from_socket": "size", "to_node": "grid", "to_socket": "size_y" },
+          { "from_node": "in", "from_socket": "subdivs", "to_node": "grid", "to_socket": "subdivisions_x" },
+          { "from_node": "in", "from_socket": "subdivs", "to_node": "grid", "to_socket": "subdivisions_y" },
+          { "from_node": "in", "from_socket": "noise_scale", "to_node": "noise", "to_socket": "scale" },
+          { "from_node": "noise", "from_socket": "value", "to_node": "height", "to_socket": "a" },
+          { "from_node": "in", "from_socket": "amplitude", "to_node": "height", "to_socket": "b" },
+          { "from_node": "height", "from_socket": "value", "to_node": "offset", "to_socket": "z" },
+          { "from_node": "grid", "from_socket": "geometry", "to_node": "displace", "to_socket": "geometry" },
+          { "from_node": "offset", "from_socket": "vector", "to_node": "displace", "to_socket": "offset" },
+          { "from_node": "displace", "from_socket": "geometry", "to_node": "store_h", "to_socket": "geometry" },
+          { "from_node": "height", "from_socket": "value", "to_node": "store_h", "to_socket": "value" },
+          { "from_node": "store_h", "from_socket": "geometry", "to_node": "out", "to_socket": "geometry" }
+        ]
+      }
+    }
+  },
+  {
+    "name": "add_primitive",
+    "arguments": { "type": "plane", "name": "Terrain", "size": 0.1 }
+  },
+  {
+    "name": "bind_geometry_graph",
+    "arguments": {
+      "object": "Terrain",
+      "graph": "ProceduralTerrain",
+      "parameters": { "size": 12.0, "subdivs": 24, "amplitude": 2.2, "noise_scale": 0.3 }
+    }
+  },
+  {
+    "name": "inspect_geometry_graph",
+    "arguments": { "object": "Terrain" }
+  }
+]

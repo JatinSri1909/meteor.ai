@@ -32,6 +32,7 @@ impl Scene {
             visible: true,
             modifiers: Vec::new(),
             materials: Vec::new(),
+            geometry_graph: None,
         });
         self.data.active_object = Some(final_name.clone());
         Ok(final_name)

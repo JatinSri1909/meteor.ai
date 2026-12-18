@@ -25,7 +25,7 @@ use meteor::edit_ops::{
     set_edge_crease, set_shade_smooth, unwrap_uvs_with_options, vert_slide, DeleteTarget,
     KnifeCutOptions, MergeMode, PivotMode, ProportionalEdit, UvUnwrapMethod,
 };
-use meteor::export::{export_glb_bytes, export_obj_string, import_obj_into_scene};
+use meteor::export::{export_glb_bytes, export_obj_string_checked, import_obj_into_scene};
 use meteor::material::{AlphaMode, ProceduralTexture};
 use meteor::math::{Axis, Mat4, Vec3};
 use meteor::modifiers::{

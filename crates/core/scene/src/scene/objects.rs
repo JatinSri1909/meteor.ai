@@ -54,6 +54,7 @@ impl Scene {
             visible: true,
             modifiers: Vec::new(),
             materials: vec!["DefaultMat".to_string()],
+            geometry_graph: None,
         };
         self.data.objects.push(obj);
         self.data.active_object = Some(obj_name.clone());
@@ -80,6 +81,7 @@ impl Scene {
             visible: true,
             modifiers: Vec::new(),
             materials: vec!["DefaultMat".to_string()],
+            geometry_graph: None,
         });
         self.data.active_object = Some(obj_name.clone());
         self.data.selected_objects = vec![obj_name.clone()];
@@ -107,6 +109,7 @@ impl Scene {
             visible: true,
             modifiers: Vec::new(),
             materials: vec!["DefaultMat".to_string()],
+            geometry_graph: None,
         });
         self.data.active_object = Some(obj_name.clone());
         self.data.selected_objects = vec![obj_name.clone()];
@@ -151,6 +154,7 @@ impl Scene {
             visible: true,
             modifiers: Vec::new(),
             materials: vec!["DefaultMat".to_string()],
+            geometry_graph: None,
         });
         self.data.active_object = Some(obj_name.clone());
         self.data.selected_objects = vec![obj_name.clone()];
@@ -187,6 +191,7 @@ impl Scene {
             visible: true,
             modifiers: Vec::new(),
             materials: Vec::new(),
+            geometry_graph: None,
         });
         self.data.active_object = Some(obj_name.clone());
         obj_name
@@ -234,6 +239,7 @@ impl Scene {
             visible: true,
             modifiers: Vec::new(),
             materials: Vec::new(),
+            geometry_graph: None,
         });
         obj_name
     }
@@ -287,6 +293,7 @@ impl Scene {
             visible: true,
             modifiers: Vec::new(),
             materials: Vec::new(),
+            geometry_graph: None,
         });
         if make_active || self.data.active_camera.is_none() {
             self.data.active_camera = Some(obj_name.clone());
@@ -654,6 +661,7 @@ impl Scene {
             visible: true,
             modifiers: Vec::new(),
             materials: base_obj.materials,
+            geometry_graph: None,
         });
         Ok(created_name)
     }

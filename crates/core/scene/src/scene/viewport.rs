@@ -5,15 +5,7 @@ impl Scene {
         for obj in &self.data.objects {
             let (kind, base_stats, eval_aabb) = match &obj.data {
                 ObjectData::Mesh { mesh } => {
-                    let wm = self.object_world_matrix(&obj.name);
-                    let eval = self.evaluated_mesh(&obj.name);
-                    let world_aabb = eval.map(|em| {
-                        let mut b = Aabb::empty();
-                        for v in em.verts.iter().flatten() {
-                            b.expand_point(wm.transform_point(v.pos));
-                        }
-                        b
-                    });
+                    let world_aabb = self.object_world_aabb(&obj.name);
                     ("mesh".to_string(), Some(mesh.stats()), world_aabb)
                 }
                 ObjectData::Curve { .. }
@@ -105,8 +97,8 @@ impl Scene {
                 ObjectData::Armature { .. } => ("armature".to_string(), None),
                 ObjectData::Empty => ("empty".to_string(), None),
             };
-            let mats = obj
-                .materials
+            let eval_mats = self.evaluated_materials(&obj.name);
+            let mats = eval_mats
                 .iter()
                 .map(|mn| {
                     let mut material = self.data.materials.get(mn).cloned().unwrap_or_default();
@@ -201,6 +193,9 @@ impl Scene {
                         .collect(),
                     _ => Vec::new(),
                 },
+                geometry_graph: obj.geometry_graph.clone(),
+                generated_instances: self.generated_instances(&obj.name),
+                geometry_graph_error: self.geometry_graph_error(&obj.name),
             });
         }
         let mut render_payload = self.data.render.clone();
@@ -246,6 +241,7 @@ impl Scene {
             undo_depth: self.undo_stack.len(),
             redo_depth: self.redo_stack.len(),
             history_labels: self.undo_stack.iter().map(|h| h.label.clone()).collect(),
+            geometry_graphs: self.data.geometry_graphs.clone(),
         }
     }
 }
